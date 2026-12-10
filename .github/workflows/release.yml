@@ -76,12 +76,13 @@ jobs:
           ./dist/dew --version
           ./dist/dew --help
 
-      - name: Package release archive
+      - name: Package release archives (dew + taza toolchain)
         run: |
           tag="${{ github.event.inputs.tag || github.ref_name }}"
           archive="dist/dew-${tag}-${{ matrix.target }}.tar.gz"
           tar -czf "$archive" -C dist dew
-          ls -lh "$archive"
+          cp /tmp/taza-*-${{ matrix.target }}.tar.gz dist/
+          ls -lh dist/*.tar.gz
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -113,12 +114,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          TAZA_MAC_FILE=$(basename dist/taza-*-macos-arm64.tar.gz)
           cat > /tmp/release_notes.md <<EOF
           ## dew ${RELEASE_TAG}
 
           A fast, crisp modal terminal text editor written in Taza with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), async fuzzy finder & grep, native \`.taza/taza.db\` intelligence, and multi-language LSP support.
 
-          ### Install (macOS Apple Silicon)
+          ### Install `dew` (macOS Apple Silicon)
 
           \`\`\`sh
           curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-macos-arm64.tar.gz" | tar -xz
@@ -126,13 +128,22 @@ jobs:
           dew --help
           \`\`\`
 
-          ### Install (Linux)
+          ### Install `dew` (Linux)
 
           \`\`\`sh
           # Replace linux-amd64 with linux-arm64 on ARM
           curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-linux-amd64.tar.gz" | tar -xz
           sudo mv dew /usr/local/bin/dew
           dew --help
+          \`\`\`
+
+          ### Install the `taza` Compiler & Toolchain (bundled in this release)
+
+          \`\`\`sh
+          # Replace macos-arm64 with linux-amd64 or linux-arm64 as needed
+          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${TAZA_MAC_FILE}" | tar -xz
+          sudo mv taza /usr/local/bin/taza
+          taza --version
           \`\`\`
           EOF
 
