@@ -7,37 +7,42 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.1)'
+        description: 'Release tag (e.g. v0.0.11)'
         required: true
-        default: 'v0.0.1'
+        default: 'v0.0.11'
 
-permissions:
-  contents: write
+permissions: {}
 
 env:
   TAZA_REPO: murtaza-shah/taza
-  # Set to a specific tag like "v0.0.30" or leave "latest" to pull the newest Taza release
-  TAZA_RELEASE: latest
+  TAZA_RELEASE: v0.0.1
 
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
             target: macos-arm64
+            taza_sha256: 4b6f8d06479ea2bb9082fcfa20c4bf52c065efb8c2df4cb6f64bc8523e311e2a
           - os: ubuntu-latest
             target: linux-amd64
+            taza_sha256: 428077486d1352883ccda07b2a4cf62dae40549682234440471e8b12f9495b45
           - os: ubuntu-24.04-arm
             target: linux-arm64
+            taza_sha256: 4839940d4ae44726c746e32756799fd04ea41f52106a972f090353dc4864c885
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
 
     steps:
       - name: Checkout dew
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -45,21 +50,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libsqlite3-dev sqlite3
 
-      - name: Download Taza compiler (${{ matrix.target }})
+      - name: Download & verify Taza compiler (${{ matrix.target }})
         env:
           GH_TOKEN: ${{ secrets.TAZA_GH_TOKEN }}
+          TARGET: ${{ matrix.target }}
+          EXPECTED_SHA256: ${{ matrix.taza_sha256 }}
         run: |
           if [ -z "${GH_TOKEN}" ]; then
-            echo "error: set repository secret TAZA_GH_TOKEN (read-only PAT with access to ${TAZA_REPO} releases)"
+            echo "error: set repository secret TAZA_GH_TOKEN (Contents: Read-only PAT for ${TAZA_REPO})"
             exit 1
           fi
-          mkdir -p "$HOME/.local/taza"
-          if [ "${TAZA_RELEASE}" = "latest" ]; then
-            gh release download --repo "${TAZA_REPO}" --pattern "*${{ matrix.target }}.tar.gz" --dir /tmp
+          archive="taza-${TAZA_RELEASE}-${TARGET}.tar.gz"
+          gh release download "${TAZA_RELEASE}" --repo "${TAZA_REPO}" --pattern "${archive}" --dir /tmp
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${EXPECTED_SHA256}  /tmp/${archive}" | sha256sum -c -
           else
-            gh release download "${TAZA_RELEASE}" --repo "${TAZA_REPO}" --pattern "*${{ matrix.target }}.tar.gz" --dir /tmp
+            echo "${EXPECTED_SHA256}  /tmp/${archive}" | shasum -a 256 -c -
           fi
-          tar -xzf /tmp/taza-*-${{ matrix.target }}.tar.gz -C "$HOME/.local/taza"
+          mkdir -p "$HOME/.local/taza"
+          tar -xzf "/tmp/${archive}" -C "$HOME/.local/taza"
           chmod +x "$HOME/.local/taza/taza"
           echo "$HOME/.local/taza" >> "$GITHUB_PATH"
           "$HOME/.local/taza/taza" --version
@@ -77,15 +86,17 @@ jobs:
           ./dist/dew --help
 
       - name: Package release archives (dew + taza toolchain)
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
-          archive="dist/dew-${tag}-${{ matrix.target }}.tar.gz"
+          archive="dist/dew-${RELEASE_TAG}-${TARGET}.tar.gz"
           tar -czf "$archive" -C dist dew
-          cp /tmp/taza-*-${{ matrix.target }}.tar.gz dist/
+          cp "/tmp/taza-${TAZA_RELEASE}-${TARGET}.tar.gz" dist/
           ls -lh dist/*.tar.gz
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dew-${{ matrix.target }}
           path: dist/*.tar.gz
@@ -93,12 +104,14 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true
@@ -118,9 +131,9 @@ jobs:
           cat > /tmp/release_notes.md <<EOF
           ## dew ${RELEASE_TAG}
 
-          A fast, crisp modal terminal text editor written in Taza with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), async fuzzy finder & grep, native \`.taza/taza.db\` intelligence, and multi-language LSP support.
+          A fast, crisp modal terminal text editor written in Taza with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), oil.nvim-style directory editing (\`dew <dir>\` / \`-\`), async fuzzy finder & grep, native \`.taza/taza.db\` intelligence, and multi-language LSP support.
 
-          ### Install `dew` (macOS Apple Silicon)
+          ### Install \`dew\` (macOS Apple Silicon)
 
           \`\`\`sh
           curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-macos-arm64.tar.gz" | tar -xz
@@ -128,7 +141,7 @@ jobs:
           dew --help
           \`\`\`
 
-          ### Install `dew` (Linux)
+          ### Install \`dew\` (Linux)
 
           \`\`\`sh
           # Replace linux-amd64 with linux-arm64 on ARM
@@ -137,7 +150,7 @@ jobs:
           dew --help
           \`\`\`
 
-          ### Install the `taza` Compiler & Toolchain (bundled in this release)
+          ### Install the \`taza\` Compiler & Toolchain (bundled in this release)
 
           \`\`\`sh
           # Replace macos-arm64 with linux-amd64 or linux-arm64 as needed

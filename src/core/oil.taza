@@ -1,0 +1,175 @@
+import std.Array
+import std.Set
+import std.Str
+
+// Declarative filesystem operation produced by diffing an edited oil directory buffer.
+pub enum DirOp {
+	CreateDir(str),
+	CreateFile(str),
+	Rename((str, str)),
+	DeleteDir(str),
+	DeleteFile(str),
+}
+
+// Normalize a user-edited line in a directory buffer (trim whitespace, collapse leading "./").
+pub fn clean_entry(raw: str) -> str {
+	var s = Str.trim(raw)
+	while Str.starts_with(s, "./") {
+		s = Str.substr(s, 2, len(s) - 2)
+	}
+	if s == "." || s == ".." || s == "../" {
+		return ""
+	}
+	return s
+}
+
+pub fn is_dir_entry(entry: str) -> bool {
+	return Str.ends_with(entry, "/")
+}
+
+pub fn strip_trailing_slash(entry: str) -> str {
+	var s = entry
+	while len(s) > 1 && Str.ends_with(s, "/") {
+		s = Str.substr(s, 0, len(s) - 1)
+	}
+	return s
+}
+
+// Pure diff between original directory entries and edited buffer lines.
+// Supports adding files & dirs (trailing '/'), deleting entries, single or bulk renames (e.g. :%s/\.txt/.md/g)!
+pub fn diff_dir_buffer(orig_raw: [str], edited_raw: [str]) -> Result<[DirOp], str> {
+	var orig: [str] = []
+	for o in orig_raw {
+		let c = clean_entry(o)
+		if c != "" {
+			orig = push(orig, c)
+		}
+	}
+
+	var edited: [str] = []
+	var seen_edited: Set<str> = Set.new()
+	for e in edited_raw {
+		let c = clean_entry(e)
+		if c == "" {
+			continue
+		}
+		if Str.starts_with(c, "/") || Str.contains(c, "..") {
+			return Result.Err("invalid relative entry in directory buffer: '${c}'")
+		}
+		let norm = strip_trailing_slash(c)
+		if Set.has(seen_edited, norm) {
+			return Result.Err("duplicate entry in directory buffer: '${c}'")
+		}
+		seen_edited = Set.add(seen_edited, norm)
+		edited = push(edited, c)
+	}
+
+	let orig_set = Set.from_array(orig)
+	let edit_set = Set.from_array(edited)
+
+	var ops: [DirOp] = []
+	var matched_orig: Set<str> = Set.new()
+	var matched_edit: Set<str> = Set.new()
+
+	// 1. Positional rename detection when line count is preserved (e.g. ciw or :%s/\.txt/.md/g!)
+	if len(orig) == len(edited) {
+		var i = 0
+		while i < len(orig) {
+			let o = orig[i]
+			let e = edited[i]
+			if o != e && !Set.has(edit_set, o) && !Set.has(orig_set, e) && is_dir_entry(o) == is_dir_entry(e) {
+				ops = push(ops, DirOp.Rename((strip_trailing_slash(o), strip_trailing_slash(e))))
+				matched_orig = Set.add(matched_orig, o)
+				matched_edit = Set.add(matched_edit, e)
+			}
+			i += 1
+		}
+	}
+
+	// Collect remaining unmatched removals and additions
+	var removed: [str] = []
+	for o in orig {
+		if !Set.has(edit_set, o) && !Set.has(matched_orig, o) {
+			removed = push(removed, o)
+		}
+	}
+	var added: [str] = []
+	for e in edited {
+		if !Set.has(orig_set, e) && !Set.has(matched_edit, e) {
+			added = push(added, e)
+		}
+	}
+
+	// 2. If exactly 1 removed and 1 added of the same kind (e.g. reordered + renamed), treat as Rename
+	if len(removed) == 1 && len(added) == 1 && is_dir_entry(removed[0]) == is_dir_entry(added[0]) {
+		ops = push(ops, DirOp.Rename((strip_trailing_slash(removed[0]), strip_trailing_slash(added[0]))))
+		removed = []
+		added = []
+	}
+
+	// 3. Emit Creates (dirs first, then files)
+	for a in added {
+		if is_dir_entry(a) {
+			ops = push(ops, DirOp.CreateDir(strip_trailing_slash(a)))
+		}
+	}
+	for a in added {
+		if !is_dir_entry(a) {
+			ops = push(ops, DirOp.CreateFile(a))
+		}
+	}
+
+	// 4. Emit Deletes
+	for r in removed {
+		if is_dir_entry(r) {
+			ops = push(ops, DirOp.DeleteDir(strip_trailing_slash(r)))
+		} else {
+			ops = push(ops, DirOp.DeleteFile(r))
+		}
+	}
+
+	return Result.Ok(ops)
+}
+
+expect {
+	// Adding a new directory and new file emits CreateDir + CreateFile
+	let orig = ["core/", "main.taza"]
+	let edited = ["core/", "main.taza", "utils/", "notes.md"]
+	match diff_dir_buffer(orig, edited) {
+		Result.Ok(ops) => ops == [DirOp.CreateDir("utils"), DirOp.CreateFile("notes.md")],
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Bulk :%s/\.txt/.md/g rename pairs positional entries as Rename ops!
+	let orig = ["a.txt", "b.txt", "keep.taza"]
+	let edited = ["a.md", "b.md", "keep.taza"]
+	match diff_dir_buffer(orig, edited) {
+		Result.Ok(ops) => ops == [DirOp.Rename(("a.txt", "a.md")), DirOp.Rename(("b.txt", "b.md"))],
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Deleting a file and directory emits DeleteFile + DeleteDir
+	let orig = ["old/", "dead.txt", "live.taza"]
+	let edited = ["live.taza"]
+	match diff_dir_buffer(orig, edited) {
+		Result.Ok(ops) => ops == [DirOp.DeleteDir("old"), DirOp.DeleteFile("dead.txt")],
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Duplicate entries or '..' traversal are rejected safely
+	let bad1 = match diff_dir_buffer(["a.txt"], ["a.txt", "a.txt"]) {
+		Result.Err(_) => true,
+		Result.Ok(_) => false,
+	}
+	let bad2 = match diff_dir_buffer(["a.txt"], ["../escape.txt"]) {
+		Result.Err(_) => true,
+		Result.Ok(_) => false,
+	}
+	bad1 && bad2
+}

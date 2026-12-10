@@ -2,9 +2,13 @@ import async_jobs
 import core.buffer
 import core.config
 import core.modal
+import core.oil
 import core.render
+import core.tape
 import core.types
 import lsp_client
+import session_store
+import std.Array
 import std.Cli
 import std.Fs
 import std.Io
@@ -16,9 +20,110 @@ import std.Time
 import tape_store
 import taza_db
 
+fn _normalize_dir!(raw: str) -> str {
+	let abs = if raw == "." || raw == "./" || raw == "" {
+		Os.cwd!()
+	} else {
+		lsp_client.abs_path!(raw)
+	}
+	return oil.strip_trailing_slash(abs)
+}
+
+fn _load_dir_buffer!(raw_dir: str) -> (buffer.Buffer, str) {
+	let norm = _normalize_dir!(raw_dir)
+	return match Fs.read_dir!(norm) {
+		Result.Ok(names) => {
+			var dirs: [str] = []
+			var files: [str] = []
+			for name in names {
+				let full = if norm == "/" { "/${name}" } else { "${norm}/${name}" }
+				if Fs.is_dir!(full) {
+					dirs = push(dirs, "${name}/")
+				} else {
+					files = push(files, name)
+				}
+			}
+			let entries = Array.sort_str(dirs) + Array.sort_str(files)
+			let b = buffer.from_dir(norm, entries)
+			(b, "oil: ${norm} (${len(dirs)} dirs, ${len(files)} files) — Enter open, - up, :w apply")
+		},
+		Result.Err(e) => (buffer.from_dir(norm, []), "dir open error: ${e}"),
+	}
+}
+
+fn _apply_oil_ops!(buf: buffer.Buffer) -> Result<(buffer.Buffer, str), str> {
+	let ops = oil.diff_dir_buffer(buf.dir_orig, buf.lines)?
+	let base = oil.strip_trailing_slash(buf.path)
+	if len(ops) == 0 {
+		let (reloaded, _) = _load_dir_buffer!(base)
+		return Result.Ok((reloaded, "oil: no changes"))
+	}
+
+	var created = 0
+	var renamed = 0
+	var deleted = 0
+
+	for op in ops {
+		match op {
+			oil.DirOp.CreateDir(rel) => {
+				let full = if base == "/" { "/${rel}" } else { "${base}/${rel}" }
+				let _ = Fs.mkdir_all!(full)?
+				created += 1
+			},
+			oil.DirOp.CreateFile(rel) => {
+				let full = if base == "/" { "/${rel}" } else { "${base}/${rel}" }
+				let par = _parent_of(full)
+				if par != "" && par != "." && !Fs.is_dir!(par) {
+					let _ = Fs.mkdir_all!(par)?
+				}
+				if !Fs.exists!(full) {
+					let _ = Fs.write_file!(full, "")?
+				}
+				created += 1
+			},
+			oil.DirOp.Rename(pair) => {
+				let old_full = if base == "/" { "/${pair.0}" } else { "${base}/${pair.0}" }
+				let new_full = if base == "/" { "/${pair.1}" } else { "${base}/${pair.1}" }
+				let par = _parent_of(new_full)
+				if par != "" && par != "." && !Fs.is_dir!(par) {
+					let _ = Fs.mkdir_all!(par)?
+				}
+				let _ = Fs.rename!(old_full, new_full)?
+				renamed += 1
+			},
+			oil.DirOp.DeleteDir(rel) => {
+				let full = if base == "/" { "/${rel}" } else { "${base}/${rel}" }
+				let _ = Fs.remove_all!(full)?
+				deleted += 1
+			},
+			oil.DirOp.DeleteFile(rel) => {
+				let full = if base == "/" { "/${rel}" } else { "${base}/${rel}" }
+				let _ = Fs.remove!(full)?
+				deleted += 1
+			},
+		}
+	}
+
+	var summary_parts: [str] = []
+	if created > 0 {
+		summary_parts = push(summary_parts, "+${created} created")
+	}
+	if renamed > 0 {
+		summary_parts = push(summary_parts, "~${renamed} renamed")
+	}
+	if deleted > 0 {
+		summary_parts = push(summary_parts, "-${deleted} deleted")
+	}
+	let (reloaded, _) = _load_dir_buffer!(base)
+	return Result.Ok((reloaded, "oil: " + Str.join(summary_parts, ", ")))
+}
+
 fn _load_file_buffer!(path: str) -> (buffer.Buffer, str) {
 	if path == "" {
-		return (buffer.empty(""), "new buffer — :help  |  <Space>u undo-tree  |  Ctrl+P files")
+		return (buffer.empty(""), "new buffer — <Space>? help  |  <Space>u undo-tree  |  Ctrl+P files")
+	}
+	if Fs.is_dir!(path) {
+		return _load_dir_buffer!(path)
 	}
 	if !Fs.exists!(path) {
 		return (buffer.empty(path), "\"${path}\" [New File]")
@@ -57,7 +162,12 @@ fn _handle_shell_action!(
 	return match ed.ctx.pending_action {
 		modal.ShellAction.None => (ed, authors),
 		modal.ShellAction.Save(target) => {
-			if target == "" {
+			if ed.ctx.buf.is_dir {
+				match _apply_oil_ops!(ed.ctx.buf) {
+					Result.Ok(res) => (_send_or_keep(ed, modal.EditorEvent.RefreshDirBuffer(res.0, res.1)), authors),
+					Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("oil error: ${e}", true)), authors),
+				}
+			} else if target == "" {
 				(_send_or_keep(ed, modal.EditorEvent.SetStatus("no file name (use :w <path>)", true)), authors)
 			} else {
 				let text = buffer.to_text(ed.ctx.buf)
@@ -78,7 +188,12 @@ fn _handle_shell_action!(
 			}
 		},
 		modal.ShellAction.SaveAndQuit(target) => {
-			if target == "" {
+			if ed.ctx.buf.is_dir {
+				match _apply_oil_ops!(ed.ctx.buf) {
+					Result.Ok(_) => (_send_or_keep(ed, modal.EditorEvent.ForceQuit), authors),
+					Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("oil error: ${e}", true)), authors),
+				}
+			} else if target == "" {
 				(_send_or_keep(ed, modal.EditorEvent.SetStatus("no file name (use :w <path>)", true)), authors)
 			} else {
 				let text = buffer.to_text(ed.ctx.buf)
@@ -97,11 +212,37 @@ fn _handle_shell_action!(
 			let (target, row0, col0) = req
 			let (nb, msg) = _load_file_buffer!(target)
 			var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, row0, col0, msg))
-			let new_authors = taza_db.load_line_authors!(target)
-			let new_diags = taza_db.load_diagnostics!(target)
+			let new_authors = if nb.is_dir { Map.new() } else { taza_db.load_line_authors!(target) }
+			let new_diags = if nb.is_dir { [] } else { taza_db.load_diagnostics!(target) }
 			next_ed = modal.set_diagnostics(next_ed, new_diags)
-			lsp_client.ensure_open!(lsp_mgr, target, buffer.to_text(nb), root_dir, bus)
+			if !nb.is_dir {
+				lsp_client.ensure_open!(lsp_mgr, target, buffer.to_text(nb), root_dir, bus)
+			}
 			(next_ed, new_authors)
+		},
+		modal.ShellAction.OpenParentDir => {
+			let cur_abs = if ed.ctx.buf.path == "" {
+				Os.cwd!()
+			} else {
+				oil.strip_trailing_slash(lsp_client.abs_path!(ed.ctx.buf.path))
+			}
+			let parent_dir = if cur_abs == "/" { "/" } else { _parent_of(cur_abs) }
+			let child_parts = Str.split(cur_abs, "/")
+			let child_base = Array.last_or(child_parts, "")
+			let want_entry = if ed.ctx.buf.is_dir && child_base != "" { "${child_base}/" } else { child_base }
+			let (nb, msg) = _load_dir_buffer!(parent_dir)
+			var target_row = 0
+			var ri = 0
+			while ri < len(nb.lines) {
+				if nb.lines[ri] == want_entry {
+					target_row = ri
+					break
+				}
+				ri += 1
+			}
+			var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, target_row, 0, msg))
+			next_ed = modal.set_diagnostics(next_ed, [])
+			(next_ed, Map.new())
 		},
 		modal.ShellAction.HoverSymbol(sym) => {
 			if Str.ends_with(ed.ctx.buf.path, ".taza") {
@@ -257,51 +398,17 @@ fn _parent_of(p: str) -> str {
 	return Str.substr(p, 0, i)
 }
 
-fn _durable_state_path!() -> str {
-	let override_p = Str.trim(Os.env!("DEW_STATE_FILE"))
-	if override_p != "" {
-		return override_p
-	}
-	let xdg = Str.trim(Os.env!("XDG_STATE_HOME"))
-	if xdg != "" {
-		return "${xdg}/dew/session.json"
-	}
-	return match Os.home_dir!() {
-		Option.Some(home) => "${home}/.local/state/dew/session.json",
-		Option.None => "/tmp/dew-session.json",
-	}
-}
-
-fn _durable_tape_path(state_path: str) -> str {
-	if Str.ends_with(state_path, "/session.json") {
-		return Str.substr(state_path, 0, len(state_path) - len("session.json")) + "tape.db"
-	}
-	return "${state_path}.tape.db"
-}
-
-fn _persist_durable!(state_path: str, ed: modal.Editor) -> void {
-	let dir = _parent_of(state_path)
-	let _ = Fs.mkdir_all!(dir)
-	let raw = modal.save_session(ed)
-	let tmp = "${state_path}.tmp"
-	match Fs.write_file!(tmp, raw) {
-		Result.Ok(_) => {
-			let _ = Fs.rename!(tmp, state_path)
-		},
-		Result.Err(_) => {},
-	}
-}
-
 fn run!() -> Result<i64, str> {
 	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza")
-		|> Cli.version("0.0.1")
-		|> Cli.flag("persistent", "p", "Persist session state (buffers, cursors, undo trees & replay tape)")
-		|> Cli.flag("continue", "c", "Continue the last persistent editor session & replay tape")
-		|> Cli.flag("delete", "d", "Delete saved persistent editor session & replay tape")
+		|> Cli.version("0.0.11")
+		|> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
+		|> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")
+		|> Cli.flag("delete", "d", "Delete this directory's persistent session & replay tape (combine with -a for all)")
+		|> Cli.flag("all", "a", "With -c: pick from all directories' sessions; with -d: delete all saved sessions")
 		|> Cli.flag("no-mouse", "M", "Disable SGR mouse support")
 		|> Cli.flag("no-syntax", "S", "Disable syntax highlighting")
 		|> Cli.flag("no-lsp", "L", "Disable language server integration")
-		|> Cli.arg("file", "File path to open")
+		|> Cli.arg("path", "File or directory path to open")
 
 	let parsed = Cli.parse_os!(cli)?
 	if parsed.help_requested {
@@ -309,26 +416,28 @@ fn run!() -> Result<i64, str> {
 		return Result.Ok(0)
 	}
 	if parsed.version_requested {
-		Io.println!("dew 0.0.1")
+		Io.println!("dew 0.0.11")
 		return Result.Ok(0)
 	}
 
-	let state_path = _durable_state_path!()
-	let tape_path = _durable_tape_path(state_path)
+	let cwd = oil.strip_trailing_slash(Os.cwd!())
+	let all_flag = Cli.get_bool(parsed, "all")
 	let delete_flag = Cli.get_bool(parsed, "delete")
 	if delete_flag {
-		var deleted_any = false
-		if Fs.exists!(state_path) {
-			let _ = Fs.remove!(state_path)?
-			deleted_any = true
+		if all_flag {
+			let n = session_store.delete_all!()?
+			if n > 0 {
+				Io.println!("dew: deleted ${n} persistent session(s)")
+			} else {
+				Io.println!("dew: no persistent sessions to delete")
+			}
+			return Result.Ok(0)
 		}
-		if tape_store.clear_file!(tape_path)? {
-			deleted_any = true
-		}
-		if deleted_any {
-			Io.println!("dew: deleted persistent session & replay tape (${state_path})")
+		let cur_paths = session_store.paths_for_dir!(cwd)
+		if session_store.delete_slot!(cur_paths)? {
+			Io.println!("dew: deleted persistent session & replay tape for ${cwd}")
 		} else {
-			Io.println!("dew: no persistent session or replay tape to delete")
+			Io.println!("dew: no persistent session for ${cwd} (use 'dew -d -a' to delete all)")
 		}
 		return Result.Ok(0)
 	}
@@ -340,20 +449,53 @@ fn run!() -> Result<i64, str> {
 	let no_syntax = Cli.get_bool(parsed, "no-syntax")
 	let no_lsp = Cli.get_bool(parsed, "no-lsp")
 
-	// Validate and load persistent snapshot BEFORE entering raw TTY so errors print cleanly
+	var session_dir = cwd
+	var spaths = session_store.paths_for_dir!(session_dir)
+
+	// Resolve which persistent session to continue:
+	// - If cwd has a saved session (and -a not passed), resume it immediately.
+	// - Otherwise list all saved sessions and open the interactive session picker!
 	var resumed_opt: Option<modal.Editor> = Option.None
 	if continue_flag {
-		if !Fs.exists!(state_path) {
-			return Result.Err("no persistent session found at '${state_path}' (start one first with 'dew -p [file]')")
-		}
-		let raw = Fs.read_file!(state_path)?
-		match modal.load_session(raw, 80, 24) {
-			Result.Ok(loaded) => {
-				resumed_opt = Option.Some(loaded)
-			},
-			Result.Err(e) => {
-				return Result.Err("failed to continue persistent session (${e}); run 'dew -d' to delete it")
-			},
+		let has_local = Fs.is_file!(spaths.session_file)
+		if !all_flag && has_local {
+			let raw = Fs.read_file!(spaths.session_file)?
+			match modal.load_session(raw, 80, 24) {
+				Result.Ok(loaded) => {
+					resumed_opt = Option.Some(loaded)
+				},
+				Result.Err(e) => {
+					return Result.Err("failed to continue persistent session (${e}); run 'dew -d' to delete it")
+				},
+			}
+		} else {
+			let all_recs = session_store.list_all!()
+			if len(all_recs) == 0 {
+				return Result.Err("no persistent sessions found (start one first with 'dew -p [path]')")
+			}
+			if !Term.is_tty!() {
+				Io.eprintln!("dew: no persistent session for ${cwd}; saved sessions:")
+				for rec in all_recs {
+					Io.eprintln!("  ${rec.meta.dir}  (${Str.join(rec.meta.buffers, ", ")})")
+				}
+				return Result.Err("run 'dew -c' inside one of those directories or in a TTY to pick interactively")
+			}
+			match session_store.pick_session_tui!(all_recs, cwd)? {
+				Option.None => return Result.Ok(0),
+				Option.Some(chosen) => {
+					session_dir = chosen.meta.dir
+					spaths = chosen.paths
+					let raw = Fs.read_file!(spaths.session_file)?
+					match modal.load_session(raw, 80, 24) {
+						Result.Ok(loaded) => {
+							resumed_opt = Option.Some(loaded)
+						},
+						Result.Err(e) => {
+							return Result.Err("failed to continue session for ${session_dir} (${e})")
+						},
+					}
+				},
+			}
 		}
 	}
 
@@ -363,7 +505,7 @@ fn run!() -> Result<i64, str> {
 	}
 	let root_dir = match taza_db.find_project_db!(effective_path) {
 		Option.Some(pair) => pair.1,
-		Option.None => Os.cwd!(),
+		Option.None => session_dir,
 	}
 
 	let bus = async_jobs.bus_new!()
@@ -371,11 +513,11 @@ fn run!() -> Result<i64, str> {
 	defer lsp_client.shutdown_all!(lsp_mgr)
 	let grep_seq = cell_new!(0)
 
-	// Open SQLite Replay Tape: durable tape.db under -d/-r, ephemeral :memory: otherwise
+	// Open SQLite Replay Tape: durable tape.db under -p/-c, ephemeral :memory: otherwise
 	var tstore_opt: Option<tape_store.TapeStore> = Option.None
 	if durable_flag {
-		let _ = Fs.mkdir_all!(_parent_of(tape_path))
-		match tape_store.open!(tape_path, true, 500) {
+		let _ = Fs.mkdir_all!(spaths.slot_dir)
+		match tape_store.open!(spaths.tape_file, true, 500) {
 			Result.Ok(ts) => {
 				tstore_opt = Option.Some(ts)
 			},
@@ -404,13 +546,13 @@ fn run!() -> Result<i64, str> {
 		match resumed_opt {
 			Option.Some(loaded) => {
 				for tab in loaded.ctx.tabs {
-					if tab.buf.path != "" {
+					if tab.buf.path != "" && !tab.buf.is_dir {
 						lsp_client.ensure_open!(lsp_mgr, tab.buf.path, buffer.to_text(tab.buf), root_dir, bus)
 					}
 				}
 			},
 			Option.None => {
-				if path != "" {
+				if path != "" && !initial_buf.is_dir {
 					lsp_client.ensure_open!(lsp_mgr, path, buffer.to_text(initial_buf), root_dir, bus)
 				}
 			},
@@ -440,7 +582,7 @@ fn run!() -> Result<i64, str> {
 		}
 		if durable_flag {
 			ed = modal.with_durable(ed, true)
-			_persist_durable!(state_path, ed)
+			session_store.save!(spaths, session_dir, ed)
 		}
 		// Load existing persistent tape on -c, or record initial open step on fresh launch
 		if continue_flag {
@@ -518,7 +660,7 @@ fn run!() -> Result<i64, str> {
 					if ed.ctx.edit_seq != last_edit_seq {
 						last_edit_seq = ed.ctx.edit_seq
 						edited = true
-						if !no_lsp && ed.ctx.buf.path != "" {
+						if !no_lsp && !ed.ctx.buf.is_dir && ed.ctx.buf.path != "" {
 							lsp_client.did_change!(lsp_mgr, ed.ctx.buf.path, buffer.to_text(ed.ctx.buf))
 						}
 					}
@@ -529,17 +671,17 @@ fn run!() -> Result<i64, str> {
 
 					if ed.ctx.buf.path != last_path {
 						last_path = ed.ctx.buf.path
-						authors = taza_db.load_line_authors!(last_path)
-						ed = modal.set_diagnostics(ed, taza_db.load_diagnostics!(last_path))
+						authors = if ed.ctx.buf.is_dir { Map.new() } else { taza_db.load_line_authors!(last_path) }
+						ed = modal.set_diagnostics(ed, if ed.ctx.buf.is_dir { [] } else { taza_db.load_diagnostics!(last_path) })
 						ed = modal.apply_resize(ed, sz.cols, sz.rows)
-						if !no_lsp && last_path != "" {
+						if !no_lsp && !ed.ctx.buf.is_dir && last_path != "" {
 							lsp_client.ensure_open!(lsp_mgr, last_path, buffer.to_text(ed.ctx.buf), root_dir, bus)
 						}
 						if durable_flag {
-							_persist_durable!(state_path, ed)
+							session_store.save!(spaths, session_dir, ed)
 						}
 					} else if durable_flag && edited {
-						_persist_durable!(state_path, ed)
+						session_store.save!(spaths, session_dir, ed)
 					}
 
 					let (bg_ed, bg_authors) = _drain_bg_events!(ed, authors, root_dir, bus, lsp_mgr, grep_seq)
@@ -562,7 +704,7 @@ fn run!() -> Result<i64, str> {
 		}
 
 		if durable_flag {
-			_persist_durable!(state_path, ed)
+			session_store.save!(spaths, session_dir, ed)
 		}
 
 		return Result.Ok(0)

@@ -1,6 +1,7 @@
 import core.buffer
 import core.config
 import core.history
+import core.oil
 import core.tape
 import core.types
 import std.Array
@@ -20,6 +21,7 @@ pub enum ShellAction {
 	Save(str),
 	SaveAndQuit(str),
 	OpenFile((str, i64, i64)),
+	OpenParentDir,
 	HoverSymbol(str),
 	GotoDef(str),
 	FindCallers(str),
@@ -296,6 +298,19 @@ pub strict machine Editor {
 		Normal
 	}
 
+	on Normal | Command, RefreshDirBuffer(new_buf: buffer.Buffer, msg: str) -> {
+		let keep_row = ctx.buf.cursor.row
+		ctx.buf = buffer.move_to(new_buf, keep_row, 0, false)
+		ctx.hist = history.commit(ctx.hist, ctx.buf, "oil save")
+		ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+		ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+		ctx.status = msg
+		ctx.status_is_err = false
+		ctx.pending_action = ShellAction.None
+		ctx.tape_pending = Option.Some((tape.TapeKind.Save, msg))
+		Normal
+	}
+
 	on Normal | Command | Picker | UndoTree | Help | Tape, SetStatus(msg: str, is_err: bool) -> {
 		ctx.status = msg
 		ctx.status_is_err = is_err
@@ -445,6 +460,23 @@ pub strict machine Editor {
 				ctx.count_buf = 0
 				ctx.status = ""
 				ctx.var_events = []
+				Normal
+			},
+			Term.Key.Enter => {
+				ctx.count_buf = 0
+				if ctx.buf.is_dir {
+					let raw_line = Str.trim(buffer.line_at(ctx.buf, ctx.buf.cursor.row))
+					if raw_line == ".." || raw_line == "../" {
+						ctx.pending_action = ShellAction.OpenParentDir
+						return Normal
+					}
+					let entry = oil.clean_entry(raw_line)
+					if entry != "" {
+						let base = oil.strip_trailing_slash(ctx.buf.path)
+						let joined = if base == "/" { "/${entry}" } else if base == "" { entry } else { "${base}/${entry}" }
+						ctx.pending_action = ShellAction.OpenFile((oil.strip_trailing_slash(joined), 0, 0))
+					}
+				}
 				Normal
 			},
 			Term.Key.Left => {
@@ -737,6 +769,12 @@ pub strict machine Editor {
 							},
 						}
 					}
+					return Normal
+				}
+
+				// '-' opens parent directory in oil.nvim mode!
+				if ch == "-" {
+					ctx.pending_action = ShellAction.OpenParentDir
 					return Normal
 				}
 
@@ -2235,6 +2273,22 @@ expect {
 				}
 			},
 			Result.Err(_) => false,
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Oil directory mode: Enter on a line emits OpenFile(dir/entry), '-' emits OpenParentDir!
+	let b = buffer.from_dir("/work/src", ["core/", "main.taza"])
+	let ed0 = make_editor(b, 80, 24)
+	match replay_keys(ed0, "j\r") {
+		Result.Ok(ed1) => {
+			let ok_enter = ed1.ctx.pending_action == ShellAction.OpenFile(("/work/src/main.taza", 0, 0))
+			match replay_keys(ed1, "-") {
+				Result.Ok(ed2) => ok_enter && ed2.ctx.pending_action == ShellAction.OpenParentDir,
+				Result.Err(_) => false,
+			}
 		},
 		Result.Err(_) => false,
 	}

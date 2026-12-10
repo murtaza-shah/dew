@@ -1,0 +1,296 @@
+import core.modal
+import core.oil
+import std.Array
+import std.Conv
+import std.Fs
+import std.Os
+import std.Str
+import std.Term
+import std.Time
+
+pub struct SessionMeta {
+	dir: str,
+	updated_ms: i64,
+	buffers: [str],
+	active_file: str,
+}
+
+pub struct SessionPaths {
+	slot_dir: str,
+	session_file: str,
+	tape_file: str,
+	meta_file: str,
+}
+
+pub struct SessionRecord {
+	paths: SessionPaths,
+	meta: SessionMeta,
+}
+
+pub fn sessions_root!() -> str {
+	let env_dir = Str.trim(Os.env!("DEW_STATE_DIR"))
+	if env_dir != "" {
+		return oil.strip_trailing_slash(env_dir)
+	}
+	let xdg = Str.trim(Os.env!("XDG_STATE_HOME"))
+	if xdg != "" {
+		return "${oil.strip_trailing_slash(xdg)}/dew/sessions"
+	}
+	return match Os.home_dir!() {
+		Option.Some(home) => "${oil.strip_trailing_slash(home)}/.local/state/dew/sessions",
+		Option.None => "/tmp/dew-sessions",
+	}
+}
+
+fn _sanitize_name(raw: str) -> str {
+	let n = len(raw)
+	var parts: [str] = []
+	var i = 0
+	while i < n && i < 24 {
+		let b = Str.byte_at(raw, i)
+		let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+		if ok {
+			parts = push(parts, Str.substr(raw, i, 1))
+		} else {
+			parts = push(parts, "_")
+		}
+		i += 1
+	}
+	let joined = Str.join(parts, "")
+	return if joined == "" { "root" } else { joined }
+}
+
+// Pure deterministic collision-resistant directory slot name from canonical absolute directory path.
+pub fn dir_slot_key(abs_dir: str) -> str {
+	let norm = oil.strip_trailing_slash(abs_dir)
+	let segs = Str.split(norm, "/")
+	let base = _sanitize_name(Array.last_or(segs, "root"))
+	var h1 = 5381
+	var h2 = 2166136261
+	let n = len(norm)
+	var i = 0
+	while i < n {
+		let b = Str.byte_at(norm, i)
+		h1 = (h1 * 33 + b + 1) % 2147483647
+		h2 = (h2 * 131 + b + 7) % 2147483629
+		i += 1
+	}
+	return "${base}-${h1}-${h2}"
+}
+
+pub fn paths_for_dir!(work_dir: str) -> SessionPaths {
+	let root = sessions_root!()
+	let key = dir_slot_key(work_dir)
+	let slot = "${root}/${key}"
+	return SessionPaths {
+		slot_dir: slot,
+		session_file: "${slot}/session.json",
+		tape_file: "${slot}/tape.db",
+		meta_file: "${slot}/meta.json",
+	}
+}
+
+fn _basename(p: str) -> str {
+	if p == "" {
+		return "[No Name]"
+	}
+	let parts = Str.split(p, "/")
+	return Array.last_or(parts, p)
+}
+
+fn _atomic_write!(path: str, content: str) -> void {
+	let tmp = "${path}.tmp"
+	match Fs.write_file!(tmp, content) {
+		Result.Ok(_) => {
+			let _ = Fs.rename!(tmp, path)
+		},
+		Result.Err(_) => {},
+	}
+}
+
+pub fn save!(paths: SessionPaths, work_dir: str, ed: modal.Editor) -> void {
+	let _ = Fs.mkdir_all!(paths.slot_dir)
+	_atomic_write!(paths.session_file, modal.save_session(ed))
+	var bufs: [str] = []
+	for tab in modal.synced_tabs(ed) {
+		bufs = push(bufs, _basename(tab.buf.path))
+	}
+	let meta = SessionMeta {
+		dir: oil.strip_trailing_slash(work_dir),
+		updated_ms: Time.now_ms!(),
+		buffers: bufs,
+		active_file: _basename(ed.ctx.buf.path),
+	}
+	_atomic_write!(paths.meta_file, to_json(meta))
+}
+
+pub fn list_all!() -> [SessionRecord] {
+	let root = sessions_root!()
+	if !Fs.is_dir!(root) {
+		return []
+	}
+	let entries = match Fs.read_dir!(root) {
+		Result.Ok(es) => es,
+		Result.Err(_) => return [],
+	}
+	var out: [SessionRecord] = []
+	for name in entries {
+		let slot = "${root}/${name}"
+		let sfile = "${slot}/session.json"
+		let mfile = "${slot}/meta.json"
+		if !Fs.is_file!(sfile) || !Fs.is_file!(mfile) {
+			continue
+		}
+		match Fs.read_file!(mfile) {
+			Result.Ok(raw) => match from_json<SessionMeta>(raw) {
+				Result.Ok(meta) => {
+					out = push(out, SessionRecord {
+						paths: SessionPaths {
+							slot_dir: slot,
+							session_file: sfile,
+							tape_file: "${slot}/tape.db",
+							meta_file: mfile,
+						},
+						meta: meta,
+					})
+				},
+				Result.Err(_) => {},
+			},
+			Result.Err(_) => {},
+		}
+	}
+	return Array.sort_by(out, |a, b| if a.meta.updated_ms > b.meta.updated_ms { -1 } else if a.meta.updated_ms < b.meta.updated_ms { 1 } else { 0 })
+}
+
+pub fn delete_slot!(paths: SessionPaths) -> Result<bool, str> {
+	if !Fs.exists!(paths.slot_dir) {
+		return Result.Ok(false)
+	}
+	let _ = Fs.remove_all!(paths.slot_dir)?
+	return Result.Ok(true)
+}
+
+pub fn delete_all!() -> Result<i64, str> {
+	let all = list_all!()
+	var count = 0
+	for rec in all {
+		let _ = Fs.remove_all!(rec.paths.slot_dir)?
+		count += 1
+	}
+	return Result.Ok(count)
+}
+
+fn _render_session_picker(recs: [SessionRecord], sel: i64, cols: i64, rows: i64, cur_dir: str, msg: str) -> Term.Frame {
+	let w = if cols < 24 { 24 } else { cols }
+	let h = if rows < 6 { 6 } else { rows }
+	let st_bg = Term.style() |> Term.bg(Term.Color.Ansi256(234)) |> Term.fg(Term.Color.White)
+	let st_hdr = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.BrightCyan) |> Term.bold
+	let st_sel = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.White) |> Term.bold
+	let st_dim = Term.style() |> Term.bg(Term.Color.Ansi256(234)) |> Term.fg(Term.Color.BrightBlack)
+	let st_sel_sub = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.Cyan)
+	let st_foot = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.BrightBlack)
+
+	var ops: [Term.DrawOp] = []
+	ops = push(ops, Term.op_fill(0, 0, w, h, " ", st_bg))
+	ops = push(ops, Term.op_fill(0, 0, w, 1, " ", st_hdr))
+	ops = push(ops, Term.op_text(1, 0, " dew — Persistent Sessions (${len(recs)}) ", st_hdr))
+	ops = push(ops, Term.op_text(2, 1, "cwd: ${cur_dir}", st_dim))
+
+	let list_h = if h > 4 { h - 4 } else { 1 }
+	let start_i = if sel >= list_h && list_h > 0 { sel - list_h + 1 } else { 0 }
+	var ri = 0
+	while ri < list_h {
+		let idx = start_i + ri
+		let sr = 2 + ri
+		if idx < len(recs) {
+			let rec = recs[idx]
+			let is_sel = idx == sel
+			if is_sel {
+				ops = push(ops, Term.op_fill(0, sr, w, 1, " ", st_sel))
+			}
+			let lead = if is_sel { " ▸ " } else { "   " }
+			let buf_list = Str.join(rec.meta.buffers, ", ")
+			let sub = " [${len(rec.meta.buffers)} buf: ${buf_list}]"
+			let dir_txt = rec.meta.dir
+			let max_d = if w > 24 { w - 6 } else { w }
+			let d_clip = if len(dir_txt) > max_d { Str.substr(dir_txt, 0, max_d - 1) + "…" } else { dir_txt }
+			ops = push(ops, Term.op_text(0, sr, lead + d_clip, if is_sel { st_sel } else { st_bg }))
+			let sx = len(lead) + len(d_clip) + 1
+			if sx + 8 < w {
+				let rem = w - sx - 1
+				let s_clip = if len(sub) > rem { Str.substr(sub, 0, rem - 1) + "…" } else { sub }
+				ops = push(ops, Term.op_text(sx, sr, s_clip, if is_sel { st_sel_sub } else { st_dim }))
+			}
+		}
+		ri += 1
+	}
+
+	ops = push(ops, Term.op_fill(0, h - 2, w, 1, " ", st_foot))
+	ops = push(ops, Term.op_text(2, h - 2, "j/k or Up/Down move   |   Enter continue session   |   d delete session   |   Esc/q cancel", st_foot))
+	if msg != "" {
+		ops = push(ops, Term.op_text(2, h - 1, msg, Term.style() |> Term.fg(Term.Color.Yellow)))
+	}
+	return Term.build_frame(w, h, ops, Term.Cursor { col: 0, row: 0, shape: Term.CursorShape.Hidden })
+}
+
+// Interactive TUI picker across all saved persistent sessions when cwd has none (or dew -c -a).
+pub fn pick_session_tui!(initial: [SessionRecord], cur_dir: str) -> Result<Option<SessionRecord>, str> {
+	let opts = Term.default_options()
+	return Term.with_session!(opts, |term| {
+		var sz = Term.size!()?
+		var recs = initial
+		var sel = 0
+		var msg = ""
+		var prev = Term.frame(0, 0)
+
+		while len(recs) > 0 {
+			if sel >= len(recs) {
+				sel = len(recs) - 1
+			}
+			if sel < 0 {
+				sel = 0
+			}
+			let next = _render_session_picker(recs, sel, sz.cols, sz.rows, cur_dir, msg)
+			prev = Term.present!(term, prev, next)?
+
+			match Term.poll_event!(term, -1)? {
+				Option.None => {},
+				Option.Some(ev) => match ev {
+					Term.Event.Resize(nsz) => {
+						sz = nsz
+						prev = Term.frame(0, 0)
+					},
+					Term.Event.Eof => return Result.Ok(Option.None),
+					Term.Event.Key(k) => match k.key {
+						Term.Key.Esc => return Result.Ok(Option.None),
+						Term.Key.Up => {
+							sel = if sel > 0 { sel - 1 } else { len(recs) - 1 }
+						},
+						Term.Key.Down => {
+							sel = (sel + 1) % len(recs)
+						},
+						Term.Key.Enter => return Result.Ok(Option.Some(recs[sel])),
+						Term.Key.Char(ch) => {
+							if ch == "q" {
+								return Result.Ok(Option.None)
+							}
+							if ch == "j" {
+								sel = (sel + 1) % len(recs)
+							} else if ch == "k" {
+								sel = if sel > 0 { sel - 1 } else { len(recs) - 1 }
+							} else if ch == "d" {
+								let victim = recs[sel]
+								let _ = delete_slot!(victim.paths)
+								recs = Array.take(recs, sel) + Array.drop(recs, sel + 1)
+								msg = "deleted session for ${victim.meta.dir}"
+							}
+						},
+						_ => {},
+					},
+					_ => {},
+				},
+			}
+		}
+		return Result.Ok(Option.None)
+	})
+}

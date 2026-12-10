@@ -14,7 +14,7 @@ pub struct Span {
 	end: Pos,
 }
 
-// Immutable value-semantic text buffer backed by ARC + COW line array.
+// Immutable value-semantic text (or oil-style directory) buffer backed by ARC + COW line array.
 pub struct Buffer {
 	path: str,
 	lines: [str],
@@ -22,6 +22,8 @@ pub struct Buffer {
 	desired_col: i64,
 	dirty: bool,
 	readonly: bool,
+	is_dir: bool,
+	dir_orig: [str],
 }
 
 pub fn empty(path: str) -> Buffer {
@@ -32,6 +34,8 @@ pub fn empty(path: str) -> Buffer {
 		desired_col: 0,
 		dirty: false,
 		readonly: false,
+		is_dir: false,
+		dir_orig: [],
 	}
 }
 
@@ -47,6 +51,23 @@ pub fn from_text(path: str, text: str) -> Buffer {
 		desired_col: 0,
 		dirty: false,
 		readonly: false,
+		is_dir: false,
+		dir_orig: [],
+	}
+}
+
+// Create an oil.nvim-style editable directory buffer from a directory path and sorted entry names.
+pub fn from_dir(dir_path: str, entries: [str]) -> Buffer {
+	let ls = if len(entries) == 0 { [""] } else { entries }
+	return Buffer {
+		path: dir_path,
+		lines: ls,
+		cursor: Pos { row: 0, col: 0 },
+		desired_col: 0,
+		dirty: false,
+		readonly: false,
+		is_dir: true,
+		dir_orig: entries,
 	}
 }
 

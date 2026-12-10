@@ -2,11 +2,13 @@ import core.buffer
 import core.highlight
 import core.history
 import core.modal
+import core.oil
 import core.tape
 import core.types
 import std.Array
 import std.Conv
 import std.Map
+import std.Set
 import std.Str
 import std.Term
 
@@ -325,6 +327,12 @@ fn _help_lines() -> [(str, str)] {
 		("  gt / gT", "Next / previous open buffer tab (also :bn / :bp)"),
 		("  Picker keys", "Type to fuzzy filter, Up/Down or Ctrl+J/K move, Enter open, Esc close"),
 		("", ""),
+		("#", "OIL DIRECTORY MODE  (dew <dir> / '-')"),
+		("  dew <dir>", "Open directory as an editable buffer (trailing '/' = folder)"),
+		("  - / Enter", "Open parent directory / open file or enter subdirectory under cursor"),
+		("  o / dd / ciw", "Add new files or dirs/, delete entries, rename in-place (or :%s/.../g)"),
+		("  :w", "Apply filesystem changes (create files/dirs, rename, delete) & refresh"),
+		("", ""),
 		("#", "COMMANDS  (:)"),
 		("  :w [file]", "Write buffer (runs async taza sync + check for .taza files)"),
 		("  :q / :q! / :wq", "Quit / force quit / save and quit  (also Ctrl+s save, Ctrl+q quit)"),
@@ -339,10 +347,11 @@ fn _help_lines() -> [(str, str)] {
 		("  :diag / :help", "Open diagnostics picker / open this help buffer"),
 		("  :<N> / /<pat>", "Jump to line N / regex search forward (n / N next / prev)"),
 		("", ""),
-		("#", "PERSISTENT SESSIONS & REPLAY TAPES  (CLI FLAGS)"),
-		("  dew -p [file]", "Persist buffers, cursors, undo trees & SQLite replay tape (--persistent)"),
-		("  dew -c", "Continue last persistent session + replay tape (--continue)"),
-		("  dew -d", "Delete saved persistent session and replay tape (--delete)"),
+		("#", "PERSISTENT SESSIONS & REPLAY TAPES  (PER-DIRECTORY)"),
+		("  dew -p [path]", "Persist session & SQLite replay tape scoped to current dir (--persistent)"),
+		("  dew -c", "Continue this dir's session (or open session picker if none here)"),
+		("  dew -c -a", "Open interactive session picker across all directories (--continue --all)"),
+		("  dew -d / -d -a", "Delete this dir's session / delete all saved sessions (--delete --all)"),
 	]
 }
 
@@ -426,6 +435,7 @@ pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i
 	}
 
 	// Main Editor Pane
+	let dir_orig_set = if disp_buf.is_dir { Set.from_array(disp_buf.dir_orig) } else { Set.new() }
 	let total = buffer.line_count(disp_buf)
 	var screen_i = 0
 	while screen_i < text_rows {
@@ -457,11 +467,15 @@ pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i
 			ops = push(ops, Term.op_fill(gutter_w, screen_r, content_w, 1, " ", Term.style() |> Term.bg(bg_col)))
 		}
 
-		// Col 0: Diff marker during Tape preview (+ / ~), otherwise provenance gutter from .taza/taza.db
+		// Col 0: Diff marker during Tape preview (+ / ~), '+' for unsaved new oil entry, otherwise provenance gutter
+		let oil_clean = if disp_buf.is_dir { oil.clean_entry(line) } else { "" }
+		let oil_is_new = disp_buf.is_dir && oil_clean != "" && !Set.has(dir_orig_set, oil_clean)
 		if in_tape && preview_changed {
 			let dmark = if doc_r >= buffer.line_count(diff_base) { "+" } else { "~" }
 			ops = push(ops, Term.op_cell(0, screen_r, dmark, st_gutter_prev))
-		} else if ed.ctx.cfg.provenance && !in_tape {
+		} else if oil_is_new {
+			ops = push(ops, Term.op_cell(0, screen_r, "+", st_gutter_prev))
+		} else if ed.ctx.cfg.provenance && !in_tape && !disp_buf.is_dir {
 			match Map.get(line_authors, line1) {
 				Option.Some(author) => {
 					if author == "agent" {
@@ -511,9 +525,20 @@ pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i
 			ops = push(ops, Term.op_text(3, screen_r, num_str, gstyle))
 		}
 
-		// Syntax-highlighted line spans (clipped cleanly to editor_w)
-		let toks = highlight.highlight_line(line, ed.ctx.cfg.syntax)
-		var spans = _line_spans(line, toks, ed.ctx.cfg.tabstop, bg_col, has_bg, has_visual, ed.state, disp_buf.cursor, doc_r, content_w)
+		// Syntax-highlighted line spans (or styled directory entries in oil mode!)
+		var spans: [Term.Span] = if disp_buf.is_dir {
+			let entry_style = if oil_is_new {
+				if has_bg { Term.style() |> Term.fg(Term.Color.Green) |> Term.bold |> Term.bg(bg_col) } else { Term.style() |> Term.fg(Term.Color.Green) |> Term.bold }
+			} else if oil.is_dir_entry(oil_clean) {
+				if has_bg { Term.style() |> Term.fg(Term.Color.BrightCyan) |> Term.bold |> Term.bg(bg_col) } else { Term.style() |> Term.fg(Term.Color.BrightCyan) |> Term.bold }
+			} else {
+				if has_bg { Term.style() |> Term.bg(bg_col) } else { st_plain }
+			}
+			if line == "" { [] } else { [Term.span(line, entry_style)] }
+		} else {
+			let toks = highlight.highlight_line(line, ed.ctx.cfg.syntax)
+			_line_spans(line, toks, ed.ctx.cfg.tabstop, bg_col, has_bg, has_visual, ed.state, disp_buf.cursor, doc_r, content_w)
+		}
 
 		// Inline virtual variable lifecycle badge (gv)
 		if var_badge != "" {
@@ -824,11 +849,12 @@ pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i
 
 	let (badge, badge_style, cur_shape) = _mode_badge(ed.state)
 	let fname = if disp_buf.path == "" { "[No Name]" } else { disp_buf.path }
+	let dir_tag = if disp_buf.is_dir { " [DIR]" } else { "" }
 	let dirty_mark = if disp_buf.dirty { " [+]" } else { "" }
 	let diag_count = len(ed.ctx.diagnostics)
 	let diag_badge = if diag_count > 0 { "  ●${diag_count}" } else { "" }
 	let dur_badge = if ed.ctx.durable { "  [PERSISTENT]" } else { "" }
-	let left_info = " ${fname}${dirty_mark}${diag_badge}${dur_badge} "
+	let left_info = " ${fname}${dir_tag}${dirty_mark}${diag_badge}${dur_badge} "
 	ops = push(ops, Term.op_spans(0, status_row, [Term.span(badge, badge_style), Term.span(left_info, st_bar)]))
 
 	let cur_line_str = buffer.line_at(disp_buf, disp_buf.cursor.row)
