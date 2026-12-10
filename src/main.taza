@@ -400,7 +400,7 @@ fn _parent_of(p: str) -> str {
 
 fn run!() -> Result<i64, str> {
 	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza")
-		|> Cli.version("0.0.11")
+		|> Cli.version("0.0.12")
 		|> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
 		|> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")
 		|> Cli.flag("delete", "d", "Delete this directory's persistent session & replay tape (combine with -a for all)")
@@ -416,7 +416,7 @@ fn run!() -> Result<i64, str> {
 		return Result.Ok(0)
 	}
 	if parsed.version_requested {
-		Io.println!("dew 0.0.11")
+		Io.println!("dew 0.0.12")
 		return Result.Ok(0)
 	}
 
