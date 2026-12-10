@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+env:
+  TAZA_REPO: murtaza-shah/taza
+  # Set to a specific tag like "v0.0.30" or leave "latest" to pull the newest Taza release
+  TAZA_RELEASE: latest
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+          - os: ubuntu-latest
+            target: linux-amd64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout dew
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libsqlite3-dev sqlite3
+
+      - name: Download Taza compiler (${{ matrix.target }})
+        env:
+          GH_TOKEN: ${{ secrets.TAZA_GH_TOKEN }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "error: set repository secret TAZA_GH_TOKEN (read-only PAT with access to ${TAZA_REPO} releases)"
+            exit 1
+          fi
+          mkdir -p "$HOME/.local/taza"
+          if [ "${TAZA_RELEASE}" = "latest" ]; then
+            gh release download --repo "${TAZA_REPO}" --pattern "*${{ matrix.target }}.tar.gz" --dir /tmp
+          else
+            gh release download "${TAZA_RELEASE}" --repo "${TAZA_REPO}" --pattern "*${{ matrix.target }}.tar.gz" --dir /tmp
+          fi
+          tar -xzf /tmp/taza-*-${{ matrix.target }}.tar.gz -C "$HOME/.local/taza"
+          chmod +x "$HOME/.local/taza/taza"
+          echo "$HOME/.local/taza" >> "$GITHUB_PATH"
+          "$HOME/.local/taza/taza" --version
+
+      - name: Check & test dew
+        run: |
+          taza check
+          taza test
+
+      - name: Build optimized dew binary
+        run: |
+          mkdir -p dist
+          taza build --release -o dist/dew
+          ./dist/dew --version
+          ./dist/dew --help
+
+      - name: Package release archive
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          archive="dist/dew-${tag}-${{ matrix.target }}.tar.gz"
+          tar -czf "$archive" -C dist dew
+          ls -lh "$archive"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dew-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          cat > /tmp/release_notes.md <<EOF
+          ## dew ${RELEASE_TAG}
+
+          A fast, crisp modal terminal text editor written in Taza with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), async fuzzy finder & grep, native \`.taza/taza.db\` intelligence, and multi-language LSP support.
+
+          ### Install (macOS Apple Silicon)
+
+          \`\`\`sh
+          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-macos-arm64.tar.gz" | tar -xz
+          sudo mv dew /usr/local/bin/dew
+          dew --help
+          \`\`\`
+
+          ### Install (Linux)
+
+          \`\`\`sh
+          # Replace linux-amd64 with linux-arm64 on ARM
+          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-linux-amd64.tar.gz" | tar -xz
+          sudo mv dew /usr/local/bin/dew
+          dew --help
+          \`\`\`
+          EOF
+
+          gh release create "${RELEASE_TAG}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "dew ${RELEASE_TAG}" \
+            --notes-file /tmp/release_notes.md \
+            --generate-notes

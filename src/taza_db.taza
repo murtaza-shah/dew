@@ -1,0 +1,359 @@
+import core.types
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Str
+
+extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn taza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn taza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn taza_db_step!(stmt: Db.Stmt) -> i64
+extern fn taza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn taza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+pub struct HoverInfo {
+	title: str,
+	body: str,
+}
+
+pub struct DefLocation {
+	path: str,
+	line: i64,
+	name: str,
+}
+
+fn _parent_dir(p: str) -> str {
+	let n = len(p)
+	var i = n - 1
+	while i > 0 && Str.byte_at(p, i) == 47 {
+		i -= 1
+	}
+	while i > 0 && Str.byte_at(p, i) != 47 {
+		i -= 1
+	}
+	if i <= 0 {
+		return if Str.starts_with(p, "/") { "/" } else { "" }
+	}
+	return Str.substr(p, 0, i)
+}
+
+// Walk up directories from file_path (or cwd) to locate a Taza project's .taza/taza.db.
+pub fn find_project_db!(file_path: str) -> Option<(str, str)> {
+	var dir = if file_path != "" && Str.starts_with(file_path, "/") {
+		_parent_dir(file_path)
+	} else {
+		let cwd = Os.cwd!()
+		if file_path != "" && Str.contains(file_path, "/") {
+			_parent_dir("${cwd}/${file_path}")
+		} else {
+			cwd
+		}
+	}
+	var hops = 0
+	while dir != "" && hops < 16 {
+		let candidate = "${dir}/.taza/taza.db"
+		if Fs.is_file!(candidate) {
+			return Option.Some((candidate, dir))
+		}
+		let up = _parent_dir(dir)
+		if up == dir {
+			break
+		}
+		dir = up
+		hops += 1
+	}
+	return Option.None
+}
+
+fn _rel_to_root(file_path: str, root: str) -> str {
+	if Str.starts_with(file_path, "${root}/") {
+		return Str.substr(file_path, len(root) + 1, len(file_path) - len(root) - 1)
+	}
+	return file_path
+}
+
+fn _full_path(mpath: str, root: str) -> str {
+	return if Str.starts_with(mpath, "/") { mpath } else { "${root}/${mpath}" }
+}
+
+// Query .taza/taza.db for per-line author provenance ("human" | "agent" | "tool").
+pub fn load_line_authors!(file_path: str) -> Map<i64, str> {
+	var out: Map<i64, str> = Map.new()
+	if file_path == "" {
+		return out
+	}
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return out,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return out,
+	}
+	let rel = _rel_to_root(file_path, found.1)
+	let like_suffix = "%/${rel}"
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT n.start_line, n.end_line, r.author_kind FROM nodes n JOIN modules m ON m.id = n.module_id JOIN revisions r ON r.id = n.updated_rev_id WHERE n.tombstoned = 0 AND n.kind IN ('fn','struct','enum','table','const','machine') AND (m.path = ?1 OR m.path LIKE ?2) ORDER BY n.start_line"
+	)
+	taza_db_bind_str!(stmt, 1, rel)
+	taza_db_bind_str!(stmt, 2, like_suffix)
+	while taza_db_step!(stmt) == 1 {
+		let sline = taza_db_col_i64(stmt, 0)
+		let eline = taza_db_col_i64(stmt, 1)
+		let author = taza_db_col_str(stmt, 2)
+		if sline > 0 && author != "" {
+			let hi = if eline >= sline { eline } else { sline }
+			var ln = sline
+			while ln <= hi && ln <= sline + 400 {
+				out = Map.set(out, ln, author)
+				ln += 1
+			}
+		}
+	}
+	return out
+}
+
+// Query .taza/taza.db for diagnostics in the current file (errors & warnings).
+pub fn load_diagnostics!(file_path: str) -> [types.DiagItem] {
+	var out: [types.DiagItem] = []
+	if file_path == "" {
+		return out
+	}
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return out,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return out,
+	}
+	let rel = _rel_to_root(file_path, found.1)
+	let like_suffix = "%/${rel}"
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT COALESCE(n.start_line, 1), d.severity, d.message FROM diagnostics d JOIN modules m ON m.id = d.module_id LEFT JOIN nodes n ON n.id = d.node_id WHERE (m.path = ?1 OR m.path LIKE ?2) ORDER BY COALESCE(n.start_line, 1) ASC LIMIT 100"
+	)
+	taza_db_bind_str!(stmt, 1, rel)
+	taza_db_bind_str!(stmt, 2, like_suffix)
+	while taza_db_step!(stmt) == 1 {
+		let ln = taza_db_col_i64(stmt, 0)
+		let sev_s = taza_db_col_str(stmt, 1)
+		let msg = taza_db_col_str(stmt, 2)
+		let sev = if sev_s == "error" { 1 } else if sev_s == "warning" { 2 } else { 3 }
+		out = push(out, types.DiagItem { line: ln, col: 0, severity: sev, message: msg })
+	}
+	return out
+}
+
+// Query .taza/taza.db for inferred type, callers count, and last editor provenance of a symbol (K hover).
+pub fn lookup_hover!(file_path: str, symbol: str) -> Option<HoverInfo> {
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return Option.None,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return Option.None,
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT n.kind, n.name, COALESCE(NULLIF(n.inferred_type,''), COALESCE(n.type_text,'')), m.path, COALESCE(n.start_line, 1), r.author_kind, (SELECT COUNT(*) FROM edges e WHERE e.dst_node_id = n.id AND e.kind = 'calls') FROM nodes n JOIN modules m ON m.id = n.module_id JOIN revisions r ON r.id = n.updated_rev_id WHERE n.tombstoned = 0 AND n.name = ?1 AND n.kind IN ('fn','extern_fn','struct','enum','table','const','machine','let','var','param') ORDER BY CASE WHEN n.kind IN ('fn','struct','enum','table','machine') THEN 0 ELSE 1 END, n.id DESC LIMIT 1"
+	)
+	taza_db_bind_str!(stmt, 1, symbol)
+	if taza_db_step!(stmt) == 1 {
+		let kind = taza_db_col_str(stmt, 0)
+		let name = taza_db_col_str(stmt, 1)
+		let ty = taza_db_col_str(stmt, 2)
+		let mpath = taza_db_col_str(stmt, 3)
+		let ln = taza_db_col_i64(stmt, 4)
+		let author = taza_db_col_str(stmt, 5)
+		let callers = taza_db_col_i64(stmt, 6)
+		let type_part = if ty != "" { ": ${ty}" } else { "" }
+		let callers_part = if kind == "fn" { " | callers: ${callers}" } else { "" }
+		return Option.Some(HoverInfo {
+			title: "${kind} ${name}${type_part}",
+			body: "${_rel_to_root(mpath, found.1)}:${ln}  |  last edit: ${author}${callers_part}",
+		})
+	}
+	return Option.None
+}
+
+// Query .taza/taza.db for declaration location of symbol (gd go-to-definition).
+pub fn lookup_definition!(file_path: str, symbol: str) -> Option<DefLocation> {
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return Option.None,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return Option.None,
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT m.path, COALESCE(n.start_line, 1), n.name FROM nodes n JOIN modules m ON m.id = n.module_id WHERE n.tombstoned = 0 AND n.name = ?1 AND n.kind IN ('fn','struct','enum','table','const','machine') AND m.path NOT LIKE 'std/%' ORDER BY n.id ASC LIMIT 1"
+	)
+	taza_db_bind_str!(stmt, 1, symbol)
+	if taza_db_step!(stmt) == 1 {
+		let rel_path = taza_db_col_str(stmt, 0)
+		let ln = taza_db_col_i64(stmt, 1)
+		let name = taza_db_col_str(stmt, 2)
+		return Option.Some(DefLocation {
+			path: _full_path(rel_path, found.1),
+			line: ln,
+			name: name,
+		})
+	}
+	return Option.None
+}
+
+// Query .taza/taza.db for callers & callees of symbol (gr picker!).
+pub fn lookup_callers_and_callees!(file_path: str, symbol: str) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return out,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return out,
+	}
+
+	// 1. Callers (who calls `symbol`) — scoped so Stmt releases db->lock before s2 prepares
+	{
+		let s1 = taza_db_prepare!(
+			db,
+			"SELECT DISTINCT r.name, m.path, COALESCE(r.start_line, 1) FROM edges e JOIN nodes c ON c.id = e.dst_node_id JOIN nodes r ON r.id = e.src_node_id JOIN modules m ON m.id = r.module_id WHERE e.kind = 'calls' AND c.tombstoned = 0 AND r.tombstoned = 0 AND c.name = ?1 AND m.path NOT LIKE 'std/%' ORDER BY m.path, r.start_line LIMIT 60"
+		)
+		taza_db_bind_str!(s1, 1, symbol)
+		while taza_db_step!(s1) == 1 {
+			let cname = taza_db_col_str(s1, 0)
+			let mpath = taza_db_col_str(s1, 1)
+			let ln = taza_db_col_i64(s1, 2)
+			let rel = _rel_to_root(mpath, found.1)
+			out = push(out, types.PickerItem {
+				title: "← caller: ${cname}",
+				subtitle: "${rel}:${ln}",
+				path: _full_path(mpath, found.1),
+				line: ln,
+				col: 0,
+			})
+		}
+	}
+
+	// 2. Callees (what `symbol` calls)
+	{
+		let s2 = taza_db_prepare!(
+			db,
+			"SELECT DISTINCT c.name, m.path, COALESCE(c.start_line, 1) FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN nodes c ON c.id = e.dst_node_id JOIN modules m ON m.id = c.module_id WHERE e.kind = 'calls' AND r.tombstoned = 0 AND c.tombstoned = 0 AND r.name = ?1 AND m.path NOT LIKE 'std/%' ORDER BY m.path, c.start_line LIMIT 60"
+		)
+		taza_db_bind_str!(s2, 1, symbol)
+		while taza_db_step!(s2) == 1 {
+			let cname = taza_db_col_str(s2, 0)
+			let mpath = taza_db_col_str(s2, 1)
+			let ln = taza_db_col_i64(s2, 2)
+			let rel = _rel_to_root(mpath, found.1)
+			out = push(out, types.PickerItem {
+				title: "→ callee: ${cname}",
+				subtitle: "${rel}:${ln}",
+				path: _full_path(mpath, found.1),
+				line: ln,
+				col: 0,
+			})
+		}
+	}
+	return out
+}
+
+// Query .taza/taza.db for variable lifecycle events (init/assign/field_assign/capture) in the current file (gv!).
+pub fn lookup_var_lifecycle!(file_path: str, symbol: str) -> [types.VarEventInfo] {
+	var out: [types.VarEventInfo] = []
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return out,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return out,
+	}
+	let rel = _rel_to_root(file_path, found.1)
+	let like_suffix = "%/${rel}"
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT COALESCE(e.start_line, 1), e.version, e.event_kind, s.name FROM symbols s JOIN var_events e ON e.symbol_id = s.id JOIN modules m ON m.id = s.module_id WHERE s.name = ?1 AND (m.path = ?2 OR m.path LIKE ?3) ORDER BY e.start_line, e.ordinal LIMIT 80"
+	)
+	taza_db_bind_str!(stmt, 1, symbol)
+	taza_db_bind_str!(stmt, 2, rel)
+	taza_db_bind_str!(stmt, 3, like_suffix)
+	while taza_db_step!(stmt) == 1 {
+		out = push(out, types.VarEventInfo {
+			line: taza_db_col_i64(stmt, 0),
+			version: taza_db_col_i64(stmt, 1),
+			kind: taza_db_col_str(stmt, 2),
+			symbol: taza_db_col_str(stmt, 3),
+		})
+	}
+	return out
+}
+
+// Run `taza sync` and parse any `taza check` diagnostics for file_path (invoked in a background spawn worker on :w!).
+pub fn refresh_file_state!(file_path: str) -> (Map<i64, str>, [types.DiagItem], str) {
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return (Map.new(), [], ""),
+	}
+	let env_taza = Str.trim(Os.env!("TAZA_BIN"))
+	let taza_cmd = if env_taza != "" {
+		env_taza
+	} else {
+		match Os.which!("taza") {
+			Option.Some(p) => p,
+			Option.None => "",
+		}
+	}
+	if taza_cmd != "" {
+		let _ = Os.exec!(taza_cmd, ["sync"])
+	}
+	let authors = load_line_authors!(file_path)
+	var diags = load_diagnostics!(file_path)
+
+	// Also capture live compiler/rule errors from `taza check` if any
+	if taza_cmd != "" && len(diags) == 0 {
+		match Os.exec!(taza_cmd, ["check"]) {
+			Result.Ok(res) => {
+				if res.status != 0 {
+					let rel = _rel_to_root(file_path, found.1)
+					let combined = res.stderr + "\n" + res.stdout
+					for raw_line in Str.lines(combined) {
+						if Str.contains(raw_line, rel) && (Str.contains(raw_line, "error:") || Str.contains(raw_line, "warning:")) {
+							let after_file_idx = Str.find(raw_line, "${rel}:")
+							if after_file_idx >= 0 {
+								let tail = Str.substr(raw_line, after_file_idx + len(rel) + 1, len(raw_line) - after_file_idx - len(rel) - 1)
+								let colon1 = Str.find(tail, ":")
+								if colon1 > 0 {
+									let lnum = Str.parse_i64(Str.substr(tail, 0, colon1))
+									let sev = if Str.contains(raw_line, "error:") { 1 } else { 2 }
+									let err_pos = Str.find(tail, "error: ")
+									let warn_pos = Str.find(tail, "warning: ")
+									let msg = if err_pos >= 0 {
+										Str.substr(tail, err_pos + 7, len(tail) - err_pos - 7)
+									} else if warn_pos >= 0 {
+										Str.substr(tail, warn_pos + 9, len(tail) - warn_pos - 9)
+									} else {
+										tail
+									}
+									diags = push(diags, types.DiagItem { line: lnum, col: 0, severity: sev, message: msg })
+								}
+							}
+						}
+					}
+				}
+			},
+			Result.Err(_) => {},
+		}
+	}
+
+	let summary = if len(diags) > 0 { "taza check: ${len(diags)} diagnostic(s)" } else { "" }
+	return (authors, diags, summary)
+}

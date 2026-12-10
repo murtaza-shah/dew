@@ -1,0 +1,141 @@
+import core.buffer
+import std.Array
+import std.Conv
+import std.Str
+
+// Logical category of a recorded Replay Tape step.
+pub enum TapeKind {
+	Open,
+	Edit,
+	Search,
+	Save,
+}
+
+// Active filter inside the <Space>t Replay Tape panel.
+pub enum TapeFilter {
+	All,
+	Edits,
+	Searches,
+	CurrentFile,
+}
+
+// One chronological step in the cross-buffer Replay Tape.
+// Stores an ARC+COW Buffer snapshot (O(1) retain in memory; JSON-serialized to SQLite in durable mode).
+pub struct TapeEntry {
+	seq: i64,
+	ts_ms: i64,
+	kind: TapeKind,
+	path: str,
+	line: i64,
+	col: i64,
+	summary: str,
+	buf: buffer.Buffer,
+}
+
+pub fn kind_tag(k: TapeKind) -> str {
+	return match k {
+		TapeKind.Open => "open",
+		TapeKind.Edit => "edit",
+		TapeKind.Search => "search",
+		TapeKind.Save => "save",
+	}
+}
+
+pub fn parse_kind(raw: str) -> TapeKind {
+	if raw == "edit" {
+		return TapeKind.Edit
+	}
+	if raw == "search" {
+		return TapeKind.Search
+	}
+	if raw == "save" {
+		return TapeKind.Save
+	}
+	return TapeKind.Open
+}
+
+pub fn next_filter(f: TapeFilter) -> TapeFilter {
+	return match f {
+		TapeFilter.All => TapeFilter.Edits,
+		TapeFilter.Edits => TapeFilter.Searches,
+		TapeFilter.Searches => TapeFilter.CurrentFile,
+		TapeFilter.CurrentFile => TapeFilter.All,
+	}
+}
+
+pub fn filter_label(f: TapeFilter) -> str {
+	return match f {
+		TapeFilter.All => "All",
+		TapeFilter.Edits => "Edits",
+		TapeFilter.Searches => "Searches",
+		TapeFilter.CurrentFile => "File",
+	}
+}
+
+pub fn format_elapsed(ts_ms: i64) -> str {
+	let total_s = if ts_ms < 0 { 0 } else { ts_ms / 1000 }
+	let mins = total_s / 60
+	let secs = total_s % 60
+	let sec_s = if secs < 10 { "0${secs}" } else { Conv.i64_to_str(secs) }
+	return "+${mins}:${sec_s}"
+}
+
+pub fn append_entry(entries: [TapeEntry], entry: TapeEntry, max_entries: i64) -> [TapeEntry] {
+	let next = push(entries, entry)
+	if max_entries > 0 && len(next) > max_entries {
+		return Array.drop(next, len(next) - max_entries)
+	}
+	return next
+}
+
+fn _same_path(a: str, b: str) -> bool {
+	if a == "" || b == "" {
+		return a == b
+	}
+	return a == b || Str.ends_with(a, "/${b}") || Str.ends_with(b, "/${a}")
+}
+
+pub fn filter_entries(entries: [TapeEntry], f: TapeFilter, cur_path: str) -> [TapeEntry] {
+	return match f {
+		TapeFilter.All => entries,
+		TapeFilter.Edits => Array.filter(entries, |e| e.kind == TapeKind.Edit || e.kind == TapeKind.Save),
+		TapeFilter.Searches => Array.filter(entries, |e| e.kind == TapeKind.Search),
+		TapeFilter.CurrentFile => Array.filter(entries, |e| _same_path(e.path, cur_path)),
+	}
+}
+
+// Find the most recent Buffer snapshot BEFORE target_seq for the same file (for step-to-step diff highlighting!).
+pub fn prev_buffer_for(entries: [TapeEntry], target_seq: i64, path: str) -> Option<buffer.Buffer> {
+	var best: Option<buffer.Buffer> = Option.None
+	for e in entries {
+		if e.seq >= target_seq {
+			break
+		}
+		if _same_path(e.path, path) {
+			best = Option.Some(e.buf)
+		}
+	}
+	return best
+}
+
+expect {
+	format_elapsed(0) == "+0:00" && format_elapsed(65000) == "+1:05"
+}
+
+expect {
+	let b1 = buffer.from_text("a.taza", "one")
+	let b2 = buffer.from_text("a.taza", "two")
+	let b3 = buffer.from_text("b.taza", "other")
+	let e1 = TapeEntry { seq: 1, ts_ms: 0, kind: TapeKind.Open, path: "a.taza", line: 1, col: 0, summary: "open", buf: b1 }
+	let e2 = TapeEntry { seq: 2, ts_ms: 1000, kind: TapeKind.Search, path: "a.taza", line: 1, col: 0, summary: "/one", buf: b1 }
+	let e3 = TapeEntry { seq: 3, ts_ms: 2000, kind: TapeKind.Open, path: "b.taza", line: 1, col: 0, summary: "open", buf: b3 }
+	let e4 = TapeEntry { seq: 4, ts_ms: 3000, kind: TapeKind.Edit, path: "a.taza", line: 1, col: 0, summary: "insert", buf: b2 }
+	let all = [e1, e2, e3, e4]
+	let edits = filter_entries(all, TapeFilter.Edits, "a.taza")
+	let prev = prev_buffer_for(all, 4, "a.taza")
+	let prev_ok = match prev {
+		Option.Some(pb) => buffer.line_at(pb, 0) == "one",
+		Option.None => false,
+	}
+	len(edits) == 1 && edits[0].seq == 4 && prev_ok
+}

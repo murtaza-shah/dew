@@ -1,0 +1,144 @@
+import std.Str
+import std.Term
+
+pub struct TokenSpan {
+	start: i64,
+	end: i64,
+	style: Term.Style,
+}
+
+pub fn style_keyword() -> Term.Style {
+	return Term.style() |> Term.fg(Term.Color.Magenta) |> Term.bold
+}
+
+pub fn style_type() -> Term.Style {
+	return Term.style() |> Term.fg(Term.Color.Yellow)
+}
+
+pub fn style_effect() -> Term.Style {
+	return Term.style() |> Term.fg(Term.Color.BrightRed) |> Term.bold
+}
+
+pub fn style_string() -> Term.Style {
+	return Term.style() |> Term.fg(Term.Color.Green)
+}
+
+pub fn style_number() -> Term.Style {
+	return Term.style() |> Term.fg(Term.Color.Cyan)
+}
+
+pub fn style_comment() -> Term.Style {
+	return Term.style() |> Term.fg(Term.Color.BrightBlack) |> Term.italic
+}
+
+pub fn style_plain() -> Term.Style {
+	return Term.style()
+}
+
+fn _is_ident_start(b: i64) -> bool {
+	return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn _is_ident_cont(b: i64) -> bool {
+	return _is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn _is_keyword(w: str) -> bool {
+	return w == "fn" || w == "let" || w == "var" || w == "const" || w == "pub" || w == "import" || w == "as" || w == "struct" || w == "enum" || w == "table" || w == "machine" || w == "strict" || w == "state" || w == "initial" || w == "context" || w == "on" || w == "if" || w == "else" || w == "match" || w == "for" || w == "in" || w == "while" || w == "return" || w == "break" || w == "continue" || w == "defer" || w == "spawn" || w == "sql" || w == "comptime" || w == "expect" || w == "dbg" || w == "extern" || w == "true" || w == "false"
+}
+
+fn _is_builtin_type(w: str) -> bool {
+	return w == "i64" || w == "f64" || w == "bool" || w == "str" || w == "void" || w == "Option" || w == "Result" || w == "Map" || w == "Set" || w == "Cell" || w == "Chan" || w == "Task"
+}
+
+// Pure syntax tokenizer for Taza & C-like source lines.
+pub fn highlight_line(line: str, enabled: bool) -> [TokenSpan] {
+	let n = len(line)
+	if !enabled || n == 0 {
+		return []
+	}
+	var out: [TokenSpan] = []
+	var i = 0
+	while i < n {
+		let b = Str.byte_at(line, i)
+
+		// Line comment: // ...
+		if b == 47 && i + 1 < n && Str.byte_at(line, i + 1) == 47 {
+			out = push(out, TokenSpan { start: i, end: n, style: style_comment() })
+			break
+		}
+
+		// String literal: "..."
+		if b == 34 {
+			let s0 = i
+			i += 1
+			while i < n {
+				let c = Str.byte_at(line, i)
+				if c == 92 && i + 1 < n {
+					i += 2
+					continue
+				}
+				i += 1
+				if c == 34 {
+					break
+				}
+			}
+			out = push(out, TokenSpan { start: s0, end: i, style: style_string() })
+			continue
+		}
+
+		// Number literal
+		if b >= 48 && b <= 57 {
+			let s0 = i
+			i += 1
+			while i < n {
+				let c = Str.byte_at(line, i)
+				if (c >= 48 && c <= 57) || c == 46 || c == 95 {
+					i += 1
+				} else {
+					break
+				}
+			}
+			out = push(out, TokenSpan { start: s0, end: i, style: style_number() })
+			continue
+		}
+
+		// Identifier, keyword, PascalCase type, or effectful name!
+		if _is_ident_start(b) {
+			let s0 = i
+			i += 1
+			while i < n && _is_ident_cont(Str.byte_at(line, i)) {
+				i += 1
+			}
+			var has_bang = false
+			if i < n && Str.byte_at(line, i) == 33 {
+				has_bang = true
+				i += 1
+			}
+			let word = Str.substr(line, s0, i - s0)
+			if has_bang {
+				out = push(out, TokenSpan { start: s0, end: i, style: style_effect() })
+			} else if _is_keyword(word) {
+				out = push(out, TokenSpan { start: s0, end: i, style: style_keyword() })
+			} else if _is_builtin_type(word) || (b >= 65 && b <= 90) {
+				out = push(out, TokenSpan { start: s0, end: i, style: style_type() })
+			}
+			continue
+		}
+
+		// Pipeline |> highlight
+		if b == 124 && i + 1 < n && Str.byte_at(line, i + 1) == 62 {
+			out = push(out, TokenSpan { start: i, end: i + 2, style: style_keyword() })
+			i += 2
+			continue
+		}
+
+		i += 1
+	}
+	return out
+}
+
+expect {
+	let toks = highlight_line("fn main!() -> i64 { return 42 } // hi", true)
+	len(toks) == 6
+}

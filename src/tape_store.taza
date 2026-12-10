@@ -1,0 +1,98 @@
+import core.buffer
+import core.tape
+import std.Db
+import std.Fs
+import std.Str
+
+// Compile-time checked SQLite schema for ephemeral (:memory:) and durable (tape.db) Replay Tapes.
+pub table TapeRow {
+	seq: i64 primary_key,
+	ts_ms: i64,
+	kind: str,
+	path: str,
+	line: i64,
+	col: i64,
+	summary: str,
+	buf_json: str,
+}
+
+pub struct TapeStore {
+	db: Db.Db,
+	durable: bool,
+	db_path: str,
+	max_entries: i64,
+}
+
+pub fn open!(path_or_mem: str, durable: bool, max_entries: i64) -> Result<TapeStore, str> {
+	let db = Db.open!(path_or_mem)?
+	let _ = Db.exec!(
+		db,
+		"CREATE TABLE IF NOT EXISTS TapeRow (seq INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL, summary TEXT NOT NULL, buf_json TEXT NOT NULL)"
+	)?
+	return Result.Ok(TapeStore {
+		db: db,
+		durable: durable,
+		db_path: path_or_mem,
+		max_entries: max_entries,
+	})
+}
+
+pub fn load_all!(store: TapeStore) -> [tape.TapeEntry] {
+	let rows = sql(store.db) { SELECT * FROM TapeRow ORDER BY seq }
+	var out: [tape.TapeEntry] = []
+	for r in rows {
+		match from_json<buffer.Buffer>(r.buf_json) {
+			Result.Ok(b) => {
+				out = push(out, tape.TapeEntry {
+					seq: r.seq,
+					ts_ms: r.ts_ms,
+					kind: tape.parse_kind(r.kind),
+					path: r.path,
+					line: r.line,
+					col: r.col,
+					summary: r.summary,
+					buf: b,
+				})
+			},
+			Result.Err(_) => {},
+		}
+	}
+	return out
+}
+
+pub fn record!(store: TapeStore, entry: tape.TapeEntry) -> void {
+	let seq = entry.seq
+	let ts_ms = entry.ts_ms
+	let kind = tape.kind_tag(entry.kind)
+	let path = entry.path
+	let line = entry.line
+	let col = entry.col
+	let summary = entry.summary
+	let buf_json = to_json(entry.buf)
+	let _ = sql(store.db) {
+		INSERT INTO TapeRow(seq, ts_ms, kind, path, line, col, summary, buf_json) VALUES($seq, $ts_ms, $kind, $path, $line, $col, $summary, $buf_json)
+	}
+	if store.max_entries > 0 {
+		let cutoff = seq - store.max_entries
+		if cutoff > 0 {
+			let _ = sql(store.db) { DELETE FROM TapeRow WHERE seq <= $cutoff }
+		}
+	}
+}
+
+pub fn clear_file!(tape_path: str) -> Result<bool, str> {
+	var removed = false
+	if Fs.exists!(tape_path) {
+		let _ = Fs.remove!(tape_path)?
+		removed = true
+	}
+	let wal = "${tape_path}-wal"
+	if Fs.exists!(wal) {
+		let _ = Fs.remove!(wal)
+	}
+	let shm = "${tape_path}-shm"
+	if Fs.exists!(shm) {
+		let _ = Fs.remove!(shm)
+	}
+	return Result.Ok(removed)
+}

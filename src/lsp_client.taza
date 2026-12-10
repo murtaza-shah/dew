@@ -1,0 +1,633 @@
+import async_jobs
+import core.types
+import std.Conv
+import std.Fs
+import std.Json
+import std.Map
+import std.Os
+import std.Str
+import std.Sync
+
+pub struct LspClient {
+	lang_id: str,
+	server_name: str,
+	proc: Os.Proc,
+	mu: Sync.Mutex,
+	next_id: Cell<i64>,
+	pending: Cell<Map<i64, str>>,
+	versions: Cell<Map<str, i64>>,
+	alive: Cell<bool>,
+}
+
+pub struct LspManager {
+	mu: Sync.Mutex,
+	clients: Cell<Map<str, LspClient>>,
+	tried: Cell<Map<str, bool>>,
+}
+
+pub fn manager_new!() -> LspManager {
+	let empty_c: Map<str, LspClient> = Map.new()
+	let empty_t: Map<str, bool> = Map.new()
+	return LspManager {
+		mu: Sync.mutex_new!(),
+		clients: cell_new!(empty_c),
+		tried: cell_new!(empty_t),
+	}
+}
+
+pub fn abs_path!(path: str) -> str {
+	if path == "" || Str.starts_with(path, "/") {
+		return path
+	}
+	return "${Os.cwd!()}/${path}"
+}
+
+pub fn path_to_uri(abs: str) -> str {
+	return "file://${abs}"
+}
+
+pub fn uri_to_path(uri: str) -> str {
+	if Str.starts_with(uri, "file://") {
+		return Str.substr(uri, 7, len(uri) - 7)
+	}
+	return uri
+}
+
+pub fn detect_language(path: str) -> str {
+	if Str.ends_with(path, ".taza") {
+		return "taza"
+	}
+	if Str.ends_with(path, ".py") {
+		return "python"
+	}
+	if Str.ends_with(path, ".ts") || Str.ends_with(path, ".tsx") {
+		return "typescript"
+	}
+	if Str.ends_with(path, ".js") || Str.ends_with(path, ".jsx") {
+		return "javascript"
+	}
+	if Str.ends_with(path, ".rs") {
+		return "rust"
+	}
+	if Str.ends_with(path, ".go") {
+		return "go"
+	}
+	if Str.ends_with(path, ".odin") {
+		return "odin"
+	}
+	if Str.ends_with(path, ".c") || Str.ends_with(path, ".h") {
+		return "c"
+	}
+	if Str.ends_with(path, ".cpp") || Str.ends_with(path, ".cc") || Str.ends_with(path, ".hpp") {
+		return "cpp"
+	}
+	return ""
+}
+
+fn _resolve_server_cmd!(lang_id: str) -> Option<(str, [str], str)> {
+	// Optional user override: DEW_LSP_CMD="cmd arg1 arg2"
+	let override_cmd = Str.trim(Os.env!("DEW_LSP_CMD"))
+	if override_cmd != "" {
+		let parts = Str.split(override_cmd, " ")
+		if len(parts) > 0 && parts[0] != "" {
+			var argv: [str] = []
+			var i = 1
+			while i < len(parts) {
+				if parts[i] != "" {
+					argv = push(argv, parts[i])
+				}
+				i += 1
+			}
+			return Option.Some((parts[0], argv, parts[0]))
+		}
+	}
+
+	if lang_id == "taza" {
+		let env_taza = Str.trim(Os.env!("TAZA_BIN"))
+		if env_taza != "" {
+			return Option.Some((env_taza, ["lsp"], "taza lsp"))
+		}
+		match Os.which!("taza") {
+			Option.Some(p) => return Option.Some((p, ["lsp"], "taza lsp")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "python" {
+		match Os.which!("pyright-langserver") {
+			Option.Some(p) => return Option.Some((p, ["--stdio"], "pyright")),
+			Option.None => {},
+		}
+		match Os.which!("basedpyright-langserver") {
+			Option.Some(p) => return Option.Some((p, ["--stdio"], "basedpyright")),
+			Option.None => {},
+		}
+		match Os.which!("pylsp") {
+			Option.Some(p) => return Option.Some((p, [], "pylsp")),
+			Option.None => {},
+		}
+		match Os.which!("ruff") {
+			Option.Some(p) => return Option.Some((p, ["server"], "ruff")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "typescript" || lang_id == "javascript" {
+		match Os.which!("typescript-language-server") {
+			Option.Some(p) => return Option.Some((p, ["--stdio"], "tsserver")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "rust" {
+		match Os.which!("rust-analyzer") {
+			Option.Some(p) => return Option.Some((p, [], "rust-analyzer")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "go" {
+		match Os.which!("gopls") {
+			Option.Some(p) => return Option.Some((p, [], "gopls")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "odin" {
+		match Os.which!("ols") {
+			Option.Some(p) => return Option.Some((p, [], "ols")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "c" || lang_id == "cpp" {
+		match Os.which!("clangd") {
+			Option.Some(p) => return Option.Some((p, [], "clangd")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	return Option.None
+}
+
+fn _send_raw!(client: LspClient, json_body: str) -> void {
+	if !cell_get!(client.alive) {
+		return
+	}
+	let frame = "Content-Length: ${len(json_body)}\r\n\r\n${json_body}"
+	let _ = Os.proc_write!(client.proc, frame)
+}
+
+fn _send_notification!(client: LspClient, method: str, params_json: str) -> void {
+	let body = Json.object([
+		Json.entry("jsonrpc", Json.encode_str("2.0")),
+		Json.entry("method", Json.encode_str(method)),
+		Json.entry("params", params_json),
+	])
+	_send_raw!(client, body)
+}
+
+fn _send_request!(client: LspClient, tag: str, method: str, params_json: str) -> i64 {
+	let id = Sync.with_mutex!(client.mu, || {
+		let cur = cell_get!(client.next_id)
+		cell_set!(client.next_id, cur + 1)
+		let p = cell_get!(client.pending)
+		cell_set!(client.pending, Map.set(p, cur, tag))
+		cur
+	})
+	let body = Json.object([
+		Json.entry("jsonrpc", Json.encode_str("2.0")),
+		Json.entry("id", Json.encode_i64(id)),
+		Json.entry("method", Json.encode_str(method)),
+		Json.entry("params", params_json),
+	])
+	_send_raw!(client, body)
+	return id
+}
+
+fn _extract_hover_text(res: Json.Value) -> str {
+	let contents = Json.get(res, "contents")
+	let k = Json.kind(contents)
+	if k == "string" {
+		return Json.as_str(contents)
+	}
+	if k == "object" {
+		return Json.str_or(contents, "value", "")
+	}
+	if k == "array" {
+		var parts: [str] = []
+		for it in Json.array_items(contents) {
+			let ik = Json.kind(it)
+			if ik == "string" {
+				parts = push(parts, Json.as_str(it))
+			} else if ik == "object" {
+				let v = Json.str_or(it, "value", "")
+				if v != "" {
+					parts = push(parts, v)
+				}
+			}
+		}
+		return Str.join(parts, " | ")
+	}
+	return ""
+}
+
+fn _parse_location(v: Json.Value) -> Option<(str, i64, i64)> {
+	if Json.kind(v) != "object" {
+		return Option.None
+	}
+	let uri = if Json.has(v, "uri") {
+		Json.str_or(v, "uri", "")
+	} else {
+		Json.str_or(v, "targetUri", "")
+	}
+	if uri == "" {
+		return Option.None
+	}
+	let range = if Json.has(v, "range") {
+		Json.get(v, "range")
+	} else {
+		Json.get(v, "targetSelectionRange")
+	}
+	let start = Json.get(range, "start")
+	let line0 = Json.i64_or(start, "line", 0)
+	let col0 = Json.i64_or(start, "character", 0)
+	return Option.Some((uri_to_path(uri), line0, col0))
+}
+
+fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> void {
+	let doc = match Json.parse(payload) {
+		Result.Ok(v) => v,
+		Result.Err(_) => return,
+	}
+
+	// Notification from server (e.g. textDocument/publishDiagnostics)
+	if Json.has(doc, "method") && !Json.has(doc, "id") {
+		let method = Json.str_or(doc, "method", "")
+		if method == "textDocument/publishDiagnostics" {
+			let params = Json.get(doc, "params")
+			let uri = Json.str_or(params, "uri", "")
+			let fpath = uri_to_path(uri)
+			var out: [types.DiagItem] = []
+			for d in Json.array_items(Json.get(params, "diagnostics")) {
+				let start = Json.path(d, "range.start")
+				let ln = Json.i64_or(start, "line", 0) + 1
+				let col = Json.i64_or(start, "character", 0)
+				let sev = Json.i64_or(d, "severity", 1)
+				let msg = Str.replace(Json.str_or(d, "message", ""), "\n", " ")
+				out = push(out, types.DiagItem { line: ln, col: col, severity: sev, message: msg })
+			}
+			async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDiagnostics((fpath, out)))
+		}
+		return
+	}
+
+	// Response to one of our requests
+	if Json.has(doc, "id") && Json.has(doc, "result") {
+		let id = Json.i64_or(doc, "id", -1)
+		let tag_opt = Sync.with_mutex!(client.mu, || {
+			let p = cell_get!(client.pending)
+			let found = Map.get(p, id)
+			cell_set!(client.pending, Map.remove(p, id))
+			found
+		})
+		let tag = match tag_opt {
+			Option.Some(t) => t,
+			Option.None => return,
+		}
+		let res = Json.get(doc, "result")
+
+		if tag == "init" {
+			_send_notification!(client, "initialized", "{}")
+			async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP ready: ${client.server_name}"))
+			return
+		}
+
+		if Json.is_null(res) {
+			if tag == "hover" {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no hover info"))
+			} else if tag == "def" {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: definition not found"))
+			} else if Str.starts_with(tag, "refs:") {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no references found"))
+			}
+			return
+		}
+
+		if tag == "hover" {
+			let raw_text = Str.trim(_extract_hover_text(res))
+			if raw_text != "" {
+				let lines = Str.lines(raw_text)
+				var clean: [str] = []
+				for l in lines {
+					let t = Str.trim(l)
+					if t != "" && !Str.starts_with(t, "```") && t != "---" {
+						clean = push(clean, t)
+					}
+				}
+				let title = if len(clean) > 0 { clean[0] } else { raw_text }
+				let body = if len(clean) > 1 { Str.join(clean, "  |  ") } else { "${client.server_name}" }
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspHover((title, body)))
+			} else {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no hover info"))
+			}
+			return
+		}
+
+		if tag == "def" {
+			let k = Json.kind(res)
+			let loc_opt = if k == "object" {
+				_parse_location(res)
+			} else if k == "array" {
+				let arr = Json.array_items(res)
+				if len(arr) > 0 { _parse_location(arr[0]) } else { Option.None }
+			} else {
+				Option.None
+			}
+			match loc_opt {
+				Option.Some(loc) => async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinition(loc)),
+				Option.None => async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: definition not found")),
+			}
+			return
+		}
+
+		if Str.starts_with(tag, "refs:") {
+			let sym = Str.substr(tag, 5, len(tag) - 5)
+			var items: [types.PickerItem] = []
+			for loc_v in Json.array_items(res) {
+				match _parse_location(loc_v) {
+					Option.Some(loc) => {
+						items = push(items, types.PickerItem {
+							title: "${loc.0}:${loc.1 + 1}",
+							subtitle: "col ${loc.2 + 1}",
+							path: loc.0,
+							line: loc.1 + 1,
+							col: loc.2,
+						})
+					},
+					Option.None => {},
+				}
+			}
+			if len(items) > 0 {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspReferences((sym, items)))
+			} else {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no references for '${sym}'"))
+			}
+			return
+		}
+	}
+}
+
+fn _spawn_reader!(client: LspClient, bus: async_jobs.BgBus) -> void {
+	let _t = spawn || {
+		while cell_get!(client.alive) {
+			var content_len = -1
+			var eof = false
+			while true {
+				match Os.proc_read_line!(client.proc) {
+					Result.Ok(opt) => match opt {
+						Option.None => {
+							eof = true
+							break
+						},
+						Option.Some(line) => {
+							if line == "" {
+								break
+							}
+							let low = Str.lower(line)
+							if Str.starts_with(low, "content-length:") {
+								let val = Str.trim(Str.substr(line, 15, len(line) - 15))
+								match Conv.parse_i64(val) {
+									Result.Ok(n) => {
+										content_len = n
+									},
+									Result.Err(_) => {},
+								}
+							}
+						},
+					},
+					Result.Err(_) => {
+						eof = true
+						break
+					},
+				}
+			}
+			if eof {
+				break
+			}
+			if content_len > 0 {
+				match Os.proc_read_exact!(client.proc, content_len) {
+					Result.Ok(opt) => match opt {
+						Option.Some(payload) => _handle_incoming!(client, payload, bus),
+						Option.None => break,
+					},
+					Result.Err(_) => break,
+				}
+			}
+		}
+		cell_set!(client.alive, false)
+	}
+}
+
+fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.BgBus) -> Option<LspClient> {
+	if lang_id == "" {
+		return Option.None
+	}
+	let existing = Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id))
+	match existing {
+		Option.Some(c) => return Option.Some(c),
+		Option.None => {},
+	}
+	let already_tried = Sync.with_mutex!(mgr.mu, || Map.get_or(cell_get!(mgr.tried), lang_id, false))
+	if already_tried {
+		return Option.None
+	}
+	let _ = Sync.with_mutex!(mgr.mu, || {
+		cell_set!(mgr.tried, Map.set(cell_get!(mgr.tried), lang_id, true))
+		0
+	})
+
+	let (cmd, argv, sname) = match _resolve_server_cmd!(lang_id) {
+		Option.Some(spec) => spec,
+		Option.None => return Option.None,
+	}
+	let proc = match Os.spawn_proc!(cmd, argv) {
+		Result.Ok(p) => p,
+		Result.Err(_) => return Option.None,
+	}
+	let empty_p: Map<i64, str> = Map.new()
+	let empty_v: Map<str, i64> = Map.new()
+	let client = LspClient {
+		lang_id: lang_id,
+		server_name: sname,
+		proc: proc,
+		mu: Sync.mutex_new!(),
+		next_id: cell_new!(1),
+		pending: cell_new!(empty_p),
+		versions: cell_new!(empty_v),
+		alive: cell_new!(true),
+	}
+	let _ = Sync.with_mutex!(mgr.mu, || {
+		cell_set!(mgr.clients, Map.set(cell_get!(mgr.clients), lang_id, client))
+		0
+	})
+
+	_spawn_reader!(client, bus)
+
+	let root_uri = path_to_uri(abs_path!(root_dir))
+	let init_params = Json.object([
+		Json.entry("processId", Json.null()),
+		Json.entry("rootUri", Json.encode_str(root_uri)),
+		Json.entry("capabilities", "{}"),
+	])
+	let _ = _send_request!(client, "init", "initialize", init_params)
+	return Option.Some(client)
+}
+
+pub fn ensure_open!(mgr: LspManager, file_path: str, text: str, root_dir: str, bus: async_jobs.BgBus) -> void {
+	let lang_id = detect_language(file_path)
+	let client = match _get_or_start!(mgr, lang_id, root_dir, bus) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	let uri = path_to_uri(abs_path!(file_path))
+	let already = Sync.with_mutex!(client.mu, || Map.has(cell_get!(client.versions), uri))
+	if already {
+		return
+	}
+	let _ = Sync.with_mutex!(client.mu, || {
+		cell_set!(client.versions, Map.set(cell_get!(client.versions), uri, 1))
+		0
+	})
+	let td = Json.object([
+		Json.entry("uri", Json.encode_str(uri)),
+		Json.entry("languageId", Json.encode_str(lang_id)),
+		Json.entry("version", Json.encode_i64(1)),
+		Json.entry("text", Json.encode_str(text)),
+	])
+	_send_notification!(client, "textDocument/didOpen", Json.object([Json.entry("textDocument", td)]))
+}
+
+pub fn did_change!(mgr: LspManager, file_path: str, text: str) -> void {
+	let lang_id = detect_language(file_path)
+	if lang_id == "" {
+		return
+	}
+	let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	let uri = path_to_uri(abs_path!(file_path))
+	let ver = Sync.with_mutex!(client.mu, || {
+		let vs = cell_get!(client.versions)
+		let nxt = Map.get_or(vs, uri, 0) + 1
+		cell_set!(client.versions, Map.set(vs, uri, nxt))
+		nxt
+	})
+	let td = Json.object([
+		Json.entry("uri", Json.encode_str(uri)),
+		Json.entry("version", Json.encode_i64(ver)),
+	])
+	let change = Json.object([Json.entry("text", Json.encode_str(text))])
+	let params = Json.object([
+		Json.entry("textDocument", td),
+		Json.entry("contentChanges", Json.array([change])),
+	])
+	_send_notification!(client, "textDocument/didChange", params)
+}
+
+pub fn did_save!(mgr: LspManager, file_path: str, text: str) -> void {
+	let lang_id = detect_language(file_path)
+	if lang_id == "" {
+		return
+	}
+	let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	let uri = path_to_uri(abs_path!(file_path))
+	let params = Json.object([
+		Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(uri))])),
+		Json.entry("text", Json.encode_str(text)),
+	])
+	_send_notification!(client, "textDocument/didSave", params)
+}
+
+pub fn did_close!(mgr: LspManager, file_path: str) -> void {
+	let lang_id = detect_language(file_path)
+	if lang_id == "" {
+		return
+	}
+	let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	let uri = path_to_uri(abs_path!(file_path))
+	let _ = Sync.with_mutex!(client.mu, || {
+		cell_set!(client.versions, Map.remove(cell_get!(client.versions), uri))
+		0
+	})
+	let params = Json.object([
+		Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(uri))])),
+	])
+	_send_notification!(client, "textDocument/didClose", params)
+}
+
+fn _pos_params(uri: str, row0: i64, col0: i64) -> str {
+	return Json.object([
+		Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(uri))])),
+		Json.entry("position", Json.object([
+			Json.entry("line", Json.encode_i64(row0)),
+			Json.entry("character", Json.encode_i64(col0)),
+		])),
+	])
+}
+
+pub fn request_hover!(mgr: LspManager, file_path: str, row0: i64, col0: i64) -> bool {
+	let lang_id = detect_language(file_path)
+	let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+		Option.Some(c) => c,
+		Option.None => return false,
+	}
+	let _ = _send_request!(client, "hover", "textDocument/hover", _pos_params(path_to_uri(abs_path!(file_path)), row0, col0))
+	return true
+}
+
+pub fn request_definition!(mgr: LspManager, file_path: str, row0: i64, col0: i64) -> bool {
+	let lang_id = detect_language(file_path)
+	let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+		Option.Some(c) => c,
+		Option.None => return false,
+	}
+	let _ = _send_request!(client, "def", "textDocument/definition", _pos_params(path_to_uri(abs_path!(file_path)), row0, col0))
+	return true
+}
+
+pub fn request_references!(mgr: LspManager, file_path: str, row0: i64, col0: i64, sym: str) -> bool {
+	let lang_id = detect_language(file_path)
+	let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+		Option.Some(c) => c,
+		Option.None => return false,
+	}
+	let params = Json.object([
+		Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(path_to_uri(abs_path!(file_path))))])),
+		Json.entry("position", Json.object([
+			Json.entry("line", Json.encode_i64(row0)),
+			Json.entry("character", Json.encode_i64(col0)),
+		])),
+		Json.entry("context", Json.object([Json.entry("includeDeclaration", Json.encode_bool(true))])),
+	])
+	let _ = _send_request!(client, "refs:${sym}", "textDocument/references", params)
+	return true
+}
+
+pub fn shutdown_all!(mgr: LspManager) -> void {
+	let cs = Sync.with_mutex!(mgr.mu, || Map.values(cell_get!(mgr.clients)))
+	for c in cs {
+		cell_set!(c.alive, false)
+		let _ = _send_request!(c, "shutdown", "shutdown", Json.null())
+		_send_notification!(c, "exit", Json.null())
+		Os.proc_close_stdin!(c.proc)
+		Os.proc_kill!(c.proc)
+	}
+}

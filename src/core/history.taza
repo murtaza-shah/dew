@@ -1,0 +1,269 @@
+import core.buffer
+
+// Single node in an ARC+COW branching undo tree.
+// Storing full Buffer snapshots is O(1) retain thanks to Taza's ARC + copy-on-write semantics.
+pub struct UndoNode {
+	id: i64,
+	parent: i64,
+	children: [i64],
+	active_child: i64,
+	buf: buffer.Buffer,
+	label: str,
+}
+
+// Branching undo tree: undoing and editing creates a sibling branch without losing alternate timelines.
+pub struct History {
+	nodes: [UndoNode],
+	current: i64,
+}
+
+pub fn init(initial: buffer.Buffer) -> History {
+	let root = UndoNode {
+		id: 0,
+		parent: -1,
+		children: [],
+		active_child: -1,
+		buf: initial,
+		label: "open",
+	}
+	return History {
+		nodes: [root],
+		current: 0,
+	}
+}
+
+pub fn current_node(h: History) -> UndoNode {
+	return h.nodes[h.current]
+}
+
+pub fn commit(h: History, next_buf: buffer.Buffer, label: str) -> History {
+	let cur = h.nodes[h.current]
+	if cur.buf.lines == next_buf.lines {
+		return h
+	}
+	let new_id = len(h.nodes)
+	let node = UndoNode {
+		id: new_id,
+		parent: h.current,
+		children: [],
+		active_child: -1,
+		buf: next_buf,
+		label: label,
+	}
+	let updated_parent = UndoNode {
+		..cur,
+		children: push(cur.children, new_id),
+		active_child: len(cur.children),
+	}
+	var nodes = h.nodes
+	nodes[h.current] = updated_parent
+	nodes = push(nodes, node)
+	return History {
+		nodes: nodes,
+		current: new_id,
+	}
+}
+
+pub fn can_undo(h: History) -> bool {
+	return h.nodes[h.current].parent >= 0
+}
+
+pub fn can_redo(h: History) -> bool {
+	let cur = h.nodes[h.current]
+	return len(cur.children) > 0
+}
+
+pub fn undo(h: History) -> Option<(History, buffer.Buffer)> {
+	let cur = h.nodes[h.current]
+	if cur.parent < 0 {
+		return Option.None
+	}
+	let parent = h.nodes[cur.parent]
+	return Option.Some((History { ..h, current: cur.parent }, parent.buf))
+}
+
+pub fn redo(h: History) -> Option<(History, buffer.Buffer)> {
+	let cur = h.nodes[h.current]
+	if len(cur.children) == 0 {
+		return Option.None
+	}
+	let cidx = if cur.active_child >= 0 && cur.active_child < len(cur.children) {
+		cur.active_child
+	} else {
+		len(cur.children) - 1
+	}
+	let next_id = cur.children[cidx]
+	return Option.Some((History { ..h, current: next_id }, h.nodes[next_id].buf))
+}
+
+// Switch to an alternate sibling branch (delta = +1 or -1) from the same parent revision.
+pub fn switch_branch(h: History, delta: i64) -> Option<(History, buffer.Buffer, str)> {
+	let cur = h.nodes[h.current]
+	if cur.parent < 0 {
+		return Option.None
+	}
+	let parent = h.nodes[cur.parent]
+	let n = len(parent.children)
+	if n <= 1 {
+		return Option.None
+	}
+	var pos = 0
+	var i = 0
+	while i < n {
+		if parent.children[i] == cur.id {
+			pos = i
+			break
+		}
+		i += 1
+	}
+	let next_pos = (pos + delta + n * 4) % n
+	let next_id = parent.children[next_pos]
+	var nodes = h.nodes
+	nodes[cur.parent] = UndoNode { ..parent, active_child: next_pos }
+	let msg = "branch ${next_pos + 1}/${n} (#${next_id}: ${nodes[next_id].label})"
+	return Option.Some((History { nodes: nodes, current: next_id }, nodes[next_id].buf, msg))
+}
+
+// Compact status badge showing current revision id and sibling branches if any.
+pub fn badge(h: History) -> str {
+	let cur = h.nodes[h.current]
+	let total = len(h.nodes) - 1
+	if cur.parent >= 0 {
+		let parent = h.nodes[cur.parent]
+		if len(parent.children) > 1 {
+			var idx = 1
+			var i = 0
+			while i < len(parent.children) {
+				if parent.children[i] == cur.id {
+					idx = i + 1
+					break
+				}
+				i += 1
+			}
+			return "rev #${cur.id}/${total} [b${idx}/${len(parent.children)}]"
+		}
+	}
+	if len(cur.children) > 1 {
+		return "rev #${cur.id}/${total} (${len(cur.children)} branches)"
+	}
+	return "rev #${cur.id}/${total}"
+}
+
+// One visual row of the rendered branching undo tree side panel.
+pub struct TreeRow {
+	node_id: i64,
+	prefix: str,
+	label: str,
+	is_current: bool,
+}
+
+fn _flatten_rec(h: History, id: i64, indent: str, is_root: bool, is_last: bool, acc: [TreeRow]) -> [TreeRow] {
+	let node = h.nodes[id]
+	let connector = if is_root {
+		""
+	} else if is_last {
+		"└─"
+	} else {
+		"├─"
+	}
+	let marker = if id == h.current { "●" } else { "○" }
+	var out = push(acc, TreeRow {
+		node_id: id,
+		prefix: "${indent}${connector}${marker}",
+		label: "#${id} ${node.label}",
+		is_current: id == h.current,
+	})
+	let next_indent = if is_root {
+		""
+	} else if is_last {
+		"${indent}  "
+	} else {
+		"${indent}│ "
+	}
+	let n = len(node.children)
+	var i = 0
+	while i < n {
+		out = _flatten_rec(h, node.children[i], next_indent, false, i == n - 1, out)
+		i += 1
+	}
+	return out
+}
+
+// Flatten the branching undo tree into visual rows for the <Space>u UndoTree panel.
+pub fn flatten_tree(h: History) -> [TreeRow] {
+	if len(h.nodes) == 0 {
+		return []
+	}
+	return _flatten_rec(h, 0, "", true, true, [])
+}
+
+// O(1) ARC retain of a revision's Buffer snapshot for live speculative time-travel preview!
+pub fn node_buffer(h: History, node_id: i64) -> Option<buffer.Buffer> {
+	if node_id < 0 || node_id >= len(h.nodes) {
+		return Option.None
+	}
+	return Option.Some(h.nodes[node_id].buf)
+}
+
+// Jump directly to any node_id in the undo tree, updating active_child pointers along its ancestry.
+pub fn jump_to(h: History, node_id: i64) -> Option<(History, buffer.Buffer)> {
+	if node_id < 0 || node_id >= len(h.nodes) {
+		return Option.None
+	}
+	var nodes = h.nodes
+	var child_id = node_id
+	var par_id = nodes[child_id].parent
+	var guard = 0
+	while par_id >= 0 && guard < 10000 {
+		let par = nodes[par_id]
+		var k = 0
+		while k < len(par.children) {
+			if par.children[k] == child_id {
+				nodes[par_id] = UndoNode { ..par, active_child: k }
+				break
+			}
+			k += 1
+		}
+		child_id = par_id
+		par_id = nodes[child_id].parent
+		guard += 1
+	}
+	return Option.Some((History { nodes: nodes, current: node_id }, nodes[node_id].buf))
+}
+
+expect {
+	// Visual undo tree flatten + direct jump_to across branches
+	let b0 = buffer.from_text("t.taza", "root")
+	let b1 = buffer.insert_str(b0, "1_")
+	let b2 = buffer.insert_str(b0, "2_")
+	let h1 = init(b0) |> commit(b1, "branch1")
+	match undo(h1) {
+		Option.Some(u) => {
+			let h2 = commit(u.0, b2, "branch2")
+			let rows = flatten_tree(h2)
+			match jump_to(h2, 1) {
+				Option.Some(j) => len(rows) == 3 && j.0.current == 1 && buffer.line_at(j.1, 0) == "1_root",
+				Option.None => false,
+			}
+		},
+		Option.None => false,
+	}
+}
+
+expect {
+	// Branching undo tree test: edit A -> undo -> edit B -> switch_branch back to A!
+	let b0 = buffer.from_text("t.taza", "hello")
+	let bA = buffer.insert_str(b0, "A_")
+	let bB = buffer.insert_str(b0, "B_")
+	let h1 = init(b0) |> commit(bA, "edit A")
+	match undo(h1) {
+		Option.Some(u) => {
+			let h2 = commit(u.0, bB, "edit B")
+			match switch_branch(h2, -1) {
+				Option.Some(sw) => buffer.line_at(sw.1, 0) == "A_hello",
+				Option.None => false,
+			}
+		},
+		Option.None => false,
+	}
+}

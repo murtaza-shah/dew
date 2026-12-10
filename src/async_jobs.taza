@@ -1,0 +1,172 @@
+import core.types
+import std.Fs
+import std.Map
+import std.Regex
+import std.Str
+import std.Sync
+import std.Term
+import taza_db
+
+// Background worker events delivered thread-safely to the main TUI loop via Sync.Mutex + Term.wake!().
+pub enum BgEvent {
+	FilesFound([types.PickerItem]),
+	GrepHits((i64, [types.PickerItem])),
+	TazaRefreshed((str, Map<i64, str>, [types.DiagItem], str)),
+	LspDiagnostics((str, [types.DiagItem])),
+	LspHover((str, str)),
+	LspDefinition((str, i64, i64)),
+	LspReferences((str, [types.PickerItem])),
+	LspStatus(str),
+}
+
+// Thread-safe non-blocking event mailbox paired with Term.wake!().
+pub struct BgBus {
+	mu: Sync.Mutex,
+	queue: Cell<[BgEvent]>,
+}
+
+pub fn bus_new!() -> BgBus {
+	let empty: [BgEvent] = []
+	return BgBus {
+		mu: Sync.mutex_new!(),
+		queue: cell_new!(empty),
+	}
+}
+
+pub fn bus_push!(bus: BgBus, ev: BgEvent) -> void {
+	let _ = Sync.with_mutex!(bus.mu, || {
+		let cur = cell_get!(bus.queue)
+		cell_set!(bus.queue, push(cur, ev))
+		0
+	})
+	Term.wake!()
+}
+
+pub fn bus_drain!(bus: BgBus) -> [BgEvent] {
+	let empty: [BgEvent] = []
+	return Sync.with_mutex!(bus.mu, || {
+		let cur = cell_get!(bus.queue)
+		if len(cur) > 0 {
+			cell_set!(bus.queue, empty)
+		}
+		cur
+	})
+}
+
+fn _skip_dir(name: str) -> bool {
+	return name == ".git" || name == ".taza" || name == "node_modules" || name == "target" || name == ".cache" || name == "__pycache__" || name == "dist" || name == "build"
+}
+
+fn _walk_files!(root: str, rel_prefix: str, acc: [str], limit: i64) -> [str] {
+	if len(acc) >= limit {
+		return acc
+	}
+	let full = if rel_prefix == "" { root } else { "${root}/${rel_prefix}" }
+	let entries = match Fs.read_dir!(full) {
+		Result.Ok(es) => es,
+		Result.Err(_) => return acc,
+	}
+	var out = acc
+	for name in entries {
+		if len(out) >= limit {
+			break
+		}
+		let rel = if rel_prefix == "" { name } else { "${rel_prefix}/${name}" }
+		let child_full = "${root}/${rel}"
+		if Fs.is_dir!(child_full) {
+			if !_skip_dir(name) {
+				out = _walk_files!(root, rel, out, limit)
+			}
+		} else if Fs.is_file!(child_full) {
+			out = push(out, rel)
+		}
+	}
+	return out
+}
+
+// Spawn a background worker to walk project files for the Ctrl+P / <Space>f fuzzy finder.
+pub fn spawn_file_walk!(root: str, bus: BgBus) -> void {
+	let _t = spawn || {
+		let rels = _walk_files!(root, "", [], 1500)
+		var items: [types.PickerItem] = []
+		for rel in rels {
+			items = push(items, types.PickerItem {
+				title: rel,
+				subtitle: "",
+				path: "${root}/${rel}",
+				line: 1,
+				col: 0,
+			})
+		}
+		bus_push!(bus, BgEvent.FilesFound(items))
+	}
+}
+
+fn _is_searchable_text(path: str) -> bool {
+	return !Str.ends_with(path, ".png") && !Str.ends_with(path, ".jpg") && !Str.ends_with(path, ".db") && !Str.ends_with(path, ".db-wal") && !Str.ends_with(path, ".db-shm") && !Str.ends_with(path, ".o") && !Str.ends_with(path, ".a") && !Str.ends_with(path, ".so") && !Str.ends_with(path, ".zip") && !Str.ends_with(path, ".pdf")
+}
+
+// Spawn a background worker to regex-grep across project files for <Space>/ live grep.
+pub fn spawn_project_grep!(root: str, query: str, req_id: i64, bus: BgBus) -> void {
+	let _t = spawn || {
+		let re = match Regex.compile_icase(query) {
+			Result.Ok(r) => r,
+			Result.Err(_) => match Regex.compile_icase(Regex.escape(query)) {
+				Result.Ok(r2) => r2,
+				Result.Err(_) => {
+					bus_push!(bus, BgEvent.GrepHits((req_id, [])))
+					return
+				},
+			},
+		}
+		let rels = _walk_files!(root, "", [], 600)
+		var hits: [types.PickerItem] = []
+		for rel in rels {
+			if len(hits) >= 120 {
+				break
+			}
+			if !_is_searchable_text(rel) {
+				continue
+			}
+			let full = "${root}/${rel}"
+			match Fs.size!(full) {
+				Result.Ok(sz) if sz > 262144 => continue,
+				_ => {},
+			}
+			match Fs.read_file!(full) {
+				Result.Ok(content) => {
+					let lines = Str.lines(content)
+					var ln = 0
+					while ln < len(lines) && len(hits) < 120 {
+						let text = lines[ln]
+						match Regex.find(re, text) {
+							Option.Some(m) => {
+								let preview = Str.trim(text)
+								let short = if len(preview) > 56 { Str.substr(preview, 0, 55) + "…" } else { preview }
+								hits = push(hits, types.PickerItem {
+									title: short,
+									subtitle: "${rel}:${ln + 1}",
+									path: full,
+									line: ln + 1,
+									col: m.start,
+								})
+							},
+							Option.None => {},
+						}
+						ln += 1
+					}
+				},
+				Result.Err(_) => {},
+			}
+		}
+		bus_push!(bus, BgEvent.GrepHits((req_id, hits)))
+	}
+}
+
+// Spawn a background worker to run `taza sync` + `taza check` after saving a .taza file.
+pub fn spawn_taza_refresh!(file_path: str, bus: BgBus) -> void {
+	let _t = spawn || {
+		let (authors, diags, summary) = taza_db.refresh_file_state!(file_path)
+		bus_push!(bus, BgEvent.TazaRefreshed((file_path, authors, diags, summary)))
+	}
+}

@@ -1,0 +1,191 @@
+import std.Conv
+import std.Str
+
+// Editor configuration driven by comptime reflection for zero-drift :set commands and JSON persistence.
+pub struct Config {
+	number: bool,
+	relativenumber: bool,
+	tabstop: i64,
+	expandtab: bool,
+	syntax: bool,
+	live_preview: bool,
+	provenance: bool,
+	mouse: bool,
+	scrolloff: i64,
+}
+
+pub fn default_config() -> Config {
+	return Config {
+		number: true,
+		relativenumber: true,
+		tabstop: 4,
+		expandtab: true,
+		syntax: true,
+		live_preview: true,
+		provenance: true,
+		mouse: true,
+		scrolloff: 3,
+	}
+}
+
+// Auto-generated option listing via comptime reflection over Config fields.
+pub fn list_options(cfg: Config) -> [str] {
+	var out: [str] = []
+	comptime for f in fields_of(Config) {
+		out = push(out, "${f.name}=${cfg.(f.name)}")
+	}
+	return out
+}
+
+// Return all known option names for completion / help.
+pub fn option_names() -> [str] {
+	var out: [str] = []
+	comptime for f in fields_of(Config) {
+		out = push(out, f.name)
+	}
+	return out
+}
+
+// Look up a single option value as a string via comptime reflection.
+pub fn get_option(cfg: Config, key: str) -> Result<str, str> {
+	comptime for f in fields_of(Config) {
+		if key == f.name {
+			return Result.Ok("${cfg.(f.name)}")
+		}
+	}
+	return Result.Err("unknown option: ${key}")
+}
+
+fn _parse_bool(raw: str) -> Result<bool, str> {
+	let low = Str.lower(Str.trim(raw))
+	if low == "true" || low == "1" || low == "on" || low == "yes" {
+		return Result.Ok(true)
+	}
+	if low == "false" || low == "0" || low == "off" || low == "no" {
+		return Result.Ok(false)
+	}
+	return Result.Err("expected bool (true/false), got '${raw}'")
+}
+
+// Apply a Vim-style :set argument ("number", "nonumber", "number!", "tabstop=2", "scrolloff?").
+// Returns (updated_config, status_message).
+pub fn apply_set(cfg: Config, arg_raw: str) -> Result<(Config, str), str> {
+	let arg = Str.trim(arg_raw)
+	if arg == "" {
+		return Result.Ok((cfg, Str.join(list_options(cfg), "  ")))
+	}
+
+	// Query syntax: :set tabstop?
+	if Str.ends_with(arg, "?") {
+		let k = Str.substr(arg, 0, len(arg) - 1)
+		let v = get_option(cfg, k)?
+		return Result.Ok((cfg, "${k}=${v}"))
+	}
+
+	var next = cfg
+
+	// Key=Value syntax: :set tabstop=2 or :set syntax=false
+	let eq = Str.find(arg, "=")
+	if eq >= 0 {
+		let key = Str.trim(Str.substr(arg, 0, eq))
+		let val_str = Str.trim(Str.substr(arg, eq + 1, len(arg) - eq - 1))
+		comptime for f in fields_of(Config) {
+			if key == f.name {
+				comptime if is_bool(f.type) {
+					let b = _parse_bool(val_str)?
+					next.(f.name) = b
+					return Result.Ok((next, "set ${key}=${b}"))
+				} else comptime if is_i64(f.type) {
+					let n = Conv.parse_i64(val_str)?
+					if n < 0 {
+						return Result.Err("${key} must be >= 0")
+					}
+					next.(f.name) = n
+					return Result.Ok((next, "set ${key}=${n}"))
+				} else comptime if is_str(f.type) {
+					next.(f.name) = val_str
+					return Result.Ok((next, "set ${key}=${val_str}"))
+				}
+			}
+		}
+		return Result.Err("unknown option: ${key}")
+	}
+
+	// Toggle syntax: :set number!
+	if Str.ends_with(arg, "!") {
+		let key = Str.substr(arg, 0, len(arg) - 1)
+		comptime for f in fields_of(Config) {
+			if key == f.name {
+				comptime if is_bool(f.type) {
+					let toggled = !next.(f.name)
+					next.(f.name) = toggled
+					return Result.Ok((next, "set ${key}=${toggled}"))
+				} else {
+					return Result.Err("${key} is not a boolean option")
+				}
+			}
+		}
+		return Result.Err("unknown option: ${key}")
+	}
+
+	// Negated bool syntax: :set nonumber
+	if Str.starts_with(arg, "no") && len(arg) > 2 {
+		let key = Str.substr(arg, 2, len(arg) - 2)
+		comptime for f in fields_of(Config) {
+			if key == f.name {
+				comptime if is_bool(f.type) {
+					next.(f.name) = false
+					return Result.Ok((next, "set ${key}=false"))
+				} else {
+					return Result.Err("${key} is not a boolean option")
+				}
+			}
+		}
+	}
+
+	// Bare bool syntax: :set number
+	comptime for f in fields_of(Config) {
+		if arg == f.name {
+			comptime if is_bool(f.type) {
+				next.(f.name) = true
+				return Result.Ok((next, "set ${arg}=true"))
+			} else {
+				return Result.Ok((next, "${arg}=${next.(f.name)}"))
+			}
+		}
+	}
+
+	return Result.Err("unknown option: ${arg}")
+}
+
+expect {
+	let c = default_config()
+	match apply_set(c, "tabstop=2") {
+		Result.Ok(res) => res.0.tabstop == 2 && res.1 == "set tabstop=2",
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	let c = default_config()
+	match apply_set(c, "norelativenumber") {
+		Result.Ok(res) => !res.0.relativenumber,
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	let c = default_config()
+	match apply_set(c, "live_preview!") {
+		Result.Ok(res) => !res.0.live_preview,
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	let c = default_config()
+	match from_json<Config>(to_json(c)) {
+		Result.Ok(d) => d == c,
+		Result.Err(_) => false,
+	}
+}

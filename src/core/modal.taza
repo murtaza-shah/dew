@@ -1,0 +1,2258 @@
+import core.buffer
+import core.config
+import core.history
+import core.tape
+import core.types
+import std.Array
+import std.Conv
+import std.Str
+import std.Term
+
+pub enum OpKind {
+	Delete,
+	Change,
+	Yank,
+}
+
+// Declarative I/O requests emitted by the pure Editor machine for the thin shell in src/main.taza.
+pub enum ShellAction {
+	None,
+	Save(str),
+	SaveAndQuit(str),
+	OpenFile((str, i64, i64)),
+	HoverSymbol(str),
+	GotoDef(str),
+	FindCallers(str),
+	InspectVarLifecycle(str),
+	StartFileFinder,
+	RunGrep(str),
+	BufferClosed(str),
+}
+
+// Parsed :s/pattern/replacement/[g] or :%s/pattern/replacement/[g] command (used for execution & live COW preview).
+pub struct SubCmd {
+	pattern: str,
+	replacement: str,
+	all_lines: bool,
+	global_flag: bool,
+}
+
+pub fn parse_sub_cmd(raw: str) -> Option<SubCmd> {
+	let s = Str.trim(raw)
+	var all_lines = false
+	var rest = s
+	if Str.starts_with(rest, "%s/") {
+		all_lines = true
+		rest = Str.substr(rest, 3, len(rest) - 3)
+	} else if Str.starts_with(rest, "s/") {
+		all_lines = false
+		rest = Str.substr(rest, 2, len(rest) - 2)
+	} else {
+		return Option.None
+	}
+	let slash = Str.find(rest, "/")
+	if slash <= 0 {
+		return Option.None
+	}
+	let pat = Str.substr(rest, 0, slash)
+	let after = Str.substr(rest, slash + 1, len(rest) - slash - 1)
+	let slash2 = Str.find(after, "/")
+	let (repl, flags) = if slash2 >= 0 {
+		(Str.substr(after, 0, slash2), Str.substr(after, slash2 + 1, len(after) - slash2 - 1))
+	} else {
+		(after, "")
+	}
+	let global_flag = Str.contains(flags, "g")
+	return Option.Some(SubCmd {
+		pattern: pat,
+		replacement: repl,
+		all_lines: all_lines,
+		global_flag: global_flag,
+	})
+}
+
+fn _clamp_scroll(scroll_row: i64, cursor_row: i64, view_rows: i64, scrolloff: i64, total_lines: i64) -> i64 {
+	let vh = if view_rows < 1 { 1 } else { view_rows }
+	let off = if scrolloff * 2 >= vh { 0 } else { scrolloff }
+	var sr = scroll_row
+	if cursor_row < sr + off {
+		sr = cursor_row - off
+	}
+	if cursor_row >= sr + vh - off {
+		sr = cursor_row - vh + off + 1
+	}
+	let max_sr = if total_lines > vh { total_lines - vh } else { 0 }
+	if sr > max_sr {
+		sr = max_sr
+	}
+	if sr < 0 {
+		sr = 0
+	}
+	return sr
+}
+
+fn _apply_op_span(buf: buffer.Buffer, op: OpKind, sp: buffer.Span) -> (buffer.Buffer, str, bool) {
+	return match op {
+		OpKind.Delete => {
+			let (nb, y) = buffer.delete_span(buf, sp)
+			(buffer.clamp_cursor(nb, false), y, false)
+		},
+		OpKind.Change => {
+			let (nb, y) = buffer.delete_span(buf, sp)
+			(buffer.clamp_cursor(nb, true), y, true)
+		},
+		OpKind.Yank => {
+			let y = buffer.extract_span(buf, sp)
+			(buf, y, false)
+		},
+	}
+}
+
+fn _motion_target(buf: buffer.Buffer, key: Term.Key, count: i64) -> Option<(buffer.Pos, bool)> {
+	return match key {
+		Term.Key.Char(ch) => {
+			if ch == "h" {
+				Option.Some((buffer.move_left(buf, count, false).cursor, false))
+			} else if ch == "l" {
+				Option.Some((buffer.move_right(buf, count, false).cursor, true))
+			} else if ch == "j" {
+				Option.Some((buffer.move_down(buf, count, false).cursor, true))
+			} else if ch == "k" {
+				Option.Some((buffer.move_up(buf, count, false).cursor, true))
+			} else if ch == "w" {
+				Option.Some((buffer.move_word_next(buf, count).cursor, false))
+			} else if ch == "b" {
+				Option.Some((buffer.move_word_prev(buf, count).cursor, false))
+			} else if ch == "e" {
+				Option.Some((buffer.move_word_end(buf, count).cursor, true))
+			} else if ch == "0" {
+				Option.Some((buffer.move_line_start(buf).cursor, false))
+			} else if ch == "^" {
+				Option.Some((buffer.move_first_non_blank(buf).cursor, false))
+			} else if ch == "\$" {
+				let l = buffer.line_at(buf, buf.cursor.row)
+				Option.Some((buffer.Pos { row: buf.cursor.row, col: len(l) }, false))
+			} else if ch == "G" {
+				Option.Some((buffer.move_bottom(buf).cursor, true))
+			} else {
+				Option.None
+			}
+		},
+		_ => Option.None,
+	}
+}
+
+fn _sync_tabs(tabs: [types.BufferTab], active: i64, buf: buffer.Buffer, hist: history.History, scroll_row: i64) -> [types.BufferTab] {
+	if active < 0 || active >= len(tabs) {
+		return tabs
+	}
+	return Array.set(tabs, active, types.BufferTab { buf: buf, hist: hist, scroll_row: scroll_row })
+}
+
+fn _find_tab_by_path(tabs: [types.BufferTab], path: str) -> i64 {
+	if path == "" {
+		return -1
+	}
+	var i = 0
+	while i < len(tabs) {
+		let tp = tabs[i].buf.path
+		if tp == path || (tp != "" && (Str.ends_with(tp, "/${path}") || Str.ends_with(path, "/${tp}"))) {
+			return i
+		}
+		i += 1
+	}
+	return -1
+}
+
+fn _buffer_picker_items(tabs: [types.BufferTab], active: i64) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	var i = 0
+	while i < len(tabs) {
+		let b = tabs[i].buf
+		let name = if b.path == "" { "[No Name]" } else { b.path }
+		let mark = if i == active { "* " } else { "  " }
+		let dirty = if b.dirty { " [+]" } else { "" }
+		out = push(out, types.PickerItem {
+			title: "${mark}${name}${dirty}",
+			subtitle: "${buffer.line_count(b)}L  ${history.badge(tabs[i].hist)}",
+			path: b.path,
+			line: b.cursor.row + 1,
+			col: b.cursor.col,
+		})
+		i += 1
+	}
+	return out
+}
+
+fn _diag_picker_items(diags: [types.DiagItem], path: str) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	for d in diags {
+		let tag = if d.severity == 1 { "ERR" } else if d.severity == 2 { "WARN" } else { "INFO" }
+		out = push(out, types.PickerItem {
+			title: "[${tag}] ${d.message}",
+			subtitle: "line ${d.line}",
+			path: path,
+			line: d.line,
+			col: d.col,
+		})
+	}
+	return out
+}
+
+fn _find_tree_row_for_node(rows: [history.TreeRow], node_id: i64) -> i64 {
+	var i = 0
+	while i < len(rows) {
+		if rows[i].node_id == node_id {
+			return i
+		}
+		i += 1
+	}
+	return 0
+}
+
+fn _step_var_event(events: [types.VarEventInfo], cur_line1: i64, forward: bool) -> i64 {
+	let n = len(events)
+	if n <= 1 {
+		return 0
+	}
+	if forward {
+		var i = 0
+		while i < n {
+			if events[i].line > cur_line1 {
+				return i
+			}
+			i += 1
+		}
+		return 0
+	}
+	var j = n - 1
+	while j >= 0 {
+		if events[j].line < cur_line1 {
+			return j
+		}
+		j -= 1
+	}
+	return n - 1
+}
+
+// Pure strict state machine governing all modal transitions in dew.
+// Verified at compile time: zero unreachable states, zero side effects, and auto-generated snapshots.
+pub strict machine Editor {
+	context {
+		buf: buffer.Buffer,
+		hist: history.History,
+		tabs: [types.BufferTab],
+		active_tab: i64,
+		cfg: config.Config,
+		register: str,
+		register_linewise: bool,
+		count_buf: i64,
+		scroll_row: i64,
+		view_cols: i64,
+		view_rows: i64,
+		last_search: str,
+		status: str,
+		status_is_err: bool,
+		hover_title: str,
+		hover_body: str,
+		diagnostics: [types.DiagItem],
+		var_events: [types.VarEventInfo],
+		picker_items: [types.PickerItem],
+		picker_loading: bool,
+		pending_action: ShellAction,
+		edit_seq: i64,
+		durable: bool,
+		tape: [tape.TapeEntry],
+		tape_seq: i64,
+		tape_pending: Option<(tape.TapeKind, str)>,
+	}
+
+	initial state Normal
+	state Insert
+	state Visual(anchor: buffer.Pos)
+	state VisualLine(anchor_row: i64)
+	state OperatorPending(op: OpKind, count: i64)
+	state TextObjectPending(op: OpKind, count: i64)
+	state FindCharPending(till: bool)
+	state GoPending
+	state LeaderPending
+	state UndoTree(selected: i64)
+	state Tape(selected: i64, playing: bool, speed_ms: i64, filter: tape.TapeFilter)
+	state Picker(mode: types.PickerMode, title: str, query: str, selected: i64)
+	state Help(scroll: i64)
+	state Command(input: str)
+	state Search(query: str)
+	state Quit
+
+	// ==================== Shell Sync & Async Background Events ====================
+
+	on Normal | Command, MarkSaved(path: str, msg: str) -> {
+		ctx.buf = buffer.Buffer { ..ctx.buf, path: path, dirty: false }
+		ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+		ctx.status = msg
+		ctx.status_is_err = false
+		ctx.pending_action = ShellAction.None
+		ctx.tape_pending = Option.Some((tape.TapeKind.Save, msg))
+		Normal
+	}
+
+	on Normal | Command | Picker | UndoTree | Help | Tape, SetStatus(msg: str, is_err: bool) -> {
+		ctx.status = msg
+		ctx.status_is_err = is_err
+		ctx.pending_action = ShellAction.None
+		Normal
+	}
+
+	on Normal, ShowHover(title: str, body: str) -> {
+		ctx.hover_title = title
+		ctx.hover_body = body
+		ctx.pending_action = ShellAction.None
+		Normal
+	}
+
+	on Normal, ShowVarLifecycle(events: [types.VarEventInfo], msg: str) -> {
+		ctx.var_events = events
+		ctx.status = msg
+		ctx.status_is_err = false
+		ctx.pending_action = ShellAction.None
+		Normal
+	}
+
+	on Normal | Command | Picker | Tape, OpenOrSwitchBuffer(new_buf: buffer.Buffer, target_row: i64, target_col: i64, msg: str) -> {
+		ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+		let existing = _find_tab_by_path(ctx.tabs, new_buf.path)
+		if existing >= 0 {
+			ctx.active_tab = existing
+			let tab = ctx.tabs[existing]
+			ctx.buf = buffer.move_to(tab.buf, target_row, target_col, false)
+			ctx.hist = tab.hist
+			ctx.scroll_row = _clamp_scroll(tab.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+		} else {
+			let positioned = buffer.move_to(new_buf, target_row, target_col, false)
+			let nhist = history.init(positioned)
+			let sr = _clamp_scroll(0, positioned.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(positioned))
+			// Replace initial unnamed clean buffer if it's the only tab
+			if len(ctx.tabs) == 1 && ctx.tabs[0].buf.path == "" && !ctx.tabs[0].buf.dirty && buffer.line_count(ctx.tabs[0].buf) == 1 && buffer.line_at(ctx.tabs[0].buf, 0) == "" {
+				ctx.tabs = [types.BufferTab { buf: positioned, hist: nhist, scroll_row: sr }]
+				ctx.active_tab = 0
+			} else {
+				ctx.tabs = push(ctx.tabs, types.BufferTab { buf: positioned, hist: nhist, scroll_row: sr })
+				ctx.active_tab = len(ctx.tabs) - 1
+			}
+			ctx.buf = positioned
+			ctx.hist = nhist
+			ctx.scroll_row = sr
+		}
+		ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+		ctx.status = msg
+		ctx.status_is_err = false
+		ctx.hover_title = ""
+		ctx.hover_body = ""
+		ctx.var_events = []
+		ctx.pending_action = ShellAction.None
+		ctx.tape_pending = Option.Some((tape.TapeKind.Open, msg))
+		Normal
+	}
+
+	on Normal | Picker | Tape, JumpTo(row: i64, col: i64, msg: str) -> {
+		ctx.buf = buffer.move_to(ctx.buf, row, col, false)
+		ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+		ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+		ctx.status = msg
+		ctx.status_is_err = false
+		ctx.pending_action = ShellAction.None
+		ctx.tape_pending = Option.Some((tape.TapeKind.Open, msg))
+		Normal
+	}
+
+	on Normal, OpenPicker(mode: types.PickerMode, title: str, items: [types.PickerItem], loading: bool) -> {
+		ctx.picker_items = items
+		ctx.picker_loading = loading
+		ctx.pending_action = ShellAction.None
+		Picker(mode, title, "", 0)
+	}
+
+	on Picker, UpdatePickerItems(items: [types.PickerItem], loading: bool) -> {
+		ctx.picker_items = items
+		ctx.picker_loading = loading
+		Picker(mode, title, query, 0)
+	}
+
+	on Normal | Command | Picker | UndoTree | Help | Tape, ForceQuit -> Quit
+
+	// ==================== NORMAL MODE ====================
+
+	on Normal, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		ctx.status_is_err = false
+		if ctx.hover_title != "" {
+			ctx.hover_title = ""
+			ctx.hover_body = ""
+		}
+
+		// Ctrl shortcuts in Normal mode
+		if ev.mods.ctrl {
+			return match ev.key {
+				Term.Key.Char(ch) => {
+					if ch == "p" {
+						ctx.count_buf = 0
+						ctx.picker_items = []
+						ctx.picker_loading = true
+						ctx.pending_action = ShellAction.StartFileFinder
+						Picker(types.PickerMode.Files, "Find Files (Ctrl+P)", "", 0)
+					} else if ch == "r" {
+						ctx.count_buf = 0
+						match history.redo(ctx.hist) {
+							Option.Some(res) => {
+								ctx.hist = res.0
+								ctx.buf = buffer.clamp_cursor(res.1, false)
+								ctx.edit_seq += 1
+								ctx.status = "redo -> ${history.badge(ctx.hist)}"
+							},
+							Option.None => {
+								ctx.status = "already at newest change"
+							},
+						}
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+						Normal
+					} else if ch == "d" {
+						let half = if ctx.view_rows > 2 { ctx.view_rows / 2 } else { 1 }
+						ctx.buf = buffer.move_down(ctx.buf, half, false)
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+						Normal
+					} else if ch == "u" {
+						let half = if ctx.view_rows > 2 { ctx.view_rows / 2 } else { 1 }
+						ctx.buf = buffer.move_up(ctx.buf, half, false)
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+						Normal
+					} else if ch == "s" {
+						ctx.pending_action = ShellAction.Save(ctx.buf.path)
+						Normal
+					} else if ch == "q" {
+						Quit
+					} else {
+						Normal
+					}
+				},
+				_ => Normal,
+			}
+		}
+
+		let cnt = if ctx.count_buf > 0 { ctx.count_buf } else { 1 }
+
+		return match ev.key {
+			Term.Key.Esc => {
+				ctx.count_buf = 0
+				ctx.status = ""
+				ctx.var_events = []
+				Normal
+			},
+			Term.Key.Left => {
+				ctx.count_buf = 0
+				ctx.buf = buffer.move_left(ctx.buf, cnt, false)
+				Normal
+			},
+			Term.Key.Right => {
+				ctx.count_buf = 0
+				ctx.buf = buffer.move_right(ctx.buf, cnt, false)
+				Normal
+			},
+			Term.Key.Up => {
+				ctx.count_buf = 0
+				ctx.buf = buffer.move_up(ctx.buf, cnt, false)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Normal
+			},
+			Term.Key.Down => {
+				ctx.count_buf = 0
+				ctx.buf = buffer.move_down(ctx.buf, cnt, false)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Normal
+			},
+			Term.Key.Home => {
+				ctx.count_buf = 0
+				ctx.buf = buffer.move_line_start(ctx.buf)
+				Normal
+			},
+			Term.Key.End => {
+				ctx.count_buf = 0
+				ctx.buf = buffer.move_line_end(ctx.buf, false)
+				Normal
+			},
+			Term.Key.PageUp => {
+				ctx.count_buf = 0
+				ctx.buf = buffer.move_up(ctx.buf, ctx.view_rows, false)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Normal
+			},
+			Term.Key.PageDown => {
+				ctx.count_buf = 0
+				ctx.buf = buffer.move_down(ctx.buf, ctx.view_rows, false)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Normal
+			},
+			Term.Key.Char(ch) => {
+				// Leader key (<Space>)
+				if ch == " " {
+					ctx.count_buf = 0
+					ctx.status = "<Space> ?:help  t:tape  u:undo-tree  f:files  /:grep  b:buffers  d:diagnostics  v:var-lifecycle"
+					return LeaderPending
+				}
+
+				// Numeric count prefix (1..9 start count; 0 continues count if > 0)
+				let b = Str.byte_at(ch, 0)
+				if len(ch) == 1 && b >= 48 && b <= 57 {
+					let digit = b - 48
+					if digit > 0 || ctx.count_buf > 0 {
+						ctx.count_buf = ctx.count_buf * 10 + digit
+						if ctx.count_buf > 9999 {
+							ctx.count_buf = 9999
+						}
+						return Normal
+					}
+				}
+
+				ctx.count_buf = 0
+
+				// Motions
+				if ch == "h" {
+					ctx.buf = buffer.move_left(ctx.buf, cnt, false)
+					return Normal
+				}
+				if ch == "l" {
+					ctx.buf = buffer.move_right(ctx.buf, cnt, false)
+					return Normal
+				}
+				if ch == "j" {
+					ctx.buf = buffer.move_down(ctx.buf, cnt, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Normal
+				}
+				if ch == "k" {
+					ctx.buf = buffer.move_up(ctx.buf, cnt, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Normal
+				}
+				if ch == "w" {
+					ctx.buf = buffer.move_word_next(ctx.buf, cnt)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Normal
+				}
+				if ch == "b" {
+					ctx.buf = buffer.move_word_prev(ctx.buf, cnt)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Normal
+				}
+				if ch == "e" {
+					ctx.buf = buffer.move_word_end(ctx.buf, cnt)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Normal
+				}
+				if ch == "0" {
+					ctx.buf = buffer.move_line_start(ctx.buf)
+					return Normal
+				}
+				if ch == "^" {
+					ctx.buf = buffer.move_first_non_blank(ctx.buf)
+					return Normal
+				}
+				if ch == "\$" {
+					ctx.buf = buffer.move_line_end(ctx.buf, false)
+					return Normal
+				}
+				if ch == "G" {
+					if cnt > 1 {
+						ctx.buf = buffer.move_to(ctx.buf, cnt - 1, 0, false)
+					} else {
+						ctx.buf = buffer.move_bottom(ctx.buf)
+					}
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Normal
+				}
+
+				// Mode entries
+				if ch == "i" {
+					ctx.status = ""
+					return Insert
+				}
+				if ch == "I" {
+					ctx.buf = buffer.move_first_non_blank(ctx.buf)
+					return Insert
+				}
+				if ch == "a" {
+					let line_len = len(buffer.line_at(ctx.buf, ctx.buf.cursor.row))
+					if line_len > 0 {
+						ctx.buf = buffer.move_to(ctx.buf, ctx.buf.cursor.row, ctx.buf.cursor.col + 1, true)
+					}
+					return Insert
+				}
+				if ch == "A" {
+					ctx.buf = buffer.move_line_end(ctx.buf, true)
+					return Insert
+				}
+				if ch == "o" {
+					ctx.buf = buffer.open_line_below(ctx.buf)
+					ctx.edit_seq += 1
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Insert
+				}
+				if ch == "O" {
+					ctx.buf = buffer.open_line_above(ctx.buf)
+					ctx.edit_seq += 1
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Insert
+				}
+				if ch == "v" {
+					return Visual(ctx.buf.cursor)
+				}
+				if ch == "V" {
+					return VisualLine(ctx.buf.cursor.row)
+				}
+				if ch == ":" {
+					ctx.status = ""
+					return Command("")
+				}
+				if ch == "/" {
+					ctx.status = ""
+					return Search("")
+				}
+
+				// Pending states
+				if ch == "d" {
+					return OperatorPending(OpKind.Delete, cnt)
+				}
+				if ch == "c" {
+					return OperatorPending(OpKind.Change, cnt)
+				}
+				if ch == "y" {
+					return OperatorPending(OpKind.Yank, cnt)
+				}
+				if ch == "f" {
+					return FindCharPending(false)
+				}
+				if ch == "t" {
+					return FindCharPending(true)
+				}
+				if ch == "g" {
+					return GoPending
+				}
+
+				// Direct edits
+				if ch == "x" {
+					var b = ctx.buf
+					var del = ""
+					for k in cnt {
+						let (nb, d) = buffer.delete_char_at_cursor(b)
+						b = nb
+						del += d
+					}
+					ctx.buf = b
+					ctx.register = del
+					ctx.register_linewise = false
+					ctx.hist = history.commit(ctx.hist, ctx.buf, "delete char")
+					ctx.edit_seq += 1
+					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "delete char"))
+					return Normal
+				}
+				if ch == "J" {
+					ctx.buf = buffer.join_line_below(ctx.buf)
+					ctx.hist = history.commit(ctx.hist, ctx.buf, "join lines")
+					ctx.edit_seq += 1
+					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "join lines"))
+					return Normal
+				}
+				if ch == "p" {
+					if ctx.register != "" {
+						if ctx.register_linewise {
+							ctx.buf = buffer.paste_lines_below(ctx.buf, ctx.register)
+						} else {
+							let line_len = len(buffer.line_at(ctx.buf, ctx.buf.cursor.row))
+							if line_len > 0 {
+								ctx.buf = buffer.move_to(ctx.buf, ctx.buf.cursor.row, ctx.buf.cursor.col + 1, true)
+							}
+							ctx.buf = buffer.insert_str(ctx.buf, ctx.register) |> buffer.clamp_cursor(false)
+						}
+						ctx.hist = history.commit(ctx.hist, ctx.buf, "paste")
+						ctx.edit_seq += 1
+						ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "paste"))
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					}
+					return Normal
+				}
+				if ch == "u" {
+					match history.undo(ctx.hist) {
+						Option.Some(res) => {
+							ctx.hist = res.0
+							ctx.buf = buffer.clamp_cursor(res.1, false)
+							ctx.edit_seq += 1
+							ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "undo"))
+							ctx.status = "undo -> ${history.badge(ctx.hist)}"
+						},
+						Option.None => {
+							ctx.status = "already at oldest change"
+						},
+					}
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Normal
+				}
+
+				// Next / prev var lifecycle event (when gv active) or search match
+				if ch == "n" || ch == "N" {
+					if len(ctx.var_events) > 0 {
+						let cur_line1 = ctx.buf.cursor.row + 1
+						let idx = _step_var_event(ctx.var_events, cur_line1, ch == "n")
+						let vev = ctx.var_events[idx]
+						let target_row = if vev.line > 0 { vev.line - 1 } else { 0 }
+						let line_txt = buffer.line_at(ctx.buf, target_row)
+						let sym_col = Str.find(line_txt, vev.symbol)
+						let target_col = if sym_col >= 0 { sym_col } else { buffer.first_non_blank(line_txt) }
+						ctx.buf = buffer.move_to(ctx.buf, target_row, target_col, false)
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+						ctx.tape_pending = Option.Some((tape.TapeKind.Search, "var ${vev.symbol} v${vev.version}"))
+						ctx.status = "var '${vev.symbol}' [${idx + 1}/${len(ctx.var_events)}] line ${vev.line}: v${vev.version} ${vev.kind} (n/N jump, Esc clear)"
+						return Normal
+					}
+					if ctx.last_search != "" {
+						let res = if ch == "n" {
+							buffer.find_next(ctx.buf, ctx.last_search, ctx.buf.cursor.row, ctx.buf.cursor.col)
+						} else {
+							buffer.find_prev(ctx.buf, ctx.last_search, ctx.buf.cursor.row, ctx.buf.cursor.col)
+						}
+						match res {
+							Result.Ok(opt) => match opt {
+								Option.Some(pos) => {
+									ctx.buf = buffer.move_to(ctx.buf, pos.row, pos.col, false)
+									ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+									ctx.tape_pending = Option.Some((tape.TapeKind.Search, "/${ctx.last_search}"))
+									ctx.status = "/${ctx.last_search}"
+								},
+								Option.None => {
+									ctx.status = "pattern not found: ${ctx.last_search}"
+									ctx.status_is_err = true
+								},
+							},
+							Result.Err(e) => {
+								ctx.status = "regex error: ${e}"
+								ctx.status_is_err = true
+							},
+						}
+					}
+					return Normal
+				}
+
+				// K -> inferred-type / LSP hover!
+				if ch == "K" {
+					let word = buffer.word_under_cursor(ctx.buf)
+					if word != "" {
+						ctx.pending_action = ShellAction.HoverSymbol(word)
+					} else {
+						ctx.status = "no symbol under cursor"
+					}
+					return Normal
+				}
+
+				Normal
+			},
+			_ => Normal,
+		}
+	}
+
+	on Normal, Paste(text: str) -> {
+		ctx.status = "pasted ${len(text)}B safely (enter Insert mode to insert, or press 'p')"
+		ctx.register = text
+		ctx.register_linewise = false
+		Normal
+	}
+
+	on Normal, Mouse(m: Term.MouseEvent) -> {
+		ctx.pending_action = ShellAction.None
+		let top_off = if len(ctx.tabs) > 1 { 1 } else { 0 }
+		match m.kind {
+			Term.MouseKind.ScrollUp => {
+				ctx.scroll_row = if ctx.scroll_row >= 3 { ctx.scroll_row - 3 } else { 0 }
+			},
+			Term.MouseKind.ScrollDown => {
+				let max_sr = if buffer.line_count(ctx.buf) > ctx.view_rows { buffer.line_count(ctx.buf) - ctx.view_rows } else { 0 }
+				let next_sr = ctx.scroll_row + 3
+				ctx.scroll_row = if next_sr > max_sr { max_sr } else { next_sr }
+			},
+			Term.MouseKind.Down => {
+				if m.row >= top_off && m.row - top_off < ctx.view_rows {
+					let target_row = ctx.scroll_row + (m.row - top_off)
+					let gutter_w = if ctx.cfg.number { 8 } else { 3 }
+					let vis_col = if m.col >= gutter_w { m.col - gutter_w } else { 0 }
+					let target_col = buffer.visual_to_byte_col(buffer.line_at(ctx.buf, target_row), vis_col, ctx.cfg.tabstop)
+					ctx.buf = buffer.move_to(ctx.buf, target_row, target_col, false)
+				}
+			},
+			_ => {},
+		}
+		Normal
+	}
+
+	// ==================== LEADER (<Space> u / f / / / b / d / v) ====================
+
+	on LeaderPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Esc => {
+				ctx.status = ""
+				Normal
+			},
+			Term.Key.Char(ch) => {
+				if ch == "?" {
+					ctx.status = "dew help  —  j/k scroll  |  Esc or q to close"
+					return Help(0)
+				}
+				if ch == "t" {
+					if len(ctx.tape) == 0 {
+						ctx.status = "replay tape is empty"
+						return Normal
+					}
+					ctx.status = "Tape: j/k scrub  p play  +/- speed  f filter  Enter jump  R restore  Esc close"
+					return Tape(len(ctx.tape) - 1, false, 350, tape.TapeFilter.All)
+				}
+				if ch == "u" {
+					let rows = history.flatten_tree(ctx.hist)
+					let sel = _find_tree_row_for_node(rows, ctx.hist.current)
+					ctx.status = "Undo Tree: j/k preview timeline, Enter jump, Esc cancel"
+					return UndoTree(sel)
+				}
+				if ch == "f" {
+					ctx.picker_items = []
+					ctx.picker_loading = true
+					ctx.pending_action = ShellAction.StartFileFinder
+					return Picker(types.PickerMode.Files, "Find Files (<Space>f)", "", 0)
+				}
+				if ch == "/" {
+					ctx.picker_items = []
+					ctx.picker_loading = false
+					return Picker(types.PickerMode.Grep, "Live Project Grep (<Space>/)", "", 0)
+				}
+				if ch == "b" {
+					ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+					ctx.picker_items = _buffer_picker_items(ctx.tabs, ctx.active_tab)
+					ctx.picker_loading = false
+					return Picker(types.PickerMode.Buffers, "Open Buffers (${len(ctx.tabs)})", "", ctx.active_tab)
+				}
+				if ch == "d" {
+					if len(ctx.diagnostics) == 0 {
+						ctx.status = "no diagnostics in current buffer"
+						return Normal
+					}
+					ctx.picker_items = _diag_picker_items(ctx.diagnostics, ctx.buf.path)
+					ctx.picker_loading = false
+					return Picker(types.PickerMode.Diagnostics, "Diagnostics (${len(ctx.diagnostics)})", "", 0)
+				}
+				if ch == "v" {
+					let word = buffer.word_under_cursor(ctx.buf)
+					if word != "" {
+						ctx.pending_action = ShellAction.InspectVarLifecycle(word)
+					} else {
+						ctx.status = "no variable under cursor"
+					}
+					return Normal
+				}
+				ctx.status = ""
+				Normal
+			},
+			_ => Normal,
+		}
+	}
+
+	on LeaderPending, Paste(text: str) -> Normal
+	on LeaderPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	// ==================== VISUAL UNDO TREE + SPECULATIVE TIME-TRAVEL (<Space>u) ====================
+
+	on UndoTree, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		let rows = history.flatten_tree(ctx.hist)
+		let n = len(rows)
+		if n == 0 {
+			return Normal
+		}
+		return match ev.key {
+			Term.Key.Esc => {
+				ctx.status = ""
+				Normal
+			},
+			Term.Key.Up => {
+				let nxt = if selected > 0 { selected - 1 } else { 0 }
+				UndoTree(nxt)
+			},
+			Term.Key.Down => {
+				let nxt = if selected + 1 < n { selected + 1 } else { n - 1 }
+				UndoTree(nxt)
+			},
+			Term.Key.Enter => {
+				let target_id = rows[selected].node_id
+				match history.jump_to(ctx.hist, target_id) {
+					Option.Some(res) => {
+						ctx.hist = res.0
+						ctx.buf = buffer.clamp_cursor(res.1, false)
+						ctx.edit_seq += 1
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+						ctx.status = "jumped to rev #${target_id} (${history.badge(ctx.hist)})"
+					},
+					Option.None => {},
+				}
+				Normal
+			},
+			Term.Key.Char(ch) => {
+				if ch == "q" || ch == "u" {
+					ctx.status = ""
+					return Normal
+				}
+				if ch == "j" {
+					let nxt = if selected + 1 < n { selected + 1 } else { n - 1 }
+					return UndoTree(nxt)
+				}
+				if ch == "k" {
+					let nxt = if selected > 0 { selected - 1 } else { 0 }
+					return UndoTree(nxt)
+				}
+				if ch == "g" {
+					return UndoTree(0)
+				}
+				if ch == "G" {
+					return UndoTree(n - 1)
+				}
+				UndoTree(selected)
+			},
+			_ => UndoTree(selected),
+		}
+	}
+
+	on UndoTree, Paste(text: str) -> UndoTree(selected)
+	on UndoTree, Mouse(m: Term.MouseEvent) -> UndoTree(selected)
+
+	// ==================== SESSION REPLAY TAPE (<Space>t / :tape) ====================
+
+	on Tape, TapeTick -> {
+		if !playing {
+			return Tape(selected, false, speed_ms, filter)
+		}
+		let vis = tape.filter_entries(ctx.tape, filter, ctx.buf.path)
+		let n = len(vis)
+		if n == 0 || selected + 1 >= n {
+			ctx.status = "tape playback finished (${n} step(s))"
+			return Tape(if n > 0 { n - 1 } else { 0 }, false, speed_ms, filter)
+		}
+		Tape(selected + 1, true, speed_ms, filter)
+	}
+
+	on Tape, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		let vis = tape.filter_entries(ctx.tape, filter, ctx.buf.path)
+		let n = len(vis)
+		let cur_sel = if n == 0 { 0 } else if selected >= n { n - 1 } else if selected < 0 { 0 } else { selected }
+
+		return match ev.key {
+			Term.Key.Esc => {
+				ctx.status = ""
+				Normal
+			},
+			Term.Key.Up => {
+				let nxt = if cur_sel > 0 { cur_sel - 1 } else { 0 }
+				Tape(nxt, false, speed_ms, filter)
+			},
+			Term.Key.Down => {
+				let nxt = if cur_sel + 1 < n { cur_sel + 1 } else if n > 0 { n - 1 } else { 0 }
+				Tape(nxt, false, speed_ms, filter)
+			},
+			Term.Key.Enter => {
+				if n == 0 {
+					return Normal
+				}
+				let chosen = vis[cur_sel]
+				let row0 = if chosen.line > 0 { chosen.line - 1 } else { 0 }
+				let existing = _find_tab_by_path(ctx.tabs, chosen.path)
+				if chosen.path == "" || chosen.path == ctx.buf.path || Str.ends_with(chosen.path, "/${ctx.buf.path}") {
+					ctx.buf = buffer.move_to(ctx.buf, row0, chosen.col, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					ctx.status = "jumped to tape #${chosen.seq} (line ${row0 + 1})"
+					return Normal
+				}
+				if existing >= 0 {
+					ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+					ctx.active_tab = existing
+					let tab = ctx.tabs[existing]
+					ctx.buf = buffer.move_to(tab.buf, row0, chosen.col, false)
+					ctx.hist = tab.hist
+					ctx.scroll_row = _clamp_scroll(tab.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+					ctx.var_events = []
+					ctx.status = "jumped to tape #${chosen.seq} (${chosen.path}:${row0 + 1})"
+					return Normal
+				}
+				ctx.pending_action = ShellAction.OpenFile((chosen.path, row0, chosen.col))
+				Normal
+			},
+			Term.Key.Char(ch) => {
+				if ch == "q" || ch == "t" {
+					ctx.status = ""
+					return Normal
+				}
+				if ch == "j" {
+					let nxt = if cur_sel + 1 < n { cur_sel + 1 } else if n > 0 { n - 1 } else { 0 }
+					return Tape(nxt, false, speed_ms, filter)
+				}
+				if ch == "k" {
+					let nxt = if cur_sel > 0 { cur_sel - 1 } else { 0 }
+					return Tape(nxt, false, speed_ms, filter)
+				}
+				if ch == "g" || ch == "r" {
+					return Tape(0, false, speed_ms, filter)
+				}
+				if ch == "G" {
+					return Tape(if n > 0 { n - 1 } else { 0 }, false, speed_ms, filter)
+				}
+				if ch == "p" || ch == " " {
+					if n == 0 {
+						return Tape(0, false, speed_ms, filter)
+					}
+					if playing {
+						return Tape(cur_sel, false, speed_ms, filter)
+					}
+					let start_at = if cur_sel + 1 >= n { 0 } else { cur_sel }
+					return Tape(start_at, true, speed_ms, filter)
+				}
+				if ch == "+" || ch == "=" {
+					let faster = if speed_ms > 150 { speed_ms - 100 } else { 100 }
+					return Tape(cur_sel, playing, faster, filter)
+				}
+				if ch == "-" {
+					let slower = if speed_ms < 1350 { speed_ms + 150 } else { 1500 }
+					return Tape(cur_sel, playing, slower, filter)
+				}
+				if ch == "f" {
+					let nf = tape.next_filter(filter)
+					let nvis = tape.filter_entries(ctx.tape, nf, ctx.buf.path)
+					let nsel = if len(nvis) > 0 { len(nvis) - 1 } else { 0 }
+					return Tape(nsel, false, speed_ms, nf)
+				}
+				// Shift+R: restore that exact snapshot onto the buffer, committing a new undo node!
+				if ch == "R" && n > 0 {
+					let chosen = vis[cur_sel]
+					let restored_buf = buffer.Buffer { ..chosen.buf, dirty: true } |> buffer.clamp_cursor(false)
+					let existing = _find_tab_by_path(ctx.tabs, chosen.path)
+					ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+					if chosen.path == "" || chosen.path == ctx.buf.path || Str.ends_with(chosen.path, "/${ctx.buf.path}") {
+						ctx.buf = restored_buf
+						ctx.hist = history.commit(ctx.hist, ctx.buf, "tape #${chosen.seq}")
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					} else if existing >= 0 {
+						ctx.active_tab = existing
+						let tab = ctx.tabs[existing]
+						ctx.buf = restored_buf
+						ctx.hist = history.commit(tab.hist, ctx.buf, "tape #${chosen.seq}")
+						ctx.scroll_row = _clamp_scroll(tab.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					} else {
+						let nh = history.init(restored_buf)
+						let sr = _clamp_scroll(0, restored_buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(restored_buf))
+						ctx.tabs = push(ctx.tabs, types.BufferTab { buf: restored_buf, hist: nh, scroll_row: sr })
+						ctx.active_tab = len(ctx.tabs) - 1
+						ctx.buf = restored_buf
+						ctx.hist = nh
+						ctx.scroll_row = sr
+					}
+					ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+					ctx.edit_seq += 1
+					ctx.var_events = []
+					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "restore #${chosen.seq}"))
+					ctx.status = "restored snapshot #${chosen.seq} (committed undo node — press u to revert)"
+					return Normal
+				}
+				Tape(cur_sel, playing, speed_ms, filter)
+			},
+			_ => Tape(cur_sel, playing, speed_ms, filter),
+		}
+	}
+
+	on Tape, Paste(text: str) -> Tape(selected, false, speed_ms, filter)
+	on Tape, Mouse(m: Term.MouseEvent) -> {
+		let vis = tape.filter_entries(ctx.tape, filter, ctx.buf.path)
+		let n = len(vis)
+		match m.kind {
+			Term.MouseKind.ScrollUp => Tape(if selected > 0 { selected - 1 } else { 0 }, false, speed_ms, filter),
+			Term.MouseKind.ScrollDown => Tape(if selected + 1 < n { selected + 1 } else if n > 0 { n - 1 } else { 0 }, false, speed_ms, filter),
+			_ => Tape(selected, playing, speed_ms, filter),
+		}
+	}
+
+	// ==================== INTERACTIVE FUZZY PICKER (Files / Grep / Callers / Refs / Buffers / Diags) ====================
+
+	on Picker, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		let filtered = if mode == types.PickerMode.Grep {
+			Array.take(ctx.picker_items, 200)
+		} else {
+			types.filter_picker_items(ctx.picker_items, query, 200)
+		}
+		let n = len(filtered)
+		let cur_sel = if n == 0 { 0 } else if selected >= n { n - 1 } else if selected < 0 { 0 } else { selected }
+
+		if ev.mods.ctrl {
+			return match ev.key {
+				Term.Key.Char(ch) => {
+					if ch == "j" || ch == "n" {
+						let nxt = if n == 0 { 0 } else if cur_sel + 1 < n { cur_sel + 1 } else { 0 }
+						Picker(mode, title, query, nxt)
+					} else if ch == "k" || ch == "p" {
+						let nxt = if n == 0 { 0 } else if cur_sel > 0 { cur_sel - 1 } else { n - 1 }
+						Picker(mode, title, query, nxt)
+					} else if ch == "c" {
+						ctx.status = ""
+						Normal
+					} else {
+						Picker(mode, title, query, cur_sel)
+					}
+				},
+				_ => Picker(mode, title, query, cur_sel),
+			}
+		}
+
+		return match ev.key {
+			Term.Key.Esc => {
+				ctx.status = ""
+				Normal
+			},
+			Term.Key.Up => {
+				let nxt = if n == 0 { 0 } else if cur_sel > 0 { cur_sel - 1 } else { n - 1 }
+				Picker(mode, title, query, nxt)
+			},
+			Term.Key.Down => {
+				let nxt = if n == 0 { 0 } else if cur_sel + 1 < n { cur_sel + 1 } else { 0 }
+				Picker(mode, title, query, nxt)
+			},
+			Term.Key.Backspace => {
+				let nq = if len(query) > 0 { Str.substr(query, 0, len(query) - 1) } else { "" }
+				if mode == types.PickerMode.Grep {
+					if nq == "" {
+						ctx.picker_items = []
+						ctx.picker_loading = false
+					} else {
+						ctx.picker_loading = true
+						ctx.pending_action = ShellAction.RunGrep(nq)
+					}
+				}
+				Picker(mode, title, nq, 0)
+			},
+			Term.Key.Enter => {
+				if n == 0 {
+					return Normal
+				}
+				let chosen = filtered[cur_sel]
+				let row0 = if chosen.line > 0 { chosen.line - 1 } else { 0 }
+				if mode == types.PickerMode.Buffers {
+					let idx = _find_tab_by_path(ctx.tabs, chosen.path)
+					if idx >= 0 {
+						ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+						ctx.active_tab = idx
+						let tab = ctx.tabs[idx]
+						ctx.buf = tab.buf
+						ctx.hist = tab.hist
+						ctx.scroll_row = tab.scroll_row
+						ctx.status = "buffer ${idx + 1}/${len(ctx.tabs)}: ${chosen.path}"
+					}
+					return Normal
+				}
+				if chosen.path == "" || chosen.path == ctx.buf.path || Str.ends_with(chosen.path, "/${ctx.buf.path}") {
+					ctx.buf = buffer.move_to(ctx.buf, row0, chosen.col, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					ctx.status = "${chosen.title} @ line ${row0 + 1}"
+					return Normal
+				}
+				ctx.pending_action = ShellAction.OpenFile((chosen.path, row0, chosen.col))
+				Normal
+			},
+			Term.Key.Char(ch) => {
+				let nq = query + ch
+				if mode == types.PickerMode.Grep {
+					ctx.picker_loading = true
+					ctx.pending_action = ShellAction.RunGrep(nq)
+				}
+				Picker(mode, title, nq, 0)
+			},
+			_ => Picker(mode, title, query, cur_sel),
+		}
+	}
+
+	on Picker, Paste(text: str) -> {
+		let nq = query + Str.replace(text, "\n", "")
+		if mode == types.PickerMode.Grep && nq != "" {
+			ctx.picker_loading = true
+			ctx.pending_action = ShellAction.RunGrep(nq)
+		}
+		Picker(mode, title, nq, 0)
+	}
+
+	on Picker, Mouse(m: Term.MouseEvent) -> Picker(mode, title, query, selected)
+
+	// ==================== TEMPORARY HELP BUFFER (<Space>? / :help) ====================
+
+	on Help, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		if ev.mods.ctrl {
+			return match ev.key {
+				Term.Key.Char(ch) => {
+					if ch == "d" {
+						Help(scroll + 10)
+					} else if ch == "u" {
+						Help(if scroll >= 10 { scroll - 10 } else { 0 })
+					} else if ch == "c" {
+						ctx.status = ""
+						Normal
+					} else {
+						Help(scroll)
+					}
+				},
+				_ => Help(scroll),
+			}
+		}
+		return match ev.key {
+			Term.Key.Esc => {
+				ctx.status = ""
+				Normal
+			},
+			Term.Key.Down => Help(scroll + 1),
+			Term.Key.Up => Help(if scroll > 0 { scroll - 1 } else { 0 }),
+			Term.Key.PageDown => Help(scroll + 12),
+			Term.Key.PageUp => Help(if scroll >= 12 { scroll - 12 } else { 0 }),
+			Term.Key.Char(ch) => {
+				if ch == "q" || ch == "?" {
+					ctx.status = ""
+					return Normal
+				}
+				if ch == "j" {
+					return Help(scroll + 1)
+				}
+				if ch == "k" {
+					return Help(if scroll > 0 { scroll - 1 } else { 0 })
+				}
+				if ch == "g" {
+					return Help(0)
+				}
+				if ch == "G" {
+					return Help(999)
+				}
+				Help(scroll)
+			},
+			_ => Help(scroll),
+		}
+	}
+
+	on Help, Paste(text: str) -> Help(scroll)
+	on Help, Mouse(m: Term.MouseEvent) -> {
+		match m.kind {
+			Term.MouseKind.ScrollUp => Help(if scroll >= 3 { scroll - 3 } else { 0 }),
+			Term.MouseKind.ScrollDown => Help(scroll + 3),
+			_ => Help(scroll),
+		}
+	}
+
+	// ==================== INSERT MODE ====================
+
+	on Insert, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		if ev.mods.ctrl {
+			return match ev.key {
+				Term.Key.Char(ch) if ch == "c" => {
+					ctx.buf = buffer.move_left(ctx.buf, 1, false) |> buffer.clamp_cursor(false)
+					let before_id = ctx.hist.current
+					ctx.hist = history.commit(ctx.hist, ctx.buf, "insert")
+					if ctx.hist.current != before_id {
+						ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "insert"))
+					}
+					Normal
+				},
+				_ => Insert,
+			}
+		}
+
+		return match ev.key {
+			Term.Key.Esc => {
+				ctx.buf = buffer.move_left(ctx.buf, 1, false) |> buffer.clamp_cursor(false)
+				let before_id = ctx.hist.current
+				ctx.hist = history.commit(ctx.hist, ctx.buf, "insert")
+				if ctx.hist.current != before_id {
+					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "insert"))
+				}
+				Normal
+			},
+			Term.Key.Enter => {
+				ctx.buf = buffer.insert_newline(ctx.buf)
+				ctx.edit_seq += 1
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Insert
+			},
+			Term.Key.Backspace => {
+				ctx.buf = buffer.backspace(ctx.buf)
+				ctx.edit_seq += 1
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Insert
+			},
+			Term.Key.Tab => {
+				let tab_txt = if ctx.cfg.expandtab { Str.repeat(" ", ctx.cfg.tabstop) } else { "\t" }
+				ctx.buf = buffer.insert_str(ctx.buf, tab_txt)
+				ctx.edit_seq += 1
+				Insert
+			},
+			Term.Key.Left => {
+				ctx.buf = buffer.move_left(ctx.buf, 1, true)
+				Insert
+			},
+			Term.Key.Right => {
+				ctx.buf = buffer.move_right(ctx.buf, 1, true)
+				Insert
+			},
+			Term.Key.Up => {
+				ctx.buf = buffer.move_up(ctx.buf, 1, true)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Insert
+			},
+			Term.Key.Down => {
+				ctx.buf = buffer.move_down(ctx.buf, 1, true)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Insert
+			},
+			Term.Key.Char(ch) => {
+				ctx.buf = buffer.insert_str(ctx.buf, ch)
+				ctx.edit_seq += 1
+				Insert
+			},
+			_ => Insert,
+		}
+	}
+
+	on Insert, Paste(text: str) -> {
+		ctx.buf = buffer.insert_str(ctx.buf, text)
+		ctx.edit_seq += 1
+		ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+		ctx.hist = history.commit(ctx.hist, ctx.buf, "paste")
+		Insert
+	}
+
+	on Insert, Mouse(m: Term.MouseEvent) -> Insert
+
+	// ==================== VISUAL & VISUAL-LINE MODES ====================
+
+	on Visual, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Esc => Normal,
+			Term.Key.Char(ch) => {
+				if ch == "v" {
+					return Normal
+				}
+				if ch == "V" {
+					return VisualLine(anchor.row)
+				}
+				if ch == "h" {
+					ctx.buf = buffer.move_left(ctx.buf, 1, false)
+					return Visual(anchor)
+				}
+				if ch == "l" {
+					ctx.buf = buffer.move_right(ctx.buf, 1, false)
+					return Visual(anchor)
+				}
+				if ch == "j" {
+					ctx.buf = buffer.move_down(ctx.buf, 1, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Visual(anchor)
+				}
+				if ch == "k" {
+					ctx.buf = buffer.move_up(ctx.buf, 1, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Visual(anchor)
+				}
+				if ch == "w" {
+					ctx.buf = buffer.move_word_next(ctx.buf, 1)
+					return Visual(anchor)
+				}
+				if ch == "b" {
+					ctx.buf = buffer.move_word_prev(ctx.buf, 1)
+					return Visual(anchor)
+				}
+				if ch == "e" {
+					ctx.buf = buffer.move_word_end(ctx.buf, 1)
+					return Visual(anchor)
+				}
+				if ch == "d" || ch == "x" || ch == "c" || ch == "y" {
+					let raw = buffer.normalize_span(anchor, ctx.buf.cursor)
+					let end_line_len = len(buffer.line_at(ctx.buf, raw.end.row))
+					let end_col = if raw.end.col + 1 <= end_line_len { raw.end.col + 1 } else { end_line_len }
+					let sp = buffer.Span { start: raw.start, end: buffer.Pos { row: raw.end.row, col: end_col } }
+					let op = if ch == "c" { OpKind.Change } else if ch == "y" { OpKind.Yank } else { OpKind.Delete }
+					let (nb, y, go_ins) = _apply_op_span(ctx.buf, op, sp)
+					ctx.buf = nb
+					ctx.register = y
+					ctx.register_linewise = false
+					if ch != "y" {
+						ctx.hist = history.commit(ctx.hist, ctx.buf, "visual edit")
+						ctx.edit_seq += 1
+					} else {
+						ctx.status = "yanked ${len(y)} bytes"
+					}
+					return if go_ins { Insert } else { Normal }
+				}
+				Visual(anchor)
+			},
+			_ => Visual(anchor),
+		}
+	}
+
+	on Visual, Paste(text: str) -> Visual(anchor)
+	on Visual, Mouse(m: Term.MouseEvent) -> Visual(anchor)
+
+	on VisualLine, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Esc => Normal,
+			Term.Key.Char(ch) => {
+				if ch == "V" {
+					return Normal
+				}
+				if ch == "j" {
+					ctx.buf = buffer.move_down(ctx.buf, 1, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return VisualLine(anchor_row)
+				}
+				if ch == "k" {
+					ctx.buf = buffer.move_up(ctx.buf, 1, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return VisualLine(anchor_row)
+				}
+				if ch == "d" || ch == "x" || ch == "y" {
+					let r0 = if anchor_row <= ctx.buf.cursor.row { anchor_row } else { ctx.buf.cursor.row }
+					let r1 = if anchor_row >= ctx.buf.cursor.row { anchor_row } else { ctx.buf.cursor.row }
+					if ch == "y" {
+						let lines = Array.slice(ctx.buf.lines, r0, r1 + 1)
+						ctx.register = Str.join(lines, "\n")
+						ctx.register_linewise = true
+						ctx.status = "yanked ${r1 - r0 + 1} line(s)"
+					} else {
+						let (nb, y) = buffer.delete_lines(ctx.buf, r0, r1)
+						ctx.buf = nb
+						ctx.register = y
+						ctx.register_linewise = true
+						ctx.hist = history.commit(ctx.hist, ctx.buf, "delete lines")
+						ctx.edit_seq += 1
+					}
+					return Normal
+				}
+				VisualLine(anchor_row)
+			},
+			_ => VisualLine(anchor_row),
+		}
+	}
+
+	on VisualLine, Paste(text: str) -> VisualLine(anchor_row)
+	on VisualLine, Mouse(m: Term.MouseEvent) -> VisualLine(anchor_row)
+
+	// ==================== OPERATOR-PENDING & TEXT OBJECTS (dd, dw, ciw, di", ...) ====================
+
+	on OperatorPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Esc => Normal,
+			Term.Key.Char(ch) => {
+				if ch == "i" {
+					return TextObjectPending(op, count)
+				}
+				let is_doubled = match op {
+					OpKind.Delete => ch == "d",
+					OpKind.Yank => ch == "y",
+					OpKind.Change => ch == "c",
+				}
+				if is_doubled {
+					let r0 = ctx.buf.cursor.row
+					let r1 = r0 + count - 1
+					if op == OpKind.Yank {
+						let max_r = buffer.line_count(ctx.buf) - 1
+						let end_r = if r1 > max_r { max_r } else { r1 }
+						let lines = Array.slice(ctx.buf.lines, r0, end_r + 1)
+						ctx.register = Str.join(lines, "\n")
+						ctx.register_linewise = true
+						ctx.status = "yanked ${end_r - r0 + 1} line(s)"
+						return Normal
+					}
+					if op == OpKind.Delete {
+						let (nb, y) = buffer.delete_lines(ctx.buf, r0, r1)
+						ctx.buf = nb
+						ctx.register = y
+						ctx.register_linewise = true
+						ctx.hist = history.commit(ctx.hist, ctx.buf, "delete line")
+						ctx.edit_seq += 1
+						ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "dd"))
+						return Normal
+					}
+					let old = buffer.line_at(ctx.buf, r0)
+					ctx.register = old
+					ctx.register_linewise = true
+					let nl = Array.set(ctx.buf.lines, r0, "")
+					ctx.buf = buffer.Buffer {
+						..ctx.buf,
+						lines: nl,
+						cursor: buffer.Pos { row: r0, col: 0 },
+						desired_col: 0,
+						dirty: true,
+					}
+					ctx.edit_seq += 1
+					return Insert
+				}
+
+				match _motion_target(ctx.buf, ev.key, count) {
+					Option.Some(res) => {
+						let raw = buffer.normalize_span(ctx.buf.cursor, res.0)
+						let end_col = if res.1 {
+							let ll = len(buffer.line_at(ctx.buf, raw.end.row))
+							if raw.end.col + 1 <= ll { raw.end.col + 1 } else { ll }
+						} else {
+							raw.end.col
+						}
+						let sp = buffer.Span { start: raw.start, end: buffer.Pos { row: raw.end.row, col: end_col } }
+						let (nb, y, go_ins) = _apply_op_span(ctx.buf, op, sp)
+						ctx.buf = nb
+						ctx.register = y
+						ctx.register_linewise = false
+						if op == OpKind.Delete {
+							ctx.hist = history.commit(ctx.hist, ctx.buf, "delete motion")
+							ctx.edit_seq += 1
+							ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "delete motion"))
+						} else if op == OpKind.Change {
+							ctx.edit_seq += 1
+						} else {
+							ctx.status = "yanked ${len(y)} bytes"
+						}
+						return if go_ins { Insert } else { Normal }
+					},
+					Option.None => Normal,
+				}
+			},
+			_ => Normal,
+		}
+	}
+
+	on OperatorPending, Paste(text: str) -> Normal
+	on OperatorPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	on TextObjectPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Char(ch) => {
+				match buffer.inner_object_span(ctx.buf, ch) {
+					Option.Some(sp) => {
+						let (nb, y, go_ins) = _apply_op_span(ctx.buf, op, sp)
+						ctx.buf = nb
+						ctx.register = y
+						ctx.register_linewise = false
+						if op == OpKind.Delete {
+							ctx.hist = history.commit(ctx.hist, ctx.buf, "delete i${ch}")
+							ctx.edit_seq += 1
+							ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "di${ch}"))
+						} else if op == OpKind.Change {
+							ctx.edit_seq += 1
+						} else {
+							ctx.status = "yanked ${len(y)} bytes"
+						}
+						if go_ins { Insert } else { Normal }
+					},
+					Option.None => Normal,
+				}
+			},
+			_ => Normal,
+		}
+	}
+
+	on TextObjectPending, Paste(text: str) -> Normal
+	on TextObjectPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	// ==================== FIND-CHAR (f/t) & GO-PREFIX (gg, gd, gr, gv, gt, gT, g-, g+) ====================
+
+	on FindCharPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		match ev.key {
+			Term.Key.Char(ch) => {
+				ctx.buf = buffer.find_char_forward(ctx.buf, ch, till)
+			},
+			_ => {},
+		}
+		Normal
+	}
+
+	on FindCharPending, Paste(text: str) -> Normal
+	on FindCharPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	on GoPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		match ev.key {
+			Term.Key.Char(ch) => {
+				if ch == "g" {
+					ctx.buf = buffer.move_top(ctx.buf)
+					ctx.scroll_row = 0
+				} else if ch == "d" {
+					let word = buffer.word_under_cursor(ctx.buf)
+					if word != "" {
+						ctx.pending_action = ShellAction.GotoDef(word)
+					} else {
+						ctx.status = "no symbol under cursor"
+					}
+				} else if ch == "r" {
+					let word = buffer.word_under_cursor(ctx.buf)
+					if word != "" {
+						ctx.pending_action = ShellAction.FindCallers(word)
+					} else {
+						ctx.status = "no symbol under cursor"
+					}
+				} else if ch == "v" {
+					let word = buffer.word_under_cursor(ctx.buf)
+					if word != "" {
+						ctx.pending_action = ShellAction.InspectVarLifecycle(word)
+					} else {
+						ctx.status = "no variable under cursor"
+					}
+				} else if ch == "t" || ch == "T" {
+					if len(ctx.tabs) > 1 {
+						ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+						let n = len(ctx.tabs)
+						let next_i = if ch == "t" { (ctx.active_tab + 1) % n } else { (ctx.active_tab - 1 + n) % n }
+						ctx.active_tab = next_i
+						let tab = ctx.tabs[next_i]
+						ctx.buf = tab.buf
+						ctx.hist = tab.hist
+						ctx.scroll_row = tab.scroll_row
+						ctx.var_events = []
+						ctx.tape_pending = Option.Some((tape.TapeKind.Open, "switch tab"))
+						ctx.status = "buffer ${next_i + 1}/${n}: ${ctx.buf.path}"
+					}
+				} else if ch == "-" || ch == "+" {
+					let delta = if ch == "+" { 1 } else { -1 }
+					match history.switch_branch(ctx.hist, delta) {
+						Option.Some(sw) => {
+							ctx.hist = sw.0
+							ctx.buf = buffer.clamp_cursor(sw.1, false)
+							ctx.edit_seq += 1
+							ctx.status = sw.2
+						},
+						Option.None => {
+							ctx.status = "no alternate undo branch at this node"
+						},
+					}
+				}
+			},
+			_ => {},
+		}
+		Normal
+	}
+
+	on GoPending, Paste(text: str) -> Normal
+	on GoPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	// ==================== COMMAND MODE (:w, :q, :wq, :e, :bn, :bp, :bd, :ls, :set, :s/a/b/g, :help) ====================
+
+	on Command, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Esc => {
+				ctx.status = ""
+				Normal
+			},
+			Term.Key.Backspace => {
+				if len(input) == 0 {
+					Normal
+				} else {
+					Command(Str.substr(input, 0, len(input) - 1))
+				}
+			},
+			Term.Key.Enter => {
+				let cmd = Str.trim(input)
+				if cmd == "" {
+					return Normal
+				}
+				if cmd == "q" {
+					if ctx.buf.dirty {
+						ctx.status = "unsaved changes (use :q! to discard or :wq to save)"
+						ctx.status_is_err = true
+						return Normal
+					}
+					return Quit
+				}
+				if cmd == "q!" {
+					return Quit
+				}
+				if cmd == "w" {
+					ctx.pending_action = ShellAction.Save(ctx.buf.path)
+					return Normal
+				}
+				if Str.starts_with(cmd, "w ") {
+					let target = Str.trim(Str.substr(cmd, 2, len(cmd) - 2))
+					ctx.pending_action = ShellAction.Save(target)
+					return Normal
+				}
+				if cmd == "wq" || cmd == "x" {
+					ctx.pending_action = ShellAction.SaveAndQuit(ctx.buf.path)
+					return Normal
+				}
+				if Str.starts_with(cmd, "e ") {
+					let target = Str.trim(Str.substr(cmd, 2, len(cmd) - 2))
+					ctx.pending_action = ShellAction.OpenFile((target, 0, 0))
+					return Normal
+				}
+				if cmd == "bn" || cmd == "bnext" {
+					if len(ctx.tabs) > 1 {
+						ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+						ctx.active_tab = (ctx.active_tab + 1) % len(ctx.tabs)
+						let tab = ctx.tabs[ctx.active_tab]
+						ctx.buf = tab.buf
+						ctx.hist = tab.hist
+						ctx.scroll_row = tab.scroll_row
+						ctx.var_events = []
+						ctx.status = "buffer ${ctx.active_tab + 1}/${len(ctx.tabs)}: ${ctx.buf.path}"
+					}
+					return Normal
+				}
+				if cmd == "bp" || cmd == "bprev" {
+					if len(ctx.tabs) > 1 {
+						ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+						let n = len(ctx.tabs)
+						ctx.active_tab = (ctx.active_tab - 1 + n) % n
+						let tab = ctx.tabs[ctx.active_tab]
+						ctx.buf = tab.buf
+						ctx.hist = tab.hist
+						ctx.scroll_row = tab.scroll_row
+						ctx.var_events = []
+						ctx.status = "buffer ${ctx.active_tab + 1}/${n}: ${ctx.buf.path}"
+					}
+					return Normal
+				}
+				if cmd == "bd" || cmd == "bd!" {
+					if ctx.buf.dirty && cmd != "bd!" {
+						ctx.status = "buffer has unsaved changes (use :bd! to force close)"
+						ctx.status_is_err = true
+						return Normal
+					}
+					let closed_path = ctx.buf.path
+					if len(ctx.tabs) <= 1 {
+						let fresh = buffer.empty("")
+						ctx.buf = fresh
+						ctx.hist = history.init(fresh)
+						ctx.scroll_row = 0
+						ctx.tabs = [types.BufferTab { buf: fresh, hist: ctx.hist, scroll_row: 0 }]
+						ctx.active_tab = 0
+					} else {
+						let next_tabs = Array.take(ctx.tabs, ctx.active_tab) + Array.drop(ctx.tabs, ctx.active_tab + 1)
+						let next_idx = if ctx.active_tab >= len(next_tabs) { len(next_tabs) - 1 } else { ctx.active_tab }
+						ctx.tabs = next_tabs
+						ctx.active_tab = next_idx
+						let tab = ctx.tabs[next_idx]
+						ctx.buf = tab.buf
+						ctx.hist = tab.hist
+						ctx.scroll_row = tab.scroll_row
+					}
+					ctx.var_events = []
+					ctx.pending_action = ShellAction.BufferClosed(closed_path)
+					ctx.status = "closed ${closed_path}"
+					return Normal
+				}
+				if cmd == "ls" || cmd == "buffers" {
+					ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+					ctx.picker_items = _buffer_picker_items(ctx.tabs, ctx.active_tab)
+					ctx.picker_loading = false
+					return Picker(types.PickerMode.Buffers, "Open Buffers (${len(ctx.tabs)})", "", ctx.active_tab)
+				}
+				if cmd == "diag" || cmd == "diagnostics" {
+					if len(ctx.diagnostics) == 0 {
+						ctx.status = "no diagnostics"
+						return Normal
+					}
+					ctx.picker_items = _diag_picker_items(ctx.diagnostics, ctx.buf.path)
+					ctx.picker_loading = false
+					return Picker(types.PickerMode.Diagnostics, "Diagnostics (${len(ctx.diagnostics)})", "", 0)
+				}
+				if cmd == "undo" || cmd == "undotree" {
+					let rows = history.flatten_tree(ctx.hist)
+					let sel = _find_tree_row_for_node(rows, ctx.hist.current)
+					return UndoTree(sel)
+				}
+				if cmd == "tape" || cmd == "replay" {
+					if len(ctx.tape) == 0 {
+						ctx.status = "replay tape is empty"
+						return Normal
+					}
+					ctx.status = "Tape: j/k scrub  p play  +/- speed  f filter  Enter jump  R restore  Esc close"
+					return Tape(len(ctx.tape) - 1, false, 350, tape.TapeFilter.All)
+				}
+				if cmd == "set" || Str.starts_with(cmd, "set ") {
+					let arg = if len(cmd) > 3 { Str.substr(cmd, 4, len(cmd) - 4) } else { "" }
+					match config.apply_set(ctx.cfg, arg) {
+						Result.Ok(res) => {
+							ctx.cfg = res.0
+							ctx.status = res.1
+							ctx.status_is_err = false
+						},
+						Result.Err(e) => {
+							ctx.status = e
+							ctx.status_is_err = true
+						},
+					}
+					return Normal
+				}
+				if cmd == "branch" {
+					match history.switch_branch(ctx.hist, 1) {
+						Option.Some(sw) => {
+							ctx.hist = sw.0
+							ctx.buf = buffer.clamp_cursor(sw.1, false)
+							ctx.edit_seq += 1
+							ctx.status = sw.2
+						},
+						Option.None => {
+							ctx.status = "only 1 branch here (${history.badge(ctx.hist)})"
+						},
+					}
+					return Normal
+				}
+				if cmd == "help" {
+					ctx.status = "dew help  —  j/k scroll  |  Esc or q to close"
+					return Help(0)
+				}
+				match parse_sub_cmd(cmd) {
+					Option.Some(sc) => {
+						match buffer.substitute(ctx.buf, sc.pattern, sc.replacement, sc.all_lines, sc.global_flag) {
+							Result.Ok(res) => {
+								ctx.buf = res.0
+								if res.1 > 0 {
+									ctx.hist = history.commit(ctx.hist, ctx.buf, "substitute")
+									ctx.edit_seq += 1
+									ctx.tape_pending = Option.Some((tape.TapeKind.Edit, ":${cmd} (${res.1})"))
+									ctx.status = "${res.1} substitution(s)"
+								} else {
+									ctx.status = "pattern not found: ${sc.pattern}"
+									ctx.status_is_err = true
+								}
+							},
+							Result.Err(e) => {
+								ctx.status = "substitute error: ${e}"
+								ctx.status_is_err = true
+							},
+						}
+						return Normal
+					},
+					Option.None => {},
+				}
+				match Conv.parse_i64(cmd) {
+					Result.Ok(line_no) => {
+						let target_row = if line_no > 0 { line_no - 1 } else { 0 }
+						ctx.buf = buffer.move_to(ctx.buf, target_row, 0, false)
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+						ctx.status = "line ${ctx.buf.cursor.row + 1}"
+						return Normal
+					},
+					Result.Err(_) => {},
+				}
+				ctx.status = "unknown command: :${cmd}"
+				ctx.status_is_err = true
+				Normal
+			},
+			Term.Key.Char(ch) => Command(input + ch),
+			_ => Command(input),
+		}
+	}
+
+	on Command, Paste(text: str) -> Command(input + Str.replace(text, "\n", ""))
+	on Command, Mouse(m: Term.MouseEvent) -> Command(input)
+
+	// ==================== SEARCH MODE (/pattern) ====================
+
+	on Search, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Esc => Normal,
+			Term.Key.Backspace => {
+				if len(query) == 0 {
+					Normal
+				} else {
+					Search(Str.substr(query, 0, len(query) - 1))
+				}
+			},
+			Term.Key.Enter => {
+				ctx.last_search = query
+				if query != "" {
+					match buffer.find_next(ctx.buf, query, ctx.buf.cursor.row, ctx.buf.cursor.col) {
+						Result.Ok(opt) => match opt {
+							Option.Some(pos) => {
+								ctx.buf = buffer.move_to(ctx.buf, pos.row, pos.col, false)
+								ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+								ctx.tape_pending = Option.Some((tape.TapeKind.Search, "/${query}"))
+								ctx.status = "/${query}"
+							},
+							Option.None => {
+								ctx.status = "pattern not found: ${query}"
+								ctx.status_is_err = true
+							},
+						},
+						Result.Err(e) => {
+							ctx.status = "regex error: ${e}"
+							ctx.status_is_err = true
+						},
+					}
+				}
+				Normal
+			},
+			Term.Key.Char(ch) => Search(query + ch),
+			_ => Search(query),
+		}
+	}
+
+	on Search, Paste(text: str) -> Search(query + Str.replace(text, "\n", ""))
+	on Search, Mouse(m: Term.MouseEvent) -> Search(query)
+}
+
+pub fn make_editor(buf: buffer.Buffer, cols: i64, rows: i64) -> Editor {
+	let vr = if rows > 2 { rows - 2 } else { 1 }
+	let h = history.init(buf)
+	let init_tab = types.BufferTab { buf: buf, hist: h, scroll_row: 0 }
+	return Editor.new(EditorCtx {
+		buf: buf,
+		hist: h,
+		tabs: [init_tab],
+		active_tab: 0,
+		cfg: config.default_config(),
+		register: "",
+		register_linewise: false,
+		count_buf: 0,
+		scroll_row: 0,
+		view_cols: cols,
+		view_rows: vr,
+		last_search: "",
+		status: "dew — <Space>? help  |  <Space>u undo-tree  |  Ctrl+P files",
+		status_is_err: false,
+		hover_title: "",
+		hover_body: "",
+		diagnostics: [],
+		var_events: [],
+		picker_items: [],
+		picker_loading: false,
+		pending_action: ShellAction.None,
+		edit_seq: 0,
+		durable: false,
+		tape: [],
+		tape_seq: 0,
+		tape_pending: Option.None,
+	})
+}
+
+pub fn with_durable(ed: Editor, on: bool) -> Editor {
+	return Editor {
+		state: ed.state,
+		ctx: EditorCtx { ..ed.ctx, durable: on },
+	}
+}
+
+// Record the initial open event onto the Replay Tape.
+pub fn record_initial_open(ed: Editor, elapsed_ms: i64, summary: str) -> (Editor, tape.TapeEntry) {
+	let seq = ed.ctx.tape_seq + 1
+	let entry = tape.TapeEntry {
+		seq: seq,
+		ts_ms: elapsed_ms,
+		kind: tape.TapeKind.Open,
+		path: ed.ctx.buf.path,
+		line: ed.ctx.buf.cursor.row + 1,
+		col: ed.ctx.buf.cursor.col,
+		summary: summary,
+		buf: ed.ctx.buf,
+	}
+	let next_tape = tape.append_entry(ed.ctx.tape, entry, 500)
+	let next_ed = Editor {
+		state: ed.state,
+		ctx: EditorCtx { ..ed.ctx, tape: next_tape, tape_seq: seq, tape_pending: Option.None },
+	}
+	return (next_ed, entry)
+}
+
+// Load persisted durable TapeEntries into Editor (used on dew -r).
+pub fn load_tape_entries(ed: Editor, entries: [tape.TapeEntry]) -> Editor {
+	var max_seq = ed.ctx.tape_seq
+	for e in entries {
+		if e.seq > max_seq {
+			max_seq = e.seq
+		}
+	}
+	return Editor {
+		state: ed.state,
+		ctx: EditorCtx { ..ed.ctx, tape: entries, tape_seq: max_seq, tape_pending: Option.None },
+	}
+}
+
+// Flush any logical tape_pending event emitted by the pure Editor machine into a timestamped TapeEntry.
+pub fn flush_tape_event(ed: Editor, elapsed_ms: i64) -> (Editor, Option<tape.TapeEntry>) {
+	return match ed.ctx.tape_pending {
+		Option.None => (ed, Option.None),
+		Option.Some(ev) => {
+			let seq = ed.ctx.tape_seq + 1
+			let entry = tape.TapeEntry {
+				seq: seq,
+				ts_ms: elapsed_ms,
+				kind: ev.0,
+				path: ed.ctx.buf.path,
+				line: ed.ctx.buf.cursor.row + 1,
+				col: ed.ctx.buf.cursor.col,
+				summary: ev.1,
+				buf: ed.ctx.buf,
+			}
+			let next_tape = tape.append_entry(ed.ctx.tape, entry, 500)
+			let next_ed = Editor {
+				state: ed.state,
+				ctx: EditorCtx { ..ed.ctx, tape: next_tape, tape_seq: seq, tape_pending: Option.None },
+			}
+			(next_ed, Option.Some(entry))
+		},
+	}
+}
+
+// Serialize the entire durable machine state (all buffer tabs, undo trees, cursors, config, registers)
+// via Taza's compiler-generated schema-fingerprinted Editor.save (tape itself lives in tape.db).
+pub fn save_session(ed: Editor) -> str {
+	let snap = Editor {
+		state: EditorState.Normal,
+		ctx: EditorCtx {
+			..ed.ctx,
+			tabs: synced_tabs(ed),
+			hover_title: "",
+			hover_body: "",
+			diagnostics: [],
+			var_events: [],
+			picker_items: [],
+			picker_loading: false,
+			pending_action: ShellAction.None,
+			durable: true,
+			tape: [],
+			tape_pending: Option.None,
+		},
+	}
+	return Editor.save(snap)
+}
+
+// Restore a durable machine snapshot via Editor.load, verifying its structural schema fingerprint.
+pub fn load_session(raw: str, cols: i64, rows: i64) -> Result<Editor, str> {
+	let loaded = Editor.load(raw)?
+	let resized = apply_resize(loaded, cols, rows)
+	return Result.Ok(Editor {
+		state: EditorState.Normal,
+		ctx: EditorCtx {
+			..resized.ctx,
+			durable: true,
+			status: "continued persistent session (${len(resized.ctx.tabs)} buffer(s), ${history.badge(resized.ctx.hist)})",
+			status_is_err: false,
+			pending_action: ShellAction.None,
+		},
+	})
+}
+
+// Update viewport dimensions while preserving the active modal state.
+pub fn apply_resize(ed: Editor, cols: i64, rows: i64) -> Editor {
+	let tab_bar = if len(ed.ctx.tabs) > 1 { 1 } else { 0 }
+	let vr = if rows > 2 + tab_bar { rows - 2 - tab_bar } else { 1 }
+	let sr = _clamp_scroll(ed.ctx.scroll_row, ed.ctx.buf.cursor.row, vr, ed.ctx.cfg.scrolloff, buffer.line_count(ed.ctx.buf))
+	return Editor {
+		state: ed.state,
+		ctx: EditorCtx { ..ed.ctx, view_cols: cols, view_rows: vr, scroll_row: sr },
+	}
+}
+
+// Update diagnostics for the active buffer while preserving any modal state (including Insert/Picker!).
+pub fn set_diagnostics(ed: Editor, diags: [types.DiagItem]) -> Editor {
+	return Editor {
+		state: ed.state,
+		ctx: EditorCtx { ..ed.ctx, diagnostics: diags },
+	}
+}
+
+// Update active tab entry (for rendering tab bar with live dirty state).
+pub fn synced_tabs(ed: Editor) -> [types.BufferTab] {
+	return _sync_tabs(ed.ctx.tabs, ed.ctx.active_tab, ed.ctx.buf, ed.ctx.hist, ed.ctx.scroll_row)
+}
+
+// Helper for pure unit tests: replay a raw VT keystroke string through the strict machine.
+pub fn replay_keys(ed: Editor, raw_keys: str) -> Result<Editor, EditorTransitionError> {
+	let events = Term.parse_input_flush(raw_keys)
+	var cur = ed
+	for ev in events {
+		match ev {
+			Term.Event.Key(k) => {
+				cur = Editor.send(cur, EditorEvent.Key(k))?
+			},
+			Term.Event.Paste(txt) => {
+				cur = Editor.send(cur, EditorEvent.Paste(txt))?
+			},
+			_ => {},
+		}
+	}
+	return Result.Ok(cur)
+}
+
+pub fn replay_chunks(ed: Editor, chunks: [str]) -> Result<Editor, EditorTransitionError> {
+	var cur = ed
+	for chunk in chunks {
+		cur = replay_keys(cur, chunk)?
+	}
+	return Result.Ok(cur)
+}
+
+expect {
+	let ed = make_editor(buffer.from_text("demo.taza", "hello world"), 80, 24)
+	match replay_keys(ed, "wciwtaza\x1b") {
+		Result.Ok(done) => done.state == EditorState.Normal && buffer.line_at(done.ctx.buf, 0) == "hello taza",
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Visual Undo Tree (<Space>u) navigation & time-travel jump across branches!
+	let ed = make_editor(buffer.from_text("demo.taza", "base"), 80, 24)
+	match replay_chunks(ed, ["A_one\x1b", "uA_two\x1b", " u", "k\r"]) {
+		Result.Ok(done) => done.state == EditorState.Normal && buffer.line_at(done.ctx.buf, 0) == "base_one",
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Multi-buffer open + gt / gT tab switching preserves independent buffers!
+	let ed0 = make_editor(buffer.from_text("a.taza", "file A"), 80, 24)
+	match Editor.send(ed0, EditorEvent.OpenOrSwitchBuffer(buffer.from_text("b.taza", "file B"), 0, 0, "opened b")) {
+		Result.Ok(ed1) => match replay_keys(ed1, "gt") {
+			Result.Ok(ed2) => len(ed2.ctx.tabs) == 2 && ed2.ctx.buf.path == "a.taza" && buffer.line_at(ed2.ctx.buf, 0) == "file A",
+			Result.Err(_) => false,
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Interactive Picker fuzzy filtering + Enter selection!
+	let ed0 = make_editor(buffer.from_text("a.taza", "one\ntwo\nthree"), 80, 24)
+	let items = [
+		types.PickerItem { title: "fn alpha", subtitle: "a.taza:1", path: "a.taza", line: 1, col: 0 },
+		types.PickerItem { title: "fn beta", subtitle: "a.taza:3", path: "a.taza", line: 3, col: 0 },
+	]
+	match Editor.send(ed0, EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers", items, false)) {
+		Result.Ok(ed1) => match replay_keys(ed1, "bet\r") {
+			Result.Ok(ed2) => ed2.state == EditorState.Normal && ed2.ctx.buf.cursor.row == 2,
+			Result.Err(_) => false,
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// :%s/foo/bar/g + :set tabstop=2 + :q! -> Terminal state Quit
+	let ed = make_editor(buffer.from_text("demo.taza", "foo one\nfoo two"), 80, 24)
+	match replay_keys(ed, ":%s/foo/bar/g\r:set tabstop=2\r:q!\r") {
+		Result.Ok(done) => Editor.is_done(done) && done.ctx.cfg.tabstop == 2 && buffer.line_at(done.ctx.buf, 1) == "bar two",
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Safe bracketed paste in Normal mode never executes 'dd' as a delete command!
+	let ed = make_editor(buffer.from_text("demo.taza", "keep me"), 80, 24)
+	match replay_keys(ed, "\x1b[200~dd\x1b[201~") {
+		Result.Ok(done) => buffer.line_at(done.ctx.buf, 0) == "keep me" && done.ctx.register == "dd",
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// <Space>? opens the temporary Help buffer, scrolls with j/k, and dismisses cleanly on Esc!
+	let ed = make_editor(buffer.from_text("h.taza", "keep"), 80, 24)
+	match replay_chunks(ed, [" ?", "jjk"]) {
+		Result.Ok(in_help) => match replay_keys(in_help, "\x1b") {
+			Result.Ok(closed) => in_help.state == EditorState.Help(1) && closed.state == EditorState.Normal && buffer.line_at(closed.ctx.buf, 0) == "keep",
+			Result.Err(_) => false,
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Replay Tape (<Space>t): coalesces Insert edit, plays forward on TapeTick, R restores snapshot WITH undo node!
+	let ed0 = make_editor(buffer.from_text("t.taza", "hello\nworld"), 80, 24)
+	let (ed1, _) = record_initial_open(ed0, 0, "open t.taza")
+	match replay_chunks(ed1, ["A_1\x1b"]) {
+		Result.Ok(ed2_raw) => {
+			let (ed2, _) = flush_tape_event(ed2_raw, 1000)
+			match replay_chunks(ed2, ["/world\r"]) {
+				Result.Ok(ed3_raw) => {
+					let (ed3, _) = flush_tape_event(ed3_raw, 2000)
+					match replay_chunks(ed3, ["A_2\x1b"]) {
+						Result.Ok(ed4_raw) => {
+							let (ed4, _) = flush_tape_event(ed4_raw, 3000)
+							// Open tape (<Space>t), rewind to #1 ('r'), play ('p'), advance 1 tick -> #2 ("hello_1"), Shift+R restores it, then 'u' reverts!
+							match replay_chunks(ed4, [" t", "rp"]) {
+								Result.Ok(playing) => match Editor.send(playing, EditorEvent.TapeTick) {
+									Result.Ok(stepped) => match replay_keys(stepped, "R") {
+										Result.Ok(restored) => {
+											let ok_restore = buffer.line_at(restored.ctx.buf, 0) == "hello_1" && buffer.line_at(restored.ctx.buf, 1) == "world"
+											match replay_keys(restored, "u") {
+												Result.Ok(reverted) => ok_restore && buffer.line_at(reverted.ctx.buf, 1) == "world_2",
+												Result.Err(_) => false,
+											}
+										},
+										Result.Err(_) => false,
+									},
+									Result.Err(_) => false,
+								},
+								Result.Err(_) => false,
+							}
+						},
+						Result.Err(_) => false,
+					}
+				},
+				Result.Err(_) => false,
+			}
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Durable machine snapshot roundtrip preserves multi-buffer tabs, cursor line, branching undo tree, and :set config!
+	let ed0 = make_editor(buffer.from_text("a.taza", "line1\nline2\nline3"), 80, 24)
+	match replay_chunks(ed0, ["jA_v1\x1b", "uA_v2\x1b", ":set tabstop=2\r"]) {
+		Result.Ok(ed1) => match Editor.send(ed1, EditorEvent.OpenOrSwitchBuffer(buffer.from_text("b.taza", "second"), 0, 2, "b")) {
+			Result.Ok(ed2) => {
+				let raw = save_session(ed2)
+				match load_session(raw, 100, 30) {
+					Result.Ok(resumed) => {
+						// Switch back to tab 0 (a.taza), verify line 2, tabstop=2, and branching undo tree g- -> line2_v1!
+						match replay_chunks(resumed, ["gt", "g-"]) {
+							Result.Ok(back) => len(back.ctx.tabs) == 2 && back.ctx.cfg.tabstop == 2 && back.ctx.buf.cursor.row == 1 && buffer.line_at(back.ctx.buf, 1) == "line2_v1" && back.ctx.durable,
+							Result.Err(_) => false,
+						}
+					},
+					Result.Err(_) => false,
+				}
+			},
+			Result.Err(_) => false,
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// n / N navigate across gv variable lifecycle events and wrap cleanly; Esc clears them!
+	let ed0 = make_editor(buffer.from_text("v.taza", "var x = 1\nx += 2\nlet y = x\nx = 9"), 80, 24)
+	let evs = [
+		types.VarEventInfo { line: 1, version: 1, kind: "init", symbol: "x" },
+		types.VarEventInfo { line: 2, version: 2, kind: "assign", symbol: "x" },
+		types.VarEventInfo { line: 4, version: 3, kind: "assign", symbol: "x" },
+	]
+	match Editor.send(ed0, EditorEvent.ShowVarLifecycle(evs, "var x")) {
+		Result.Ok(ed1) => match replay_chunks(ed1, ["n", "n", "N", "\x1b"]) {
+			Result.Ok(ed2) => ed2.ctx.buf.cursor.row == 1 && len(ed2.ctx.var_events) == 0,
+			Result.Err(_) => false,
+		},
+		Result.Err(_) => false,
+	}
+}

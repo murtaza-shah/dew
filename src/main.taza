@@ -1,0 +1,580 @@
+import async_jobs
+import core.buffer
+import core.config
+import core.modal
+import core.render
+import core.types
+import lsp_client
+import std.Cli
+import std.Fs
+import std.Io
+import std.Map
+import std.Os
+import std.Str
+import std.Term
+import std.Time
+import tape_store
+import taza_db
+
+fn _load_file_buffer!(path: str) -> (buffer.Buffer, str) {
+	if path == "" {
+		return (buffer.empty(""), "new buffer — :help  |  <Space>u undo-tree  |  Ctrl+P files")
+	}
+	if !Fs.exists!(path) {
+		return (buffer.empty(path), "\"${path}\" [New File]")
+	}
+	return match Fs.read_file!(path) {
+		Result.Ok(content) => {
+			let b = buffer.from_text(path, content)
+			(b, "\"${path}\" ${buffer.line_count(b)}L")
+		},
+		Result.Err(e) => (buffer.empty(path), "open error: ${e}"),
+	}
+}
+
+fn _send_or_keep(ed: modal.Editor, ev: modal.EditorEvent) -> modal.Editor {
+	return match modal.Editor.send(ed, ev) {
+		Result.Ok(next) => next,
+		Result.Err(_) => ed,
+	}
+}
+
+fn _same_file(a: str, b: str) -> bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return a == b || Str.ends_with(a, "/${b}") || Str.ends_with(b, "/${a}")
+}
+
+fn _handle_shell_action!(
+	ed: modal.Editor,
+	authors: Map<i64, str>,
+	root_dir: str,
+	bus: async_jobs.BgBus,
+	lsp_mgr: lsp_client.LspManager,
+	grep_seq: Cell<i64>,
+) -> (modal.Editor, Map<i64, str>) {
+	return match ed.ctx.pending_action {
+		modal.ShellAction.None => (ed, authors),
+		modal.ShellAction.Save(target) => {
+			if target == "" {
+				(_send_or_keep(ed, modal.EditorEvent.SetStatus("no file name (use :w <path>)", true)), authors)
+			} else {
+				let text = buffer.to_text(ed.ctx.buf)
+				match Fs.write_file!(target, text) {
+					Result.Ok(bytes) => {
+						let msg = "\"${target}\" ${buffer.line_count(ed.ctx.buf)}L, ${bytes}B written"
+						let next_ed = _send_or_keep(ed, modal.EditorEvent.MarkSaved(target, msg))
+						lsp_client.did_save!(lsp_mgr, target, text)
+						if Str.ends_with(target, ".taza") {
+							async_jobs.spawn_taza_refresh!(target, bus)
+						}
+						(next_ed, authors)
+					},
+					Result.Err(e) => {
+						(_send_or_keep(ed, modal.EditorEvent.SetStatus("write failed: ${e}", true)), authors)
+					},
+				}
+			}
+		},
+		modal.ShellAction.SaveAndQuit(target) => {
+			if target == "" {
+				(_send_or_keep(ed, modal.EditorEvent.SetStatus("no file name (use :w <path>)", true)), authors)
+			} else {
+				let text = buffer.to_text(ed.ctx.buf)
+				match Fs.write_file!(target, text) {
+					Result.Ok(_) => {
+						lsp_client.did_save!(lsp_mgr, target, text)
+						(_send_or_keep(ed, modal.EditorEvent.ForceQuit), authors)
+					},
+					Result.Err(e) => {
+						(_send_or_keep(ed, modal.EditorEvent.SetStatus("write failed: ${e}", true)), authors)
+					},
+				}
+			}
+		},
+		modal.ShellAction.OpenFile(req) => {
+			let (target, row0, col0) = req
+			let (nb, msg) = _load_file_buffer!(target)
+			var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, row0, col0, msg))
+			let new_authors = taza_db.load_line_authors!(target)
+			let new_diags = taza_db.load_diagnostics!(target)
+			next_ed = modal.set_diagnostics(next_ed, new_diags)
+			lsp_client.ensure_open!(lsp_mgr, target, buffer.to_text(nb), root_dir, bus)
+			(next_ed, new_authors)
+		},
+		modal.ShellAction.HoverSymbol(sym) => {
+			if Str.ends_with(ed.ctx.buf.path, ".taza") {
+				match taza_db.lookup_hover!(ed.ctx.buf.path, sym) {
+					Option.Some(info) => return (_send_or_keep(ed, modal.EditorEvent.ShowHover(info.title, info.body)), authors),
+					Option.None => {},
+				}
+			}
+			if lsp_client.request_hover!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col) {
+				(_send_or_keep(ed, modal.EditorEvent.SetStatus("hovering '${sym}'...", false)), authors)
+			} else {
+				(_send_or_keep(ed, modal.EditorEvent.SetStatus("no hover info for '${sym}'", false)), authors)
+			}
+		},
+		modal.ShellAction.GotoDef(sym) => {
+			if Str.ends_with(ed.ctx.buf.path, ".taza") {
+				match taza_db.lookup_definition!(ed.ctx.buf.path, sym) {
+					Option.Some(loc) => {
+						let target_row = if loc.line > 0 { loc.line - 1 } else { 0 }
+						if _same_file(loc.path, ed.ctx.buf.path) {
+							return (_send_or_keep(ed, modal.EditorEvent.JumpTo(target_row, 0, "def ${loc.name} @ line ${loc.line}")), authors)
+						}
+						let (nb, _) = _load_file_buffer!(loc.path)
+						var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, target_row, 0, "def ${loc.name} @ ${loc.path}:${loc.line}"))
+						let new_authors = taza_db.load_line_authors!(loc.path)
+						let new_diags = taza_db.load_diagnostics!(loc.path)
+						next_ed = modal.set_diagnostics(next_ed, new_diags)
+						lsp_client.ensure_open!(lsp_mgr, loc.path, buffer.to_text(nb), root_dir, bus)
+						return (next_ed, new_authors)
+					},
+					Option.None => {},
+				}
+			}
+			if lsp_client.request_definition!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col) {
+				(_send_or_keep(ed, modal.EditorEvent.SetStatus("finding definition of '${sym}'...", false)), authors)
+			} else {
+				(_send_or_keep(ed, modal.EditorEvent.SetStatus("definition not found: '${sym}'", false)), authors)
+			}
+		},
+		modal.ShellAction.FindCallers(sym) => {
+			if Str.ends_with(ed.ctx.buf.path, ".taza") {
+				let items = taza_db.lookup_callers_and_callees!(ed.ctx.buf.path, sym)
+				if len(items) > 0 {
+					return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees: ${sym}", items, false)), authors)
+				}
+			}
+			if lsp_client.request_references!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col, sym) {
+				(_send_or_keep(ed, modal.EditorEvent.SetStatus("finding references for '${sym}'...", false)), authors)
+			} else {
+				(_send_or_keep(ed, modal.EditorEvent.SetStatus("no callers/references found for '${sym}'", false)), authors)
+			}
+		},
+		modal.ShellAction.InspectVarLifecycle(sym) => {
+			let events = taza_db.lookup_var_lifecycle!(ed.ctx.buf.path, sym)
+			if len(events) == 0 {
+				(_send_or_keep(ed, modal.EditorEvent.SetStatus("no var lifecycle events for '${sym}' in .taza/taza.db", false)), authors)
+			} else {
+				let msg = "var '${sym}': ${len(events)} lifecycle event(s) (n/N jump, Esc clear)"
+				(_send_or_keep(ed, modal.EditorEvent.ShowVarLifecycle(events, msg)), authors)
+			}
+		},
+		modal.ShellAction.StartFileFinder => {
+			async_jobs.spawn_file_walk!(root_dir, bus)
+			(ed, authors)
+		},
+		modal.ShellAction.RunGrep(q) => {
+			let next_seq = cell_get!(grep_seq) + 1
+			cell_set!(grep_seq, next_seq)
+			async_jobs.spawn_project_grep!(root_dir, q, next_seq, bus)
+			(ed, authors)
+		},
+		modal.ShellAction.BufferClosed(closed_path) => {
+			if closed_path != "" {
+				lsp_client.did_close!(lsp_mgr, closed_path)
+			}
+			let new_authors = taza_db.load_line_authors!(ed.ctx.buf.path)
+			let new_diags = taza_db.load_diagnostics!(ed.ctx.buf.path)
+			(modal.set_diagnostics(ed, new_diags), new_authors)
+		},
+	}
+}
+
+fn _drain_bg_events!(
+	ed_in: modal.Editor,
+	authors_in: Map<i64, str>,
+	root_dir: str,
+	bus: async_jobs.BgBus,
+	lsp_mgr: lsp_client.LspManager,
+	grep_seq: Cell<i64>,
+) -> (modal.Editor, Map<i64, str>) {
+	let bg_evs = async_jobs.bus_drain!(bus)
+	var ed = ed_in
+	var authors = authors_in
+	for bev in bg_evs {
+		match bev {
+			async_jobs.BgEvent.FilesFound(items) => {
+				ed = _send_or_keep(ed, modal.EditorEvent.UpdatePickerItems(items, false))
+			},
+			async_jobs.BgEvent.GrepHits(res) => {
+				if res.0 == cell_get!(grep_seq) {
+					ed = _send_or_keep(ed, modal.EditorEvent.UpdatePickerItems(res.1, false))
+				}
+			},
+			async_jobs.BgEvent.TazaRefreshed(info) => {
+				if _same_file(info.0, ed.ctx.buf.path) {
+					authors = info.1
+					ed = modal.set_diagnostics(ed, info.2)
+					if info.3 != "" {
+						ed = _send_or_keep(ed, modal.EditorEvent.SetStatus(info.3, len(info.2) > 0))
+					}
+				}
+			},
+			async_jobs.BgEvent.LspDiagnostics(info) => {
+				if _same_file(info.0, ed.ctx.buf.path) {
+					ed = modal.set_diagnostics(ed, info.1)
+				}
+			},
+			async_jobs.BgEvent.LspHover(info) => {
+				ed = _send_or_keep(ed, modal.EditorEvent.ShowHover(info.0, info.1))
+			},
+			async_jobs.BgEvent.LspDefinition(loc) => {
+				if _same_file(loc.0, ed.ctx.buf.path) {
+					ed = _send_or_keep(ed, modal.EditorEvent.JumpTo(loc.1, loc.2, "LSP def @ line ${loc.1 + 1}"))
+				} else {
+					let (nb, _) = _load_file_buffer!(loc.0)
+					ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, loc.1, loc.2, "LSP def @ ${loc.0}:${loc.1 + 1}"))
+					lsp_client.ensure_open!(lsp_mgr, loc.0, buffer.to_text(nb), root_dir, bus)
+				}
+			},
+			async_jobs.BgEvent.LspReferences(info) => {
+				ed = _send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.References, "References: ${info.0}", info.1, false))
+			},
+			async_jobs.BgEvent.LspStatus(msg) => {
+				ed = _send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false))
+			},
+		}
+	}
+	return (ed, authors)
+}
+
+fn _parent_of(p: str) -> str {
+	let n = len(p)
+	var i = n - 1
+	while i > 0 && Str.byte_at(p, i) == 47 {
+		i -= 1
+	}
+	while i > 0 && Str.byte_at(p, i) != 47 {
+		i -= 1
+	}
+	if i <= 0 {
+		return if Str.starts_with(p, "/") { "/" } else { "." }
+	}
+	return Str.substr(p, 0, i)
+}
+
+fn _durable_state_path!() -> str {
+	let override_p = Str.trim(Os.env!("DEW_STATE_FILE"))
+	if override_p != "" {
+		return override_p
+	}
+	let xdg = Str.trim(Os.env!("XDG_STATE_HOME"))
+	if xdg != "" {
+		return "${xdg}/dew/session.json"
+	}
+	return match Os.home_dir!() {
+		Option.Some(home) => "${home}/.local/state/dew/session.json",
+		Option.None => "/tmp/dew-session.json",
+	}
+}
+
+fn _durable_tape_path(state_path: str) -> str {
+	if Str.ends_with(state_path, "/session.json") {
+		return Str.substr(state_path, 0, len(state_path) - len("session.json")) + "tape.db"
+	}
+	return "${state_path}.tape.db"
+}
+
+fn _persist_durable!(state_path: str, ed: modal.Editor) -> void {
+	let dir = _parent_of(state_path)
+	let _ = Fs.mkdir_all!(dir)
+	let raw = modal.save_session(ed)
+	let tmp = "${state_path}.tmp"
+	match Fs.write_file!(tmp, raw) {
+		Result.Ok(_) => {
+			let _ = Fs.rename!(tmp, state_path)
+		},
+		Result.Err(_) => {},
+	}
+}
+
+fn run!() -> Result<i64, str> {
+	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza")
+		|> Cli.version("0.2.0")
+		|> Cli.flag("persistent", "p", "Persist session state (buffers, cursors, undo trees & replay tape)")
+		|> Cli.flag("continue", "c", "Continue the last persistent editor session & replay tape")
+		|> Cli.flag("delete", "d", "Delete saved persistent editor session & replay tape")
+		|> Cli.flag("no-mouse", "M", "Disable SGR mouse support")
+		|> Cli.flag("no-syntax", "S", "Disable syntax highlighting")
+		|> Cli.flag("no-lsp", "L", "Disable language server integration")
+		|> Cli.arg("file", "File path to open")
+
+	let parsed = Cli.parse_os!(cli)?
+	if parsed.help_requested {
+		Io.println!(Cli.usage(cli))
+		return Result.Ok(0)
+	}
+	if parsed.version_requested {
+		Io.println!("dew 0.2.0")
+		return Result.Ok(0)
+	}
+
+	let state_path = _durable_state_path!()
+	let tape_path = _durable_tape_path(state_path)
+	let delete_flag = Cli.get_bool(parsed, "delete")
+	if delete_flag {
+		var deleted_any = false
+		if Fs.exists!(state_path) {
+			let _ = Fs.remove!(state_path)?
+			deleted_any = true
+		}
+		if tape_store.clear_file!(tape_path)? {
+			deleted_any = true
+		}
+		if deleted_any {
+			Io.println!("dew: deleted persistent session & replay tape (${state_path})")
+		} else {
+			Io.println!("dew: no persistent session or replay tape to delete")
+		}
+		return Result.Ok(0)
+	}
+
+	let continue_flag = Cli.get_bool(parsed, "continue")
+	let durable_flag = Cli.get_bool(parsed, "persistent") || continue_flag
+	let path = if len(parsed.positionals) > 0 { parsed.positionals[0] } else { "" }
+	let no_mouse = Cli.get_bool(parsed, "no-mouse")
+	let no_syntax = Cli.get_bool(parsed, "no-syntax")
+	let no_lsp = Cli.get_bool(parsed, "no-lsp")
+
+	// Validate and load persistent snapshot BEFORE entering raw TTY so errors print cleanly
+	var resumed_opt: Option<modal.Editor> = Option.None
+	if continue_flag {
+		if !Fs.exists!(state_path) {
+			return Result.Err("no persistent session found at '${state_path}' (start one first with 'dew -p [file]')")
+		}
+		let raw = Fs.read_file!(state_path)?
+		match modal.load_session(raw, 80, 24) {
+			Result.Ok(loaded) => {
+				resumed_opt = Option.Some(loaded)
+			},
+			Result.Err(e) => {
+				return Result.Err("failed to continue persistent session (${e}); run 'dew -d' to delete it")
+			},
+		}
+	}
+
+	let effective_path = match resumed_opt {
+		Option.Some(loaded) => if path != "" { path } else { loaded.ctx.buf.path },
+		Option.None => path,
+	}
+	let root_dir = match taza_db.find_project_db!(effective_path) {
+		Option.Some(pair) => pair.1,
+		Option.None => Os.cwd!(),
+	}
+
+	let bus = async_jobs.bus_new!()
+	let lsp_mgr = lsp_client.manager_new!()
+	defer lsp_client.shutdown_all!(lsp_mgr)
+	let grep_seq = cell_new!(0)
+
+	// Open SQLite Replay Tape: durable tape.db under -d/-r, ephemeral :memory: otherwise
+	var tstore_opt: Option<tape_store.TapeStore> = Option.None
+	if durable_flag {
+		let _ = Fs.mkdir_all!(_parent_of(tape_path))
+		match tape_store.open!(tape_path, true, 500) {
+			Result.Ok(ts) => {
+				tstore_opt = Option.Some(ts)
+			},
+			Result.Err(_) => {},
+		}
+	} else {
+		match tape_store.open!(":memory:", false, 500) {
+			Result.Ok(ts) => {
+				tstore_opt = Option.Some(ts)
+			},
+			Result.Err(_) => {},
+		}
+	}
+
+	let session_start_ms = Time.now_ms!()
+	var elapsed_offset_ms = 0
+
+	let (initial_buf, open_msg) = match resumed_opt {
+		Option.Some(loaded) => (loaded.ctx.buf, loaded.ctx.status),
+		Option.None => _load_file_buffer!(path),
+	}
+	var authors = taza_db.load_line_authors!(effective_path)
+	let init_diags = taza_db.load_diagnostics!(effective_path)
+
+	if !no_lsp {
+		match resumed_opt {
+			Option.Some(loaded) => {
+				for tab in loaded.ctx.tabs {
+					if tab.buf.path != "" {
+						lsp_client.ensure_open!(lsp_mgr, tab.buf.path, buffer.to_text(tab.buf), root_dir, bus)
+					}
+				}
+			},
+			Option.None => {
+				if path != "" {
+					lsp_client.ensure_open!(lsp_mgr, path, buffer.to_text(initial_buf), root_dir, bus)
+				}
+			},
+		}
+	}
+
+	let opts = Term.default_options()
+		|> Term.with_mouse(!no_mouse)
+		|> Term.with_enhanced_keys(true)
+
+	return Term.with_session!(opts, |term| {
+		var sz = Term.size!()?
+		var ed = match resumed_opt {
+			Option.Some(loaded) => modal.apply_resize(loaded, sz.cols, sz.rows),
+			Option.None => {
+				let fresh = modal.make_editor(initial_buf, sz.cols, sz.rows)
+				_send_or_keep(fresh, modal.EditorEvent.SetStatus(open_msg, false))
+			},
+		}
+		// If user passed an extra file path along with -c, open/switch to it in the continued session
+		if continue_flag && path != "" && !_same_file(path, ed.ctx.buf.path) {
+			let (nb, msg) = _load_file_buffer!(path)
+			ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, 0, 0, msg))
+			if !no_lsp {
+				lsp_client.ensure_open!(lsp_mgr, path, buffer.to_text(nb), root_dir, bus)
+			}
+		}
+		if durable_flag {
+			ed = modal.with_durable(ed, true)
+			_persist_durable!(state_path, ed)
+		}
+		// Load existing persistent tape on -c, or record initial open step on fresh launch
+		if continue_flag {
+			match tstore_opt {
+				Option.Some(ts) => {
+					let loaded_entries = tape_store.load_all!(ts)
+					if len(loaded_entries) > 0 {
+						ed = modal.load_tape_entries(ed, loaded_entries)
+						elapsed_offset_ms = loaded_entries[len(loaded_entries) - 1].ts_ms + 1000
+					} else {
+						let (ed_o, ent) = modal.record_initial_open(ed, 0, "resumed")
+						ed = ed_o
+						tape_store.record!(ts, ent)
+					}
+				},
+				Option.None => {},
+			}
+		} else {
+			let (ed_o, ent) = modal.record_initial_open(ed, 0, "open")
+			ed = ed_o
+			match tstore_opt {
+				Option.Some(ts) => tape_store.record!(ts, ent),
+				Option.None => {},
+			}
+		}
+		ed = modal.set_diagnostics(ed, init_diags)
+		if no_syntax {
+			ed = modal.Editor {
+				state: ed.state,
+				ctx: modal.EditorCtx { ..ed.ctx, cfg: config.Config { ..ed.ctx.cfg, syntax: false } },
+			}
+		}
+
+		var prev_frame = Term.frame(0, 0)
+		var last_path = ed.ctx.buf.path
+		var last_edit_seq = ed.ctx.edit_seq
+
+		while !modal.Editor.is_done(ed) {
+			let next_frame = render.render_editor(ed, sz.cols, sz.rows, authors)
+			prev_frame = Term.present!(term, prev_frame, next_frame)?
+
+			let poll_ms = match ed.state {
+				modal.EditorState.Tape(_, playing, speed_ms, _) => if playing { speed_ms } else { -1 },
+				_ => -1,
+			}
+
+			match Term.poll_event!(term, poll_ms)? {
+				Option.None => {
+					// Playback timer tick while in animated Tape playback
+					ed = _send_or_keep(ed, modal.EditorEvent.TapeTick)
+				},
+				Option.Some(ev) => {
+					match ev {
+						Term.Event.Key(k) => {
+							ed = _send_or_keep(ed, modal.EditorEvent.Key(k))
+						},
+						Term.Event.Paste(txt) => {
+							ed = _send_or_keep(ed, modal.EditorEvent.Paste(txt))
+						},
+						Term.Event.Mouse(m) => {
+							ed = _send_or_keep(ed, modal.EditorEvent.Mouse(m))
+						},
+						Term.Event.Resize(nsz) => {
+							sz = nsz
+							ed = modal.apply_resize(ed, sz.cols, sz.rows)
+							prev_frame = Term.frame(0, 0)
+						},
+						Term.Event.Wake => {},
+						Term.Event.Eof => {
+							ed = _send_or_keep(ed, modal.EditorEvent.ForceQuit)
+						},
+					}
+
+					var edited = false
+					if ed.ctx.edit_seq != last_edit_seq {
+						last_edit_seq = ed.ctx.edit_seq
+						edited = true
+						if !no_lsp && ed.ctx.buf.path != "" {
+							lsp_client.did_change!(lsp_mgr, ed.ctx.buf.path, buffer.to_text(ed.ctx.buf))
+						}
+					}
+
+					let (post_ed, post_authors) = _handle_shell_action!(ed, authors, root_dir, bus, lsp_mgr, grep_seq)
+					ed = post_ed
+					authors = post_authors
+
+					if ed.ctx.buf.path != last_path {
+						last_path = ed.ctx.buf.path
+						authors = taza_db.load_line_authors!(last_path)
+						ed = modal.set_diagnostics(ed, taza_db.load_diagnostics!(last_path))
+						ed = modal.apply_resize(ed, sz.cols, sz.rows)
+						if !no_lsp && last_path != "" {
+							lsp_client.ensure_open!(lsp_mgr, last_path, buffer.to_text(ed.ctx.buf), root_dir, bus)
+						}
+						if durable_flag {
+							_persist_durable!(state_path, ed)
+						}
+					} else if durable_flag && edited {
+						_persist_durable!(state_path, ed)
+					}
+
+					let (bg_ed, bg_authors) = _drain_bg_events!(ed, authors, root_dir, bus, lsp_mgr, grep_seq)
+					ed = bg_ed
+					authors = bg_authors
+
+					// Flush any logical edit/search/open/save step onto the Replay Tape (ephemeral or durable SQLite)
+					let elapsed_ms = elapsed_offset_ms + (Time.now_ms!() - session_start_ms)
+					let (flushed_ed, maybe_entry) = modal.flush_tape_event(ed, elapsed_ms)
+					ed = flushed_ed
+					match maybe_entry {
+						Option.Some(ent) => match tstore_opt {
+							Option.Some(ts) => tape_store.record!(ts, ent),
+							Option.None => {},
+						},
+						Option.None => {},
+					}
+				},
+			}
+		}
+
+		if durable_flag {
+			_persist_durable!(state_path, ed)
+		}
+
+		return Result.Ok(0)
+	})
+}
+
+fn main!() -> i64 {
+	return match run!() {
+		Result.Ok(code) => code,
+		Result.Err(err) => {
+			Io.eprintln!("dew: ${err}")
+			1
+		},
+	}
+}

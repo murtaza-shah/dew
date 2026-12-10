@@ -1,0 +1,135 @@
+import core.buffer
+import core.history
+import std.Array
+import std.Str
+
+// Diagnostic severity: 1 = error, 2 = warning, 3 = info
+pub struct DiagItem {
+	line: i64,
+	col: i64,
+	severity: i64,
+	message: str,
+}
+
+// Single variable lifecycle event (from .taza/taza.db v_var_lifecycle).
+pub struct VarEventInfo {
+	line: i64,
+	version: i64,
+	kind: str,
+	symbol: str,
+}
+
+// Unified item for interactive fuzzy picker (files, grep, callers, LSP references, diagnostics, buffers).
+pub struct PickerItem {
+	title: str,
+	subtitle: str,
+	path: str,
+	line: i64,
+	col: i64,
+}
+
+pub enum PickerMode {
+	Files,
+	Grep,
+	Callers,
+	References,
+	Diagnostics,
+	Buffers,
+}
+
+// One open buffer tab inside the multi-buffer workspace (each keeps its own COW branching undo tree!).
+pub struct BufferTab {
+	buf: buffer.Buffer,
+	hist: history.History,
+	scroll_row: i64,
+}
+
+// Pure case-insensitive subsequence fuzzy scorer (higher is better; -1 means no match).
+pub fn fuzzy_score(query_raw: str, candidate_raw: str) -> i64 {
+	let q = Str.lower(Str.trim(query_raw))
+	if q == "" {
+		return 1
+	}
+	let c = Str.lower(candidate_raw)
+	let qn = len(q)
+	let cn = len(c)
+	if qn > cn {
+		return -1
+	}
+	var qi = 0
+	var ci = 0
+	var score = 0
+	var consecutive = 0
+	while qi < qn && ci < cn {
+		let qb = Str.byte_at(q, qi)
+		let cb = Str.byte_at(c, ci)
+		if qb == cb {
+			score += 10
+			if consecutive > 0 {
+				score += consecutive * 6
+			}
+			// Bonus for matching at start or after path/word boundary ('/', '_', '-', '.', ' ')
+			if ci == 0 {
+				score += 18
+			} else {
+				let prev = Str.byte_at(c, ci - 1)
+				if prev == 47 || prev == 95 || prev == 45 || prev == 46 || prev == 32 {
+					score += 15
+				}
+			}
+			consecutive += 1
+			qi += 1
+		} else {
+			consecutive = 0
+		}
+		ci += 1
+	}
+	if qi < qn {
+		return -1
+	}
+	// Mild preference for shorter exact paths
+	let penalty = cn / 4
+	return if score - penalty > 1 { score - penalty } else { 1 }
+}
+
+pub fn filter_picker_items(items: [PickerItem], query: str, max_items: i64) -> [PickerItem] {
+	let trimmed = Str.trim(query)
+	if trimmed == "" {
+		return Array.take(items, max_items)
+	}
+	var scored: [(i64, PickerItem)] = []
+	for item in items {
+		let s1 = fuzzy_score(trimmed, item.title)
+		let s2 = fuzzy_score(trimmed, item.subtitle)
+		let best = if s1 >= s2 { s1 } else { s2 }
+		if best > 0 {
+			scored = push(scored, (best, item))
+		}
+	}
+	let sorted = Array.sort_by(scored, |a, b| if a.0 > b.0 { -1 } else if a.0 < b.0 { 1 } else { 0 })
+	var out: [PickerItem] = []
+	var i = 0
+	while i < len(sorted) && i < max_items {
+		out = push(out, sorted[i].1)
+		i += 1
+	}
+	return out
+}
+
+expect {
+	fuzzy_score("mod", "src/core/modal.taza") > fuzzy_score("mod", "src/main_old_data.taza")
+}
+
+expect {
+	fuzzy_score("xyz", "src/core/modal.taza") == -1
+}
+
+expect {
+	let items = [
+		PickerItem { title: "src/main.taza", subtitle: "", path: "src/main.taza", line: 1, col: 0 },
+		PickerItem { title: "src/core/modal.taza", subtitle: "", path: "src/core/modal.taza", line: 1, col: 0 },
+		PickerItem { title: "src/core/buffer.taza", subtitle: "", path: "src/core/buffer.taza", line: 1, col: 0 },
+	]
+	let res = filter_picker_items(items, "mdl", 10)
+	len(res) == 1 && res[0].title == "src/core/modal.taza"
+}

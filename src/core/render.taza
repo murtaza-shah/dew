@@ -1,0 +1,984 @@
+import core.buffer
+import core.highlight
+import core.history
+import core.modal
+import core.tape
+import core.types
+import std.Array
+import std.Conv
+import std.Map
+import std.Str
+import std.Term
+
+fn _pad_left(s: str, width: i64) -> str {
+	let pad = width - len(s)
+	return if pad > 0 { Str.repeat(" ", pad) + s } else { s }
+}
+
+fn _basename(p: str) -> str {
+	if p == "" {
+		return "[No Name]"
+	}
+	let parts = Str.split(p, "/")
+	return Array.last_or(parts, p)
+}
+
+fn _mode_badge(st: modal.EditorState) -> (str, Term.Style, Term.CursorShape) {
+	return match st {
+		modal.EditorState.Normal => (
+			" NORMAL ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Cyan) |> Term.bold,
+			Term.CursorShape.Block,
+		),
+		modal.EditorState.Insert => (
+			" INSERT ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Green) |> Term.bold,
+			Term.CursorShape.Bar,
+		),
+		modal.EditorState.Visual(_) => (
+			" VISUAL ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Magenta) |> Term.bold,
+			Term.CursorShape.Block,
+		),
+		modal.EditorState.VisualLine(_) => (
+			" V-LINE ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Magenta) |> Term.bold,
+			Term.CursorShape.Block,
+		),
+		modal.EditorState.OperatorPending(_, _) => (
+			" OP ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.TextObjectPending(_, _) => (
+			" OBJ ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.FindCharPending(_) => (
+			" FIND ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.GoPending => (
+			" GO ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.LeaderPending => (
+			" SPACE ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.BrightYellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.UndoTree(_) => (
+			" UNDO TREE ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.BrightMagenta) |> Term.bold,
+			Term.CursorShape.Hidden,
+		),
+		modal.EditorState.Tape(_, playing, _, _) => (
+			if playing { " TAPE ▶ " } else { " TAPE ⏸ " },
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(if playing { Term.Color.Green } else { Term.Color.BrightYellow }) |> Term.bold,
+			Term.CursorShape.Hidden,
+		),
+		modal.EditorState.Picker(_, _, _, _) => (
+			" PICKER ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.BrightCyan) |> Term.bold,
+			Term.CursorShape.Bar,
+		),
+		modal.EditorState.Help(_) => (
+			" HELP ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.BrightCyan) |> Term.bold,
+			Term.CursorShape.Hidden,
+		),
+		modal.EditorState.Command(_) => (
+			" COMMAND ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Bar,
+		),
+		modal.EditorState.Search(_) => (
+			" SEARCH ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.BrightCyan) |> Term.bold,
+			Term.CursorShape.Bar,
+		),
+		modal.EditorState.Quit => (
+			" QUIT ",
+			Term.style(),
+			Term.CursorShape.Hidden,
+		),
+	}
+}
+
+fn _in_visual_sel(st: modal.EditorState, cur: buffer.Pos, row: i64, col: i64) -> bool {
+	return match st {
+		modal.EditorState.Visual(anchor) => {
+			let sp = buffer.normalize_span(anchor, cur)
+			let p = buffer.Pos { row: row, col: col }
+			buffer.pos_cmp(sp.start, p) <= 0 && buffer.pos_cmp(p, sp.end) <= 0
+		},
+		modal.EditorState.VisualLine(arow) => {
+			let r0 = if arow <= cur.row { arow } else { cur.row }
+			let r1 = if arow >= cur.row { arow } else { cur.row }
+			row >= r0 && row <= r1
+		},
+		_ => false,
+	}
+}
+
+fn _is_visual_state(st: modal.EditorState) -> bool {
+	return match st {
+		modal.EditorState.Visual(_) => true,
+		modal.EditorState.VisualLine(_) => true,
+		_ => false,
+	}
+}
+
+// Compute speculative live preview buffer + diff baseline for :s, <Space>u Undo Tree, and <Space>t Replay Tape!
+// Returns (display_buf, diff_baseline_buf, preview_badge, effective_scroll_row).
+fn _display_buffer(ed: modal.Editor, text_rows: i64) -> (buffer.Buffer, buffer.Buffer, str, i64) {
+	return match ed.state {
+		modal.EditorState.UndoTree(sel) => {
+			let rows = history.flatten_tree(ed.ctx.hist)
+			if sel >= 0 && sel < len(rows) {
+				let nid = rows[sel].node_id
+				match history.node_buffer(ed.ctx.hist, nid) {
+					Option.Some(b) => (b, ed.ctx.buf, "undo preview #${nid}", ed.ctx.scroll_row),
+					Option.None => (ed.ctx.buf, ed.ctx.buf, "", ed.ctx.scroll_row),
+				}
+			} else {
+				(ed.ctx.buf, ed.ctx.buf, "", ed.ctx.scroll_row)
+			}
+		},
+		modal.EditorState.Tape(sel, playing, _, flt) => {
+			let vis = tape.filter_entries(ed.ctx.tape, flt, ed.ctx.buf.path)
+			if len(vis) > 0 {
+				let idx = if sel >= len(vis) { len(vis) - 1 } else if sel < 0 { 0 } else { sel }
+				let entry = vis[idx]
+				let row0 = if entry.line > 0 { entry.line - 1 } else { 0 }
+				let positioned = buffer.move_to(entry.buf, row0, entry.col, false)
+				let base = match tape.prev_buffer_for(ed.ctx.tape, entry.seq, entry.path) {
+					Option.Some(pb) => pb,
+					Option.None => positioned,
+				}
+				let half = if text_rows > 2 { text_rows / 2 } else { 0 }
+				let centered = if row0 > half { row0 - half } else { 0 }
+				let max_sr = if buffer.line_count(positioned) > text_rows { buffer.line_count(positioned) - text_rows } else { 0 }
+				let sr = if centered > max_sr { max_sr } else { centered }
+				let play_icon = if playing { "▶" } else { "⏸" }
+				(positioned, base, "tape #${entry.seq}/${len(ed.ctx.tape)} ${play_icon}", sr)
+			} else {
+				(ed.ctx.buf, ed.ctx.buf, "tape (0)", ed.ctx.scroll_row)
+			}
+		},
+		modal.EditorState.Command(input) => {
+			if !ed.ctx.cfg.live_preview {
+				return (ed.ctx.buf, ed.ctx.buf, "", ed.ctx.scroll_row)
+			}
+			match modal.parse_sub_cmd(input) {
+				Option.Some(sc) => {
+					match buffer.substitute(ed.ctx.buf, sc.pattern, sc.replacement, sc.all_lines, sc.global_flag) {
+						Result.Ok(res) => (res.0, ed.ctx.buf, "preview: ${res.1} match(es)", ed.ctx.scroll_row),
+						Result.Err(_) => (ed.ctx.buf, ed.ctx.buf, "", ed.ctx.scroll_row),
+					}
+				},
+				Option.None => (ed.ctx.buf, ed.ctx.buf, "", ed.ctx.scroll_row),
+			}
+		},
+		_ => (ed.ctx.buf, ed.ctx.buf, "", ed.ctx.scroll_row),
+	}
+}
+
+fn _diag_on_line(diags: [types.DiagItem], line1: i64) -> Option<types.DiagItem> {
+	var best: Option<types.DiagItem> = Option.None
+	for d in diags {
+		if d.line == line1 {
+			best = match best {
+				Option.None => Option.Some(d),
+				Option.Some(prev) => if d.severity < prev.severity { Option.Some(d) } else { Option.Some(prev) },
+			}
+		}
+	}
+	return best
+}
+
+fn _var_badge_on_line(events: [types.VarEventInfo], line1: i64) -> str {
+	var parts: [str] = []
+	for ev in events {
+		if ev.line == line1 {
+			parts = push(parts, "v${ev.version}:${ev.kind}")
+		}
+	}
+	return if len(parts) > 0 { "  [" + Str.join(parts, ", ") + "]" } else { "" }
+}
+
+fn _line_spans(
+	line: str,
+	toks: [highlight.TokenSpan],
+	tabstop: i64,
+	base_bg: Term.Color,
+	has_bg: bool,
+	has_visual: bool,
+	st: modal.EditorState,
+	cur: buffer.Pos,
+	doc_r: i64,
+	content_w: i64,
+) -> [Term.Span] {
+	let n = len(line)
+	if n == 0 {
+		return []
+	}
+	let st_plain = if has_bg { Term.style() |> Term.bg(base_bg) } else { Term.style() }
+	let st_visual = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.White)
+
+	if !has_visual && !Str.contains(line, "\t") {
+		var spans: [Term.Span] = []
+		var pos = 0
+		for tok in toks {
+			if tok.start > pos {
+				spans = push(spans, Term.span(Str.substr(line, pos, tok.start - pos), st_plain))
+			}
+			let tstyle = if has_bg { Term.bg(tok.style, base_bg) } else { tok.style }
+			spans = push(spans, Term.span(Str.substr(line, tok.start, tok.end - tok.start), tstyle))
+			pos = tok.end
+		}
+		if pos < n {
+			spans = push(spans, Term.span(Str.substr(line, pos, n - pos), st_plain))
+		}
+		return spans
+	}
+
+	var spans: [Term.Span] = []
+	var tok_idx = 0
+	var col = 0
+	var byte_i = 0
+	let ts = if tabstop < 1 { 4 } else { tabstop }
+	while byte_i < n && col < content_w {
+		while tok_idx < len(toks) && toks[tok_idx].end <= byte_i {
+			tok_idx += 1
+		}
+		var cell_style = if tok_idx < len(toks) && byte_i >= toks[tok_idx].start && byte_i < toks[tok_idx].end {
+			let tstyle = toks[tok_idx].style
+			if has_bg { Term.bg(tstyle, base_bg) } else { tstyle }
+		} else {
+			st_plain
+		}
+		if has_visual && _in_visual_sel(st, cur, doc_r, byte_i) {
+			cell_style = st_visual
+		}
+		let b = Str.byte_at(line, byte_i)
+		if b == 9 {
+			let adv = ts - (col % ts)
+			spans = push(spans, Term.span(Str.repeat(" ", adv), cell_style))
+			col += adv
+			byte_i += 1
+		} else {
+			let slen = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+			let step = if byte_i + slen <= n { slen } else { n - byte_i }
+			spans = push(spans, Term.span(Str.substr(line, byte_i, step), cell_style))
+			col += 1
+			byte_i += step
+		}
+	}
+	return spans
+}
+
+fn _help_lines() -> [(str, str)] {
+	return [
+		("#", "LEADER MENU  (<Space>)"),
+		("  <Space> ?", "Open this temporary help buffer (Esc / q to close)"),
+		("  <Space> t", "Session Replay Tape panel (scrub, animated playback, diff, R restore)"),
+		("  <Space> u", "Visual Undo Tree side panel with live COW timeline preview"),
+		("  <Space> f", "Async fuzzy file finder (also Ctrl+P)"),
+		("  <Space> /", "Async live regex project grep"),
+		("  <Space> b", "Open buffers picker (also :ls)"),
+		("  <Space> d", "Diagnostics picker for current file (also :diag)"),
+		("  <Space> v", "Highlight variable lifecycle in .taza/taza.db (also gv)"),
+		("", ""),
+		("#", "TAZA DB & MULTI-LANGUAGE LSP INTELLIGENCE"),
+		("  K", "Hover: inferred type, callers & provenance (.taza/taza.db or LSP)"),
+		("  gd", "Go to definition (cross-file via .taza/taza.db or LSP)"),
+		("  gr", "Callers & callees (.taza/taza.db) or references (LSP)"),
+		("  gv", "Variable lifecycle overlay (init / assign / capture badges)"),
+		("  n / N", "Jump next / prev var lifecycle event (or /search match)"),
+		("  Esc", "Clear var lifecycle overlay / dismiss popups"),
+		("  Gutter", "│ human  ◆ agent  · tool   |   ● error  ▲ warning"),
+		("", ""),
+		("#", "MODAL EDITING & MOTIONS"),
+		("  h j k l", "Move left / down / up / right (supports counts, e.g. 5j)"),
+		("  w / b / e", "Next word / previous word / end of word"),
+		("  0 / ^ / $", "Start of line / first non-blank / end of line"),
+		("  gg / G", "Top of file / bottom of file (or <N>G for line N)"),
+		("  f<c> / t<c>", "Jump onto / before character <c> on current line"),
+		("  Ctrl+d / Ctrl+u", "Half-page down / up  (also PageDown / PageUp / mouse scroll)"),
+		("  i I a A o O", "Enter Insert mode (before, BOL, after, EOL, open below/above)"),
+		("  v / V", "Visual character / Visual line selection (d/c/y to act)"),
+		("  d / c / y + m", "Operators with motions (dw, cw, d$, dd, cc, yy)"),
+		("  diw ciw yi\"", "Inner text objects: iw, i\", i', i(, i[, i{"),
+		("  x / p / J", "Delete char / paste register / join line below"),
+		("", ""),
+		("#", "BRANCHING UNDO TREE (ARC + COW)"),
+		("  u / Ctrl+r", "Undo / redo along active branch"),
+		("  g- / g+", "Switch between sibling undo timelines without losing edits"),
+		("  <Space> u", "Open Visual Undo Tree (j/k live preview, Enter jump, Esc cancel)"),
+		("", ""),
+		("#", "MULTI-BUFFER TABS & PICKERS"),
+		("  Ctrl+P", "Async fuzzy file finder (opens in a new tab or switches)"),
+		("  gt / gT", "Next / previous open buffer tab (also :bn / :bp)"),
+		("  Picker keys", "Type to fuzzy filter, Up/Down or Ctrl+J/K move, Enter open, Esc close"),
+		("", ""),
+		("#", "COMMANDS  (:)"),
+		("  :w [file]", "Write buffer (runs async taza sync + check for .taza files)"),
+		("  :q / :q! / :wq", "Quit / force quit / save and quit  (also Ctrl+s save, Ctrl+q quit)"),
+		("  :e <file>", "Open file in a buffer tab"),
+		("  :bn :bp :bd :ls", "Next tab / prev tab / close tab (:bd! force) / list buffers"),
+		("  :s/pat/repl/g", "Regex substitute on current line with live speculative COW preview"),
+		("  :%s/pat/repl/g", "Regex substitute across whole file with live COW preview"),
+		("  :set [opt]", "Inspect or change Config via comptime reflection (e.g. :set tabstop=2)"),
+		("  :set opt! / no", "Toggle (:set syntax!) or disable (:set norelativenumber) bool option"),
+		("  :undo / :branch", "Open Visual Undo Tree / cycle sibling undo branch"),
+		("  :tape / :replay", "Open Session Replay Tape (p play, +/- speed, f filter, Enter jump, R restore)"),
+		("  :diag / :help", "Open diagnostics picker / open this help buffer"),
+		("  :<N> / /<pat>", "Jump to line N / regex search forward (n / N next / prev)"),
+		("", ""),
+		("#", "PERSISTENT SESSIONS & REPLAY TAPES  (CLI FLAGS)"),
+		("  dew -p [file]", "Persist buffers, cursors, undo trees & SQLite replay tape (--persistent)"),
+		("  dew -c", "Continue last persistent session + replay tape (--continue)"),
+		("  dew -d", "Delete saved persistent session and replay tape (--delete)"),
+	]
+}
+
+// Render the entire Editor state into a pure Term.Frame using std.Term's zero-clone batch DrawOp builder.
+pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i64, str>) -> Term.Frame {
+	let w = if cols < 16 { 16 } else { cols }
+	let h = if rows < 5 { 5 } else { rows }
+
+	let tabs = modal.synced_tabs(ed)
+	let show_tabs = len(tabs) > 1
+	let top_off = if show_tabs { 1 } else { 0 }
+	let text_rows = h - 2 - top_off
+
+	let undo_tree_sel = match ed.state {
+		modal.EditorState.UndoTree(sel) => sel,
+		_ => -1,
+	}
+	let in_tape = match ed.state {
+		modal.EditorState.Tape(_, _, _, _) => true,
+		_ => false,
+	}
+	let show_undo_tree = undo_tree_sel >= 0 && w >= 44
+	let show_tape = in_tape && w >= 46
+	let side_w = if show_tape {
+		let tw = (w * 2) / 5
+		if tw > 42 { 42 } else if tw < 26 { 26 } else { tw }
+	} else if show_undo_tree {
+		let tw = w / 3
+		if tw > 34 { 34 } else if tw < 22 { 22 } else { tw }
+	} else {
+		0
+	}
+	let editor_w = w - side_w
+
+	let (disp_buf, diff_base, preview_note, view_scroll) = _display_buffer(ed, text_rows)
+	let is_preview = preview_note != ""
+	let has_visual = _is_visual_state(ed.state)
+
+	// Gutter layout: col 0 = provenance/diff, col 1 = diagnostic dot, col 2..7 = line number + space
+	let gutter_w = if ed.ctx.cfg.number { 8 } else { 3 }
+	let content_w = if editor_w > gutter_w { editor_w - gutter_w } else { 1 }
+
+	let st_plain = Term.style()
+	let st_gutter = Term.style() |> Term.fg(Term.Color.BrightBlack)
+	let st_gutter_cur = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+	let st_gutter_prev = Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+	let st_tilde = Term.style() |> Term.fg(Term.Color.BrightBlack)
+	let st_cur_line_bg = Term.Color.Ansi256(235)
+	let st_preview_bg = if in_tape { Term.Color.Ansi256(22) } else { Term.Color.Ansi256(236) }
+	let st_var_bg = Term.Color.Ansi256(23)
+	let st_prov_human = Term.style() |> Term.fg(Term.Color.Cyan)
+	let st_prov_agent = Term.style() |> Term.fg(Term.Color.Magenta) |> Term.bold
+	let st_prov_tool = Term.style() |> Term.fg(Term.Color.Yellow)
+	let st_diag_err = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+	let st_diag_warn = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
+	let st_diag_info = Term.style() |> Term.fg(Term.Color.Cyan)
+
+	var ops: [Term.DrawOp] = []
+
+	// Top multi-buffer tab bar (row 0 when >1 buffer open)
+	if show_tabs {
+		let st_tab_bg = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.BrightBlack)
+		let st_tab_active = Term.style() |> Term.bg(Term.Color.Ansi256(238)) |> Term.fg(Term.Color.White) |> Term.bold
+		let st_tab_inactive = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.BrightBlack)
+		ops = push(ops, Term.op_fill(0, 0, w, 1, " ", st_tab_bg))
+		var tx = 0
+		var ti = 0
+		while ti < len(tabs) && tx < w {
+			let tb = tabs[ti].buf
+			let dirty_s = if tb.dirty { "*" } else { "" }
+			let lbl = " ${ti + 1}:${_basename(tb.path)}${dirty_s} "
+			let ts = if ti == ed.ctx.active_tab { st_tab_active } else { st_tab_inactive }
+			ops = push(ops, Term.op_text(tx, 0, lbl, ts))
+			tx += len(lbl)
+			if tx < w {
+				ops = push(ops, Term.op_cell(tx, 0, "│", st_tab_bg))
+				tx += 1
+			}
+			ti += 1
+		}
+	}
+
+	// Main Editor Pane
+	let total = buffer.line_count(disp_buf)
+	var screen_i = 0
+	while screen_i < text_rows {
+		let screen_r = top_off + screen_i
+		let doc_r = view_scroll + screen_i
+		if doc_r >= total {
+			ops = push(ops, Term.op_cell(0, screen_r, "~", st_tilde))
+			screen_i += 1
+			continue
+		}
+
+		let line1 = doc_r + 1
+		let is_cur = doc_r == disp_buf.cursor.row
+		let line = buffer.line_at(disp_buf, doc_r)
+		let orig_line = if is_preview { buffer.line_at(diff_base, doc_r) } else { line }
+		let preview_changed = is_preview && (doc_r >= buffer.line_count(diff_base) || line != orig_line)
+		let var_badge = if len(ed.ctx.var_events) > 0 { _var_badge_on_line(ed.ctx.var_events, line1) } else { "" }
+		let has_var_hl = var_badge != ""
+
+		let has_bg = preview_changed || has_var_hl || is_cur
+		let bg_col = if preview_changed {
+			st_preview_bg
+		} else if has_var_hl {
+			st_var_bg
+		} else {
+			st_cur_line_bg
+		}
+		if has_bg {
+			ops = push(ops, Term.op_fill(gutter_w, screen_r, content_w, 1, " ", Term.style() |> Term.bg(bg_col)))
+		}
+
+		// Col 0: Diff marker during Tape preview (+ / ~), otherwise provenance gutter from .taza/taza.db
+		if in_tape && preview_changed {
+			let dmark = if doc_r >= buffer.line_count(diff_base) { "+" } else { "~" }
+			ops = push(ops, Term.op_cell(0, screen_r, dmark, st_gutter_prev))
+		} else if ed.ctx.cfg.provenance && !in_tape {
+			match Map.get(line_authors, line1) {
+				Option.Some(author) => {
+					if author == "agent" {
+						ops = push(ops, Term.op_cell(0, screen_r, "◆", st_prov_agent))
+					} else if author == "human" {
+						ops = push(ops, Term.op_cell(0, screen_r, "│", st_prov_human))
+					} else {
+						ops = push(ops, Term.op_cell(0, screen_r, "·", st_prov_tool))
+					}
+				},
+				Option.None => {},
+			}
+		}
+
+		// Col 1: Diagnostic gutter marker (from .taza/taza.db or LSP!)
+		let line_diag = _diag_on_line(ed.ctx.diagnostics, line1)
+		match line_diag {
+			Option.Some(d) => {
+				if d.severity == 1 {
+					ops = push(ops, Term.op_cell(1, screen_r, "●", st_diag_err))
+				} else if d.severity == 2 {
+					ops = push(ops, Term.op_cell(1, screen_r, "▲", st_diag_warn))
+				} else {
+					ops = push(ops, Term.op_cell(1, screen_r, "●", st_diag_info))
+				}
+			},
+			Option.None => {},
+		}
+
+		// Col 2..7: Line numbers
+		if ed.ctx.cfg.number {
+			let shown = if is_cur || !ed.ctx.cfg.relativenumber {
+				line1
+			} else if doc_r > disp_buf.cursor.row {
+				doc_r - disp_buf.cursor.row
+			} else {
+				disp_buf.cursor.row - doc_r
+			}
+			let num_str = _pad_left(Conv.i64_to_str(shown), 4) + " "
+			let gstyle = if preview_changed {
+				st_gutter_prev
+			} else if is_cur {
+				st_gutter_cur
+			} else {
+				st_gutter
+			}
+			ops = push(ops, Term.op_text(3, screen_r, num_str, gstyle))
+		}
+
+		// Syntax-highlighted line spans (clipped cleanly to editor_w)
+		let toks = highlight.highlight_line(line, ed.ctx.cfg.syntax)
+		var spans = _line_spans(line, toks, ed.ctx.cfg.tabstop, bg_col, has_bg, has_visual, ed.state, disp_buf.cursor, doc_r, content_w)
+
+		// Inline virtual variable lifecycle badge (gv)
+		if var_badge != "" {
+			let vstyle = Term.style() |> Term.fg(Term.Color.BrightCyan) |> Term.bold |> Term.bg(bg_col)
+			spans = push(spans, Term.span(var_badge, vstyle))
+		}
+
+		// Inline virtual diagnostic text on the line
+		match line_diag {
+			Option.Some(d) => {
+				let dstyle = if d.severity == 1 {
+					if has_bg { Term.style() |> Term.fg(Term.Color.Red) |> Term.italic |> Term.bg(bg_col) } else { Term.style() |> Term.fg(Term.Color.Red) |> Term.italic }
+				} else {
+					if has_bg { Term.style() |> Term.fg(Term.Color.Yellow) |> Term.italic |> Term.bg(bg_col) } else { Term.style() |> Term.fg(Term.Color.Yellow) |> Term.italic }
+				}
+				spans = push(spans, Term.span("  ■ ${d.message}", dstyle))
+			},
+			Option.None => {},
+		}
+
+		if len(spans) > 0 {
+			// Clip spans to editor_w by trimming when side panel (UndoTree or Tape) is open
+			if show_undo_tree || show_tape {
+				var clipped: [Term.Span] = []
+				var used = 0
+				for sp in spans {
+					if used >= content_w {
+						break
+					}
+					let rem = content_w - used
+					if len(sp.text) <= rem {
+						clipped = push(clipped, sp)
+						used += len(sp.text)
+					} else {
+						clipped = push(clipped, Term.span(Str.substr(sp.text, 0, rem), sp.style))
+						used = content_w
+					}
+				}
+				ops = push(ops, Term.op_spans(gutter_w, screen_r, clipped))
+			} else {
+				ops = push(ops, Term.op_spans(gutter_w, screen_r, spans))
+			}
+		}
+
+		screen_i += 1
+	}
+
+	// Visual Undo Tree Side Panel (<Space>u)
+	if show_undo_tree {
+		let tx = editor_w
+		let st_panel_bg = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.White)
+		let st_panel_hdr = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.BrightMagenta) |> Term.bold
+		let st_panel_border = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.BrightBlack)
+		let st_panel_sel = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.White) |> Term.bold
+		let st_panel_cur = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.Cyan) |> Term.bold
+
+		ops = push(ops, Term.op_fill(tx, top_off, side_w, text_rows, " ", st_panel_bg))
+		ops = push(ops, Term.op_fill(tx, top_off, side_w, 1, " ", st_panel_hdr))
+		ops = push(ops, Term.op_text(tx + 1, top_off, " Undo Tree (${len(ed.ctx.hist.nodes)} revs) ", st_panel_hdr))
+
+		let tree_rows = history.flatten_tree(ed.ctx.hist)
+		let visible_rows = if text_rows > 1 { text_rows - 1 } else { 0 }
+		let scroll_t = if undo_tree_sel >= visible_rows && visible_rows > 0 { undo_tree_sel - visible_rows + 1 } else { 0 }
+		var r_i = 0
+		while r_i < visible_rows {
+			let sr = top_off + 1 + r_i
+			ops = push(ops, Term.op_cell(tx, sr, "│", st_panel_border))
+			let idx = scroll_t + r_i
+			if idx < len(tree_rows) {
+				let tr = tree_rows[idx]
+				let is_sel = idx == undo_tree_sel
+				let rs = if is_sel { st_panel_sel } else if tr.is_current { st_panel_cur } else { st_panel_bg }
+				if is_sel {
+					ops = push(ops, Term.op_fill(tx + 1, sr, side_w - 1, 1, " ", st_panel_sel))
+				}
+				let full_txt = "${tr.prefix} ${tr.label}"
+				let avail = side_w - 2
+				let clipped = if len(full_txt) > avail { Str.substr(full_txt, 0, avail) } else { full_txt }
+				ops = push(ops, Term.op_text(tx + 2, sr, clipped, rs))
+			}
+			r_i += 1
+		}
+	}
+
+	// Session Replay Tape Side Panel (<Space>t / :tape)
+	if show_tape {
+		match ed.state {
+			modal.EditorState.Tape(tsel, tplaying, tspeed, tflt) => {
+				let tx = editor_w
+				let st_bg = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.White)
+				let st_hdr = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.BrightYellow) |> Term.bold
+				let st_border = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.BrightBlack)
+				let st_sel = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.White) |> Term.bold
+				let st_time = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.BrightBlack)
+				let st_edit = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.Green) |> Term.bold
+				let st_search = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.Cyan) |> Term.bold
+				let st_open = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.Yellow)
+				let st_save = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.Magenta) |> Term.bold
+
+				ops = push(ops, Term.op_fill(tx, top_off, side_w, text_rows, " ", st_bg))
+				ops = push(ops, Term.op_fill(tx, top_off, side_w, 1, " ", st_hdr))
+
+				let vis = tape.filter_entries(ed.ctx.tape, tflt, ed.ctx.buf.path)
+				let play_lbl = if tplaying { "▶" } else { "⏸" }
+				let dur_tag = if ed.ctx.durable { "P" } else { "E" }
+				let hdr_txt = " Tape(${len(vis)}) [${tape.filter_label(tflt)}] ${play_lbl} ${tspeed}ms (${dur_tag})"
+				ops = push(ops, Term.op_text(tx + 1, top_off, if len(hdr_txt) > side_w - 1 { Str.substr(hdr_txt, 0, side_w - 1) } else { hdr_txt }, st_hdr))
+
+				let visible_rows = if text_rows > 1 { text_rows - 1 } else { 0 }
+				let cur_sel = if len(vis) == 0 { 0 } else if tsel >= len(vis) { len(vis) - 1 } else if tsel < 0 { 0 } else { tsel }
+				let scroll_t = if cur_sel >= visible_rows && visible_rows > 0 { cur_sel - visible_rows + 1 } else { 0 }
+				var r_i = 0
+				while r_i < visible_rows {
+					let sr = top_off + 1 + r_i
+					ops = push(ops, Term.op_cell(tx, sr, "│", st_border))
+					let idx = scroll_t + r_i
+					if idx < len(vis) {
+						let e = vis[idx]
+						let is_sel = idx == cur_sel
+						let lead = if is_sel { "▸" } else { " " }
+						let tag = tape.kind_tag(e.kind)
+						let tstr = tape.format_elapsed(e.ts_ms)
+						let bname = _basename(e.path)
+						let detail = if e.kind == tape.TapeKind.Search {
+							"${e.summary} (${bname}:${e.line})"
+						} else {
+							"${bname}:${e.line} ${e.summary}"
+						}
+						if is_sel {
+							ops = push(ops, Term.op_fill(tx + 1, sr, side_w - 1, 1, " ", st_sel))
+							let row_txt = "${lead}#${e.seq} ${tstr} ${tag} ${detail}"
+							let avail = side_w - 2
+							ops = push(ops, Term.op_text(tx + 1, sr, if len(row_txt) > avail { Str.substr(row_txt, 0, avail) } else { row_txt }, st_sel))
+						} else {
+							let kstyle = match e.kind {
+								tape.TapeKind.Edit => st_edit,
+								tape.TapeKind.Search => st_search,
+								tape.TapeKind.Save => st_save,
+								tape.TapeKind.Open => st_open,
+							}
+							let pfx = " #${e.seq} ${tstr} "
+							let tag_pad = if len(tag) < 6 { tag + Str.repeat(" ", 6 - len(tag)) } else { tag }
+							let rem = side_w - 2 - len(pfx) - len(tag_pad) - 1
+							let d_clip = if rem > 0 && len(detail) > rem {
+								Str.substr(detail, 0, rem - 1) + "…"
+							} else if rem > 0 {
+								detail
+							} else {
+								""
+							}
+							ops = push(ops, Term.op_spans(tx + 1, sr, [
+								Term.span(pfx, st_time),
+								Term.span(tag_pad + " ", kstyle),
+								Term.span(d_clip, st_bg),
+							]))
+						}
+					}
+					r_i += 1
+				}
+			},
+			_ => {},
+		}
+	}
+
+	// Interactive Floating Picker Overlay (Files / Grep / Callers / Refs / Buffers / Diagnostics)
+	var picker_cursor_pos = Option.None
+	match ed.state {
+		modal.EditorState.Picker(pmode, ptitle, pquery, psel) => {
+			if text_rows >= 5 && w >= 28 {
+				let pw = if w - 8 > 84 { 84 } else { w - 8 }
+				let ph = if text_rows - 2 > 16 { 16 } else { text_rows - 2 }
+				let px = (w - pw) / 2
+				let py = top_off + 1
+				let st_bg = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.White)
+				let st_hdr = Term.style() |> Term.bg(Term.Color.Ansi256(238)) |> Term.fg(Term.Color.BrightCyan) |> Term.bold
+				let st_prompt = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.White)
+				let st_sel = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.White) |> Term.bold
+				let st_sub = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.BrightBlack)
+				let st_sub_sel = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.Cyan)
+
+				ops = push(ops, Term.op_fill(px, py, pw, ph, " ", st_bg))
+				ops = push(ops, Term.op_fill(px, py, pw, 1, " ", st_hdr))
+
+				let filtered = if pmode == types.PickerMode.Grep {
+					Array.take(ed.ctx.picker_items, 200)
+				} else {
+					types.filter_picker_items(ed.ctx.picker_items, pquery, 200)
+				}
+				let load_s = if ed.ctx.picker_loading { " (searching...)" } else { " (${len(filtered)})" }
+				ops = push(ops, Term.op_text(px + 1, py, " ${ptitle}${load_s}", st_hdr))
+
+				// Query prompt row
+				ops = push(ops, Term.op_fill(px, py + 1, pw, 1, " ", st_prompt))
+				let ptxt = " > ${pquery}"
+				ops = push(ops, Term.op_text(px, py + 1, ptxt, st_prompt))
+				picker_cursor_pos = Option.Some((px + len(ptxt), py + 1))
+
+				let list_h = if ph > 2 { ph - 2 } else { 0 }
+				let cur_sel = if len(filtered) == 0 { 0 } else if psel >= len(filtered) { len(filtered) - 1 } else if psel < 0 { 0 } else { psel }
+				let start_i = if cur_sel >= list_h && list_h > 0 { cur_sel - list_h + 1 } else { 0 }
+
+				var row_i = 0
+				while row_i < list_h {
+					let item_i = start_i + row_i
+					let sr = py + 2 + row_i
+					if item_i < len(filtered) {
+						let it = filtered[item_i]
+						let is_sel = item_i == cur_sel
+						if is_sel {
+							ops = push(ops, Term.op_fill(px, sr, pw, 1, " ", st_sel))
+						}
+						let max_t = pw - 4
+						let t_show = if len(it.title) > max_t { Str.substr(it.title, 0, max_t - 1) + "…" } else { it.title }
+						let lead = if is_sel { "▸ " } else { "  " }
+						ops = push(ops, Term.op_text(px + 1, sr, lead + t_show, if is_sel { st_sel } else { st_bg }))
+						if it.subtitle != "" {
+							let sx = px + pw - len(it.subtitle) - 2
+							if sx > px + len(lead) + len(t_show) + 2 {
+								ops = push(ops, Term.op_text(sx, sr, it.subtitle, if is_sel { st_sub_sel } else { st_sub }))
+							}
+						}
+					}
+					row_i += 1
+				}
+			}
+		},
+		_ => {},
+	}
+
+	// Temporary Help Buffer Overlay (<Space>? / :help) — dismissed cleanly on Esc or q
+	match ed.state {
+		modal.EditorState.Help(hscroll) => {
+			let rows_data = _help_lines()
+			let total_h = len(rows_data)
+			let body_h = if text_rows > 2 { text_rows - 2 } else { 1 }
+			let max_sc = if total_h > body_h { total_h - body_h } else { 0 }
+			let sc = if hscroll > max_sc { max_sc } else if hscroll < 0 { 0 } else { hscroll }
+
+			let st_hbg = Term.style() |> Term.bg(Term.Color.Ansi256(234)) |> Term.fg(Term.Color.White)
+			let st_hhdr = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.BrightCyan) |> Term.bold
+			let st_hsec = Term.style() |> Term.bg(Term.Color.Ansi256(234)) |> Term.fg(Term.Color.Yellow) |> Term.bold
+			let st_hkey = Term.style() |> Term.bg(Term.Color.Ansi256(234)) |> Term.fg(Term.Color.Cyan) |> Term.bold
+			let st_hdesc = Term.style() |> Term.bg(Term.Color.Ansi256(234)) |> Term.fg(Term.Color.White)
+			let st_hfoot = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.BrightBlack)
+
+			ops = push(ops, Term.op_fill(0, top_off, w, text_rows, " ", st_hbg))
+			ops = push(ops, Term.op_fill(0, top_off, w, 1, " ", st_hhdr))
+			ops = push(ops, Term.op_text(1, top_off, " dew — Commands & Keyboard Shortcuts  [temporary buffer] ", st_hhdr))
+
+			var ri = 0
+			while ri < body_h {
+				let sr = top_off + 1 + ri
+				let idx = sc + ri
+				if idx < total_h {
+					let entry = rows_data[idx]
+					if entry.0 == "#" {
+						ops = push(ops, Term.op_text(2, sr, entry.1, st_hsec))
+					} else if entry.0 != "" {
+						let key_col_w = 20
+						let kpad = if len(entry.0) < key_col_w {
+							entry.0 + Str.repeat(" ", key_col_w - len(entry.0))
+						} else {
+							entry.0 + "  "
+						}
+						ops = push(ops, Term.op_spans(2, sr, [
+							Term.span(kpad, st_hkey),
+							Term.span(entry.1, st_hdesc),
+						]))
+					}
+				}
+				ri += 1
+			}
+
+			if text_rows >= 2 {
+				let foot_r = top_off + text_rows - 1
+				ops = push(ops, Term.op_fill(0, foot_r, w, 1, " ", st_hfoot))
+				let shown_end = if sc + body_h > total_h { total_h } else { sc + body_h }
+				ops = push(ops, Term.op_text(2, foot_r, "Lines ${sc + 1}-${shown_end}/${total_h}   |   j/k or Ctrl+d/u scroll   |   Esc or q close", st_hfoot))
+			}
+		},
+		_ => {},
+	}
+
+	// Hover / Help floating popup (for K inferred-type hover)
+	if ed.ctx.hover_title != "" && text_rows >= 4 && w >= 24 {
+		let pop_w = if w - 6 > 76 { 76 } else { w - 6 }
+		let pop_x = 3
+		let pop_y = top_off + (if text_rows > 6 { text_rows - 4 } else { 0 })
+		let st_box = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.White)
+		let st_title = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.Cyan) |> Term.bold
+		let st_hint = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.BrightBlack)
+		ops = push(ops, Term.op_fill(pop_x, pop_y, pop_w, 3, " ", st_box))
+		ops = push(ops, Term.op_text(pop_x + 1, pop_y, " ${ed.ctx.hover_title} ", st_title))
+		let body_clip = if len(ed.ctx.hover_body) > pop_w - 2 {
+			Str.substr(ed.ctx.hover_body, 0, pop_w - 3) + "…"
+		} else {
+			ed.ctx.hover_body
+		}
+		ops = push(ops, Term.op_text(pop_x + 1, pop_y + 1, body_clip, st_box))
+		ops = push(ops, Term.op_text(pop_x + 1, pop_y + 2, "(press any key to dismiss)", st_hint))
+	}
+
+	// Statusline (row = h - 2)
+	let status_row = h - 2
+	let st_bar = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.White)
+	let st_bar_dim = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.BrightBlack)
+	ops = push(ops, Term.op_fill(0, status_row, w, 1, " ", st_bar))
+
+	let (badge, badge_style, cur_shape) = _mode_badge(ed.state)
+	let fname = if disp_buf.path == "" { "[No Name]" } else { disp_buf.path }
+	let dirty_mark = if disp_buf.dirty { " [+]" } else { "" }
+	let diag_count = len(ed.ctx.diagnostics)
+	let diag_badge = if diag_count > 0 { "  ●${diag_count}" } else { "" }
+	let dur_badge = if ed.ctx.durable { "  [PERSISTENT]" } else { "" }
+	let left_info = " ${fname}${dirty_mark}${diag_badge}${dur_badge} "
+	ops = push(ops, Term.op_spans(0, status_row, [Term.span(badge, badge_style), Term.span(left_info, st_bar)]))
+
+	let cur_line_str = buffer.line_at(disp_buf, disp_buf.cursor.row)
+	let cur_vis_col = buffer.byte_to_visual_col(cur_line_str, disp_buf.cursor.col, ed.ctx.cfg.tabstop)
+	let hist_info = history.badge(ed.ctx.hist)
+	let pos_info = "Ln ${disp_buf.cursor.row + 1}/${total}, Col ${cur_vis_col + 1}"
+	let full_right = if is_preview {
+		" [${preview_note}]  ${hist_info}  ${pos_info} "
+	} else {
+		" ${hist_info}  ${pos_info} "
+	}
+	let compact_right = if is_preview {
+		" [${preview_note}] ${disp_buf.cursor.row + 1}:${cur_vis_col + 1} "
+	} else {
+		" ${disp_buf.cursor.row + 1}:${cur_vis_col + 1} "
+	}
+	let left_end = len(badge) + len(left_info)
+	let right_info = if w - len(full_right) >= left_end { full_right } else { compact_right }
+	let right_x = if w > len(right_info) { w - len(right_info) } else { 0 }
+	if right_x >= len(badge) {
+		let right_style = if is_preview {
+			Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.Green) |> Term.bold
+		} else {
+			st_bar_dim
+		}
+		ops = push(ops, Term.op_text(right_x, status_row, right_info, right_style))
+	}
+
+	// Command / Search / Message line (row = h - 1)
+	let cmd_row = h - 1
+	var final_cursor = Term.Cursor { col: 0, row: 0, shape: Term.CursorShape.Hidden }
+	match ed.state {
+		modal.EditorState.Command(input) => {
+			let line_txt = ":${input}"
+			ops = push(ops, Term.op_text(0, cmd_row, line_txt, st_plain))
+			final_cursor = Term.Cursor { col: len(line_txt), row: cmd_row, shape: Term.CursorShape.Bar }
+		},
+		modal.EditorState.Search(query) => {
+			let line_txt = "/${query}"
+			ops = push(ops, Term.op_text(0, cmd_row, line_txt, st_plain))
+			final_cursor = Term.Cursor { col: len(line_txt), row: cmd_row, shape: Term.CursorShape.Bar }
+		},
+		modal.EditorState.Picker(_, _, _, _) => {
+			ops = push(ops, Term.op_text(0, cmd_row, "Enter: open  Up/Down/Ctrl+J/K: move  Esc: cancel", Term.style() |> Term.fg(Term.Color.BrightBlack)))
+			match picker_cursor_pos {
+				Option.Some(pos) => {
+					final_cursor = Term.Cursor { col: pos.0, row: pos.1, shape: Term.CursorShape.Bar }
+				},
+				Option.None => {},
+			}
+		},
+		modal.EditorState.UndoTree(_) => {
+			ops = push(ops, Term.op_text(0, cmd_row, ed.ctx.status, Term.style() |> Term.fg(Term.Color.BrightMagenta)))
+		},
+		modal.EditorState.Tape(_, _, _, _) => {
+			ops = push(ops, Term.op_text(0, cmd_row, "j/k scrub  p play/pause  r rewind  +/- speed  f filter  Enter jump  R restore  Esc close", Term.style() |> Term.fg(Term.Color.BrightYellow)))
+		},
+		modal.EditorState.Help(_) => {
+			ops = push(ops, Term.op_text(0, cmd_row, ed.ctx.status, Term.style() |> Term.fg(Term.Color.BrightCyan)))
+		},
+		_ => {
+			let msg_style = if ed.ctx.status_is_err {
+				Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
+			} else {
+				Term.style() |> Term.fg(Term.Color.BrightBlack)
+			}
+			let msg = if ed.ctx.count_buf > 0 {
+				"${ed.ctx.status}  [${ed.ctx.count_buf}]"
+			} else {
+				ed.ctx.status
+			}
+			ops = push(ops, Term.op_text(0, cmd_row, msg, msg_style))
+			let cur_screen_r = top_off + (disp_buf.cursor.row - ed.ctx.scroll_row)
+			let cur_screen_c = gutter_w + cur_vis_col
+			if cur_screen_r >= top_off && cur_screen_r < top_off + text_rows && cur_screen_c < editor_w {
+				final_cursor = Term.Cursor { col: cur_screen_c, row: cur_screen_r, shape: cur_shape }
+			}
+		},
+	}
+
+	return Term.build_frame(w, h, ops, final_cursor)
+}
+
+expect {
+	// Speculative live preview test: typing ":s/hello/world" renders "world" while leaving ed.ctx.buf untouched!
+	let ed = modal.make_editor(buffer.from_text("t.taza", "hello taza"), 60, 12)
+	match modal.replay_keys(ed, ":s/hello/world") {
+		Result.Ok(in_cmd) => {
+			let fr = render_editor(in_cmd, 60, 12, Map.new())
+			let ansi = Term.render(fr)
+			Str.contains(ansi, "world") && Str.contains(ansi, "preview: 1") && buffer.line_at(in_cmd.ctx.buf, 0) == "hello taza"
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Visual Undo Tree side panel renders live preview of selected timeline!
+	let ed = modal.make_editor(buffer.from_text("t.taza", "v0"), 80, 16)
+	match modal.replay_chunks(ed, ["A_v1\x1b", " u", "k"]) {
+		Result.Ok(in_tree) => {
+			let fr = render_editor(in_tree, 80, 16, Map.new())
+			let ansi = Term.render(fr)
+			Str.contains(ansi, "Undo Tree") && Str.contains(ansi, "undo preview #0") && buffer.line_at(in_tree.ctx.buf, 0) == "v0_v1"
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Cursor visual column aligns with rendered glyph on tab-indented lines (\t\tlet foo = 1)!
+	let ed = modal.make_editor(buffer.from_text("t.taza", "\t\tlet foo = 1"), 80, 16)
+	match modal.replay_keys(ed, "ee") {
+		Result.Ok(after_ee) => {
+			let fr = render_editor(after_ee, 80, 16, Map.new())
+			// "ee" lands on 'o' at end of "foo": 2 tabs (8 cols) + "let fo" (6 cols) = vis col 14; gutter_w = 8 -> screen col 22
+			fr.cursor.col == 22 && fr.lines[0][22].ch == "o" && buffer.word_under_cursor(after_ee.ctx.buf) == "foo"
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// <Space>? renders organized Help temporary buffer with sections and commands!
+	let ed = modal.make_editor(buffer.from_text("t.taza", "abc"), 90, 24)
+	match modal.replay_keys(ed, " ?") {
+		Result.Ok(in_help) => {
+			let ansi = Term.render(render_editor(in_help, 90, 24, Map.new()))
+			Str.contains(ansi, "LEADER MENU") && Str.contains(ansi, "TAZA DB & MULTI-LANGUAGE LSP") && Str.contains(ansi, "HELP")
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// <Space>t Replay Tape panel renders side panel and step-to-step diff gutter marker (~)!
+	let ed0 = modal.make_editor(buffer.from_text("t.taza", "alpha\nbeta"), 96, 20)
+	let (ed1, _) = modal.record_initial_open(ed0, 0, "open")
+	match modal.replay_chunks(ed1, ["A_changed\x1b"]) {
+		Result.Ok(ed2_raw) => {
+			let (ed2, _) = modal.flush_tape_event(ed2_raw, 1500)
+			match modal.replay_keys(ed2, " t") {
+				Result.Ok(in_tape) => {
+					let fr = render_editor(in_tape, 96, 20, Map.new())
+					let ansi = Term.render(fr)
+					Str.contains(ansi, "Tape(2)") && Str.contains(ansi, "alpha_changed") && fr.lines[0][0].ch == "~"
+				},
+				Result.Err(_) => false,
+			}
+		},
+		Result.Err(_) => false,
+	}
+}
