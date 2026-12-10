@@ -294,7 +294,7 @@ fn _persist_durable!(state_path: str, ed: modal.Editor) -> void {
 
 fn run!() -> Result<i64, str> {
 	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza")
-		|> Cli.version("0.2.0")
+		|> Cli.version("0.0.1")
 		|> Cli.flag("persistent", "p", "Persist session state (buffers, cursors, undo trees & replay tape)")
 		|> Cli.flag("continue", "c", "Continue the last persistent editor session & replay tape")
 		|> Cli.flag("delete", "d", "Delete saved persistent editor session & replay tape")
@@ -309,7 +309,7 @@ fn run!() -> Result<i64, str> {
 		return Result.Ok(0)
 	}
 	if parsed.version_requested {
-		Io.println!("dew 0.2.0")
+		Io.println!("dew 0.0.1")
 		return Result.Ok(0)
 	}
 
