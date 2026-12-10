@@ -35,6 +35,7 @@ pub enum PickerMode {
 	References,
 	Diagnostics,
 	Buffers,
+	Marks,
 }
 
 // One open buffer tab inside the multi-buffer workspace (each keeps its own COW branching undo tree!).

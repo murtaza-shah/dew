@@ -62,6 +62,16 @@ fn _mode_badge(st: modal.EditorState) -> (str, Term.Style, Term.CursorShape) {
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
 			Term.CursorShape.Underline,
 		),
+		modal.EditorState.MarkSetPending => (
+			" MARK ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.MarkJumpPending(_) => (
+			" JUMP ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
 		modal.EditorState.GoPending => (
 			" GO ",
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
@@ -316,6 +326,10 @@ fn _help_lines() -> [(str, str)] {
 		("  d / c / y + m", "Operators with motions (dw, cw, d$, dd, cc, yy)"),
 		("  diw ciw yi\"", "Inner text objects: iw, i\", i', i(, i[, i{"),
 		("  x / p / J", "Delete char / paste register / join line below"),
+		("  . / <N>.", "Repeat last edit (supports count override, e.g. 3., or /pat + ciw + n.)"),
+		("  m<a-z / A-Z>", "Set buffer-local mark (a-z) or global cross-buffer mark (A-Z)"),
+		("  `<k> ~<k> '<k>", "Jump to mark exact col (` or ~) / line start (')  |  `` / ~~ bounce back"),
+		("  :marks / <Sp>m", "Open fuzzy Marks picker (:delmarks / :delmarks! to clear)"),
 		("", ""),
 		("#", "BRANCHING UNDO TREE (ARC + COW)"),
 		("  u / Ctrl+r", "Undo / redo along active branch"),

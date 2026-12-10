@@ -6,6 +6,7 @@ import core.tape
 import core.types
 import std.Array
 import std.Conv
+import std.Map
 import std.Str
 import std.Term
 
@@ -13,6 +14,320 @@ pub enum OpKind {
 	Delete,
 	Change,
 	Yank,
+}
+
+// Single atomic input recorded during Insert mode so '.' can replay full insert/change edits.
+pub enum InsertStep {
+	Text(str),
+	Newline,
+	Backspace,
+	Tab,
+	Left,
+	Right,
+	Up,
+	Down,
+}
+
+// Structured representation of the most recent repeatable edit for Vim-style '.' (dot repeat).
+pub enum ChangeKind {
+	None,
+	DeleteChar(i64),
+	JoinLine,
+	Paste,
+	DeleteLines(i64),
+	DeleteMotion((str, i64)),
+	DeleteTextObj(str),
+	InsertEnter(str),
+	ChangeLines(i64),
+	ChangeMotion((str, i64)),
+	ChangeTextObj(str),
+	VisualDelete((i64, i64)),
+	VisualChange((i64, i64)),
+}
+
+pub struct RepeatRecord {
+	kind: ChangeKind,
+	insert_steps: [InsertStep],
+}
+
+// Saved buffer location for local (a-z) and global (A-Z) marks.
+pub struct MarkLoc {
+	path: str,
+	row: i64,
+	col: i64,
+}
+
+fn _is_lower_mark(ch: str) -> bool {
+	if len(ch) != 1 {
+		return false
+	}
+	let b = Str.byte_at(ch, 0)
+	return b >= 97 && b <= 122
+}
+
+fn _is_upper_mark(ch: str) -> bool {
+	if len(ch) != 1 {
+		return false
+	}
+	let b = Str.byte_at(ch, 0)
+	return b >= 65 && b <= 90
+}
+
+fn _local_mark_key(path: str, ch: str) -> str {
+	return "${path}\n${ch}"
+}
+
+fn _mark_picker_items(buf: buffer.Buffer, local_marks: Map<str, MarkLoc>, global_marks: Map<str, MarkLoc>) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	let prefix = "${buf.path}\n"
+	for kv in Map.entries(local_marks) {
+		if Str.starts_with(kv.0, prefix) {
+			let mname = Str.substr(kv.0, len(prefix), len(kv.0) - len(prefix))
+			let loc = kv.1
+			let preview = Str.trim(buffer.line_at(buf, loc.row))
+			out = push(out, types.PickerItem {
+				title: "'${mname}  line ${loc.row + 1}:${loc.col + 1}",
+				subtitle: preview,
+				path: loc.path,
+				line: loc.row + 1,
+				col: loc.col,
+			})
+		}
+	}
+	for kv in Map.entries(global_marks) {
+		let mname = kv.0
+		let loc = kv.1
+		let pname = if loc.path == "" { "[No Name]" } else { loc.path }
+		out = push(out, types.PickerItem {
+			title: "'${mname}  ${pname}:${loc.row + 1}:${loc.col + 1}",
+			subtitle: "global mark",
+			path: loc.path,
+			line: loc.row + 1,
+			col: loc.col,
+		})
+	}
+	return out
+}
+
+fn _empty_repeat() -> RepeatRecord {
+	let empty_steps: [InsertStep] = []
+	return RepeatRecord { kind: ChangeKind.None, insert_steps: empty_steps }
+}
+
+fn _replay_insert_steps(buf_in: buffer.Buffer, steps: [InsertStep], cfg: config.Config) -> buffer.Buffer {
+	var b = buf_in
+	for st in steps {
+		match st {
+			InsertStep.Text(s) => {
+				b = buffer.insert_str(b, s)
+			},
+			InsertStep.Newline => {
+				b = buffer.insert_newline(b)
+			},
+			InsertStep.Backspace => {
+				b = buffer.backspace(b)
+			},
+			InsertStep.Tab => {
+				let tab_txt = if cfg.expandtab { Str.repeat(" ", cfg.tabstop) } else { "\t" }
+				b = buffer.insert_str(b, tab_txt)
+			},
+			InsertStep.Left => {
+				b = buffer.move_left(b, 1, true)
+			},
+			InsertStep.Right => {
+				b = buffer.move_right(b, 1, true)
+			},
+			InsertStep.Up => {
+				b = buffer.move_up(b, 1, true)
+			},
+			InsertStep.Down => {
+				b = buffer.move_down(b, 1, true)
+			},
+		}
+	}
+	return buffer.move_left(b, 1, false) |> buffer.clamp_cursor(false)
+}
+
+fn _visual_repeat_span(buf: buffer.Buffer, row_delta: i64, col_val: i64) -> buffer.Span {
+	let start = buf.cursor
+	if row_delta <= 0 {
+		let ll = len(buffer.line_at(buf, start.row))
+		let ec = if start.col + col_val <= ll { start.col + col_val } else { ll }
+		return buffer.Span { start: start, end: buffer.Pos { row: start.row, col: ec } }
+	}
+	let max_r = buffer.line_count(buf) - 1
+	let er = if start.row + row_delta <= max_r { start.row + row_delta } else { max_r }
+	let ell = len(buffer.line_at(buf, er))
+	let ec = if col_val <= ell { col_val } else { ell }
+	return buffer.Span { start: start, end: buffer.Pos { row: er, col: ec } }
+}
+
+fn _apply_repeat(
+	buf: buffer.Buffer,
+	reg: str,
+	reg_linewise: bool,
+	cfg: config.Config,
+	rec: RepeatRecord,
+	explicit_count: i64,
+) -> Option<(buffer.Buffer, str, bool)> {
+	return match rec.kind {
+		ChangeKind.None => Option.None,
+		ChangeKind.DeleteChar(n) => {
+			let c = if explicit_count > 0 { explicit_count } else { n }
+			var b = buf
+			var del = ""
+			for k in c {
+				let (nb, d) = buffer.delete_char_at_cursor(b)
+				b = nb
+				del += d
+			}
+			Option.Some((b, del, false))
+		},
+		ChangeKind.JoinLine => {
+			let c = if explicit_count > 0 { explicit_count } else { 1 }
+			var b = buf
+			for k in c {
+				b = buffer.join_line_below(b)
+			}
+			Option.Some((b, reg, reg_linewise))
+		},
+		ChangeKind.Paste => {
+			if reg == "" {
+				return Option.None
+			}
+			let c = if explicit_count > 0 { explicit_count } else { 1 }
+			var b = buf
+			for k in c {
+				if reg_linewise {
+					b = buffer.paste_lines_below(b, reg)
+				} else {
+					let line_len = len(buffer.line_at(b, b.cursor.row))
+					if line_len > 0 {
+						b = buffer.move_to(b, b.cursor.row, b.cursor.col + 1, true)
+					}
+					b = buffer.insert_str(b, reg) |> buffer.clamp_cursor(false)
+				}
+			}
+			Option.Some((b, reg, reg_linewise))
+		},
+		ChangeKind.DeleteLines(n) => {
+			let c = if explicit_count > 0 { explicit_count } else { n }
+			let r0 = buf.cursor.row
+			let (nb, y) = buffer.delete_lines(buf, r0, r0 + c - 1)
+			Option.Some((nb, y, true))
+		},
+		ChangeKind.DeleteMotion(info) => {
+			let c = if explicit_count > 0 { explicit_count } else { info.1 }
+			match _motion_target(buf, Term.Key.Char(info.0), c) {
+				Option.Some(res) => {
+					let raw = buffer.normalize_span(buf.cursor, res.0)
+					let end_col = if res.1 {
+						let ll = len(buffer.line_at(buf, raw.end.row))
+						if raw.end.col + 1 <= ll { raw.end.col + 1 } else { ll }
+					} else {
+						raw.end.col
+					}
+					let sp = buffer.Span { start: raw.start, end: buffer.Pos { row: raw.end.row, col: end_col } }
+					let (nb, y, _) = _apply_op_span(buf, OpKind.Delete, sp)
+					Option.Some((nb, y, false))
+				},
+				Option.None => Option.None,
+			}
+		},
+		ChangeKind.DeleteTextObj(obj) => {
+			match buffer.inner_object_span(buf, obj) {
+				Option.Some(sp) => {
+					let (nb, y, _) = _apply_op_span(buf, OpKind.Delete, sp)
+					Option.Some((nb, y, false))
+				},
+				Option.None => Option.None,
+			}
+		},
+		ChangeKind.InsertEnter(mode_ch) => {
+			let c = if explicit_count > 0 { explicit_count } else { 1 }
+			var b = buf
+			for k in c {
+				if mode_ch == "I" {
+					b = buffer.move_first_non_blank(b)
+				} else if mode_ch == "a" {
+					let ll = len(buffer.line_at(b, b.cursor.row))
+					if ll > 0 {
+						b = buffer.move_to(b, b.cursor.row, b.cursor.col + 1, true)
+					}
+				} else if mode_ch == "A" {
+					b = buffer.move_line_end(b, true)
+				} else if mode_ch == "o" {
+					b = buffer.open_line_below(b)
+				} else if mode_ch == "O" {
+					b = buffer.open_line_above(b)
+				}
+				b = _replay_insert_steps(b, rec.insert_steps, cfg)
+			}
+			Option.Some((b, reg, reg_linewise))
+		},
+		ChangeKind.ChangeLines(n) => {
+			let c = if explicit_count > 0 { explicit_count } else { n }
+			let r0 = buf.cursor.row
+			var b = buf
+			var y = buffer.line_at(buf, r0)
+			if c > 1 {
+				let (nb, del_y) = buffer.delete_lines(buf, r0, r0 + c - 1)
+				y = del_y
+				b = buffer.open_line_above(nb)
+			} else {
+				let nl = Array.set(buf.lines, r0, "")
+				b = buffer.Buffer {
+					..buf,
+					lines: nl,
+					cursor: buffer.Pos { row: r0, col: 0 },
+					desired_col: 0,
+					dirty: true,
+				}
+			}
+			let final_b = _replay_insert_steps(b, rec.insert_steps, cfg)
+			Option.Some((final_b, y, true))
+		},
+		ChangeKind.ChangeMotion(info) => {
+			let c = if explicit_count > 0 { explicit_count } else { info.1 }
+			match _motion_target(buf, Term.Key.Char(info.0), c) {
+				Option.Some(res) => {
+					let raw = buffer.normalize_span(buf.cursor, res.0)
+					let end_col = if res.1 {
+						let ll = len(buffer.line_at(buf, raw.end.row))
+						if raw.end.col + 1 <= ll { raw.end.col + 1 } else { ll }
+					} else {
+						raw.end.col
+					}
+					let sp = buffer.Span { start: raw.start, end: buffer.Pos { row: raw.end.row, col: end_col } }
+					let (nb, y, _) = _apply_op_span(buf, OpKind.Change, sp)
+					let final_b = _replay_insert_steps(nb, rec.insert_steps, cfg)
+					Option.Some((final_b, y, false))
+				},
+				Option.None => Option.None,
+			}
+		},
+		ChangeKind.ChangeTextObj(obj) => {
+			match buffer.inner_object_span(buf, obj) {
+				Option.Some(sp) => {
+					let (nb, y, _) = _apply_op_span(buf, OpKind.Change, sp)
+					let final_b = _replay_insert_steps(nb, rec.insert_steps, cfg)
+					Option.Some((final_b, y, false))
+				},
+				Option.None => Option.None,
+			}
+		},
+		ChangeKind.VisualDelete(dims) => {
+			let sp = _visual_repeat_span(buf, dims.0, dims.1)
+			let (nb, y, _) = _apply_op_span(buf, OpKind.Delete, sp)
+			Option.Some((nb, y, false))
+		},
+		ChangeKind.VisualChange(dims) => {
+			let sp = _visual_repeat_span(buf, dims.0, dims.1)
+			let (nb, y, _) = _apply_op_span(buf, OpKind.Change, sp)
+			let final_b = _replay_insert_steps(nb, rec.insert_steps, cfg)
+			Option.Some((final_b, y, false))
+		},
+	}
 }
 
 // Declarative I/O requests emitted by the pure Editor machine for the thin shell in src/main.taza.
@@ -267,6 +582,12 @@ pub strict machine Editor {
 		tape: [tape.TapeEntry],
 		tape_seq: i64,
 		tape_pending: Option<(tape.TapeKind, str)>,
+		last_change: RepeatRecord,
+		recording_change: Option<ChangeKind>,
+		recording_steps: [InsertStep],
+		local_marks: Map<str, MarkLoc>,
+		global_marks: Map<str, MarkLoc>,
+		jump_prev: Option<MarkLoc>,
 	}
 
 	initial state Normal
@@ -276,6 +597,8 @@ pub strict machine Editor {
 	state OperatorPending(op: OpKind, count: i64)
 	state TextObjectPending(op: OpKind, count: i64)
 	state FindCharPending(till: bool)
+	state MarkSetPending
+	state MarkJumpPending(exact_col: bool)
 	state GoPending
 	state LeaderPending
 	state UndoTree(selected: i64)
@@ -544,6 +867,7 @@ pub strict machine Editor {
 					}
 				}
 
+				let explicit_count = ctx.count_buf
 				ctx.count_buf = 0
 
 				// Motions
@@ -605,10 +929,14 @@ pub strict machine Editor {
 				// Mode entries
 				if ch == "i" {
 					ctx.status = ""
+					ctx.recording_change = Option.Some(ChangeKind.InsertEnter("i"))
+					ctx.recording_steps = []
 					return Insert
 				}
 				if ch == "I" {
 					ctx.buf = buffer.move_first_non_blank(ctx.buf)
+					ctx.recording_change = Option.Some(ChangeKind.InsertEnter("I"))
+					ctx.recording_steps = []
 					return Insert
 				}
 				if ch == "a" {
@@ -616,22 +944,30 @@ pub strict machine Editor {
 					if line_len > 0 {
 						ctx.buf = buffer.move_to(ctx.buf, ctx.buf.cursor.row, ctx.buf.cursor.col + 1, true)
 					}
+					ctx.recording_change = Option.Some(ChangeKind.InsertEnter("a"))
+					ctx.recording_steps = []
 					return Insert
 				}
 				if ch == "A" {
 					ctx.buf = buffer.move_line_end(ctx.buf, true)
+					ctx.recording_change = Option.Some(ChangeKind.InsertEnter("A"))
+					ctx.recording_steps = []
 					return Insert
 				}
 				if ch == "o" {
 					ctx.buf = buffer.open_line_below(ctx.buf)
 					ctx.edit_seq += 1
 					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					ctx.recording_change = Option.Some(ChangeKind.InsertEnter("o"))
+					ctx.recording_steps = []
 					return Insert
 				}
 				if ch == "O" {
 					ctx.buf = buffer.open_line_above(ctx.buf)
 					ctx.edit_seq += 1
 					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					ctx.recording_change = Option.Some(ChangeKind.InsertEnter("O"))
+					ctx.recording_steps = []
 					return Insert
 				}
 				if ch == "v" {
@@ -665,11 +1001,35 @@ pub strict machine Editor {
 				if ch == "t" {
 					return FindCharPending(true)
 				}
+				if ch == "m" {
+					return MarkSetPending
+				}
+				if ch == "`" || ch == "~" {
+					return MarkJumpPending(true)
+				}
+				if ch == "'" {
+					return MarkJumpPending(false)
+				}
 				if ch == "g" {
 					return GoPending
 				}
 
 				// Direct edits
+				if ch == "." {
+					match _apply_repeat(ctx.buf, ctx.register, ctx.register_linewise, ctx.cfg, ctx.last_change, explicit_count) {
+						Option.Some(res) => {
+							ctx.buf = res.0
+							ctx.register = res.1
+							ctx.register_linewise = res.2
+							ctx.hist = history.commit(ctx.hist, ctx.buf, "repeat (.)")
+							ctx.edit_seq += 1
+							ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "repeat (.)"))
+							ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+						},
+						Option.None => {},
+					}
+					return Normal
+				}
 				if ch == "x" {
 					var b = ctx.buf
 					var del = ""
@@ -684,6 +1044,7 @@ pub strict machine Editor {
 					ctx.hist = history.commit(ctx.hist, ctx.buf, "delete char")
 					ctx.edit_seq += 1
 					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "delete char"))
+					ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteChar(cnt), insert_steps: [] }
 					return Normal
 				}
 				if ch == "J" {
@@ -691,6 +1052,7 @@ pub strict machine Editor {
 					ctx.hist = history.commit(ctx.hist, ctx.buf, "join lines")
 					ctx.edit_seq += 1
 					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "join lines"))
+					ctx.last_change = RepeatRecord { kind: ChangeKind.JoinLine, insert_steps: [] }
 					return Normal
 				}
 				if ch == "p" {
@@ -707,6 +1069,7 @@ pub strict machine Editor {
 						ctx.hist = history.commit(ctx.hist, ctx.buf, "paste")
 						ctx.edit_seq += 1
 						ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "paste"))
+						ctx.last_change = RepeatRecord { kind: ChangeKind.Paste, insert_steps: [] }
 						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 					}
 					return Normal
@@ -881,6 +1244,16 @@ pub strict machine Editor {
 					ctx.picker_items = _diag_picker_items(ctx.diagnostics, ctx.buf.path)
 					ctx.picker_loading = false
 					return Picker(types.PickerMode.Diagnostics, "Diagnostics (${len(ctx.diagnostics)})", "", 0)
+				}
+				if ch == "m" {
+					let items = _mark_picker_items(ctx.buf, ctx.local_marks, ctx.global_marks)
+					if len(items) == 0 {
+						ctx.status = "no marks set (press m<a-z> or m<A-Z>)"
+						return Normal
+					}
+					ctx.picker_items = items
+					ctx.picker_loading = false
+					return Picker(types.PickerMode.Marks, "Marks (${len(items)})", "", 0)
 				}
 				if ch == "v" {
 					let word = buffer.word_under_cursor(ctx.buf)
@@ -1298,6 +1671,14 @@ pub strict machine Editor {
 			return match ev.key {
 				Term.Key.Char(ch) if ch == "c" => {
 					ctx.buf = buffer.move_left(ctx.buf, 1, false) |> buffer.clamp_cursor(false)
+					match ctx.recording_change {
+						Option.Some(ck) => {
+							ctx.last_change = RepeatRecord { kind: ck, insert_steps: ctx.recording_steps }
+							ctx.recording_change = Option.None
+							ctx.recording_steps = []
+						},
+						Option.None => {},
+					}
 					let before_id = ctx.hist.current
 					ctx.hist = history.commit(ctx.hist, ctx.buf, "insert")
 					if ctx.hist.current != before_id {
@@ -1312,6 +1693,14 @@ pub strict machine Editor {
 		return match ev.key {
 			Term.Key.Esc => {
 				ctx.buf = buffer.move_left(ctx.buf, 1, false) |> buffer.clamp_cursor(false)
+				match ctx.recording_change {
+					Option.Some(ck) => {
+						ctx.last_change = RepeatRecord { kind: ck, insert_steps: ctx.recording_steps }
+						ctx.recording_change = Option.None
+						ctx.recording_steps = []
+					},
+					Option.None => {},
+				}
 				let before_id = ctx.hist.current
 				ctx.hist = history.commit(ctx.hist, ctx.buf, "insert")
 				if ctx.hist.current != before_id {
@@ -1322,12 +1711,14 @@ pub strict machine Editor {
 			Term.Key.Enter => {
 				ctx.buf = buffer.insert_newline(ctx.buf)
 				ctx.edit_seq += 1
+				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Newline)
 				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 				Insert
 			},
 			Term.Key.Backspace => {
 				ctx.buf = buffer.backspace(ctx.buf)
 				ctx.edit_seq += 1
+				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Backspace)
 				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 				Insert
 			},
@@ -1335,29 +1726,35 @@ pub strict machine Editor {
 				let tab_txt = if ctx.cfg.expandtab { Str.repeat(" ", ctx.cfg.tabstop) } else { "\t" }
 				ctx.buf = buffer.insert_str(ctx.buf, tab_txt)
 				ctx.edit_seq += 1
+				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Tab)
 				Insert
 			},
 			Term.Key.Left => {
 				ctx.buf = buffer.move_left(ctx.buf, 1, true)
+				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Left)
 				Insert
 			},
 			Term.Key.Right => {
 				ctx.buf = buffer.move_right(ctx.buf, 1, true)
+				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Right)
 				Insert
 			},
 			Term.Key.Up => {
 				ctx.buf = buffer.move_up(ctx.buf, 1, true)
+				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Up)
 				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 				Insert
 			},
 			Term.Key.Down => {
 				ctx.buf = buffer.move_down(ctx.buf, 1, true)
+				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Down)
 				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 				Insert
 			},
 			Term.Key.Char(ch) => {
 				ctx.buf = buffer.insert_str(ctx.buf, ch)
 				ctx.edit_seq += 1
+				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Text(ch))
 				Insert
 			},
 			_ => Insert,
@@ -1367,6 +1764,7 @@ pub strict machine Editor {
 	on Insert, Paste(text: str) -> {
 		ctx.buf = buffer.insert_str(ctx.buf, text)
 		ctx.edit_seq += 1
+		ctx.recording_steps = push(ctx.recording_steps, InsertStep.Text(text))
 		ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 		ctx.hist = history.commit(ctx.hist, ctx.buf, "paste")
 		Insert
@@ -1422,13 +1820,21 @@ pub strict machine Editor {
 					let end_line_len = len(buffer.line_at(ctx.buf, raw.end.row))
 					let end_col = if raw.end.col + 1 <= end_line_len { raw.end.col + 1 } else { end_line_len }
 					let sp = buffer.Span { start: raw.start, end: buffer.Pos { row: raw.end.row, col: end_col } }
+					let row_delta = sp.end.row - sp.start.row
+					let col_val = if row_delta == 0 { sp.end.col - sp.start.col } else { sp.end.col }
 					let op = if ch == "c" { OpKind.Change } else if ch == "y" { OpKind.Yank } else { OpKind.Delete }
 					let (nb, y, go_ins) = _apply_op_span(ctx.buf, op, sp)
 					ctx.buf = nb
 					ctx.register = y
 					ctx.register_linewise = false
 					if ch != "y" {
-						ctx.hist = history.commit(ctx.hist, ctx.buf, "visual edit")
+						if go_ins {
+							ctx.recording_change = Option.Some(ChangeKind.VisualChange((row_delta, col_val)))
+							ctx.recording_steps = []
+						} else {
+							ctx.hist = history.commit(ctx.hist, ctx.buf, "visual edit")
+							ctx.last_change = RepeatRecord { kind: ChangeKind.VisualDelete((row_delta, col_val)), insert_steps: [] }
+						}
 						ctx.edit_seq += 1
 					} else {
 						ctx.status = "yanked ${len(y)} bytes"
@@ -1477,6 +1883,7 @@ pub strict machine Editor {
 						ctx.register_linewise = true
 						ctx.hist = history.commit(ctx.hist, ctx.buf, "delete lines")
 						ctx.edit_seq += 1
+						ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteLines(r1 - r0 + 1), insert_steps: [] }
 					}
 					return Normal
 				}
@@ -1524,6 +1931,7 @@ pub strict machine Editor {
 						ctx.hist = history.commit(ctx.hist, ctx.buf, "delete line")
 						ctx.edit_seq += 1
 						ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "dd"))
+						ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteLines(count), insert_steps: [] }
 						return Normal
 					}
 					let old = buffer.line_at(ctx.buf, r0)
@@ -1538,6 +1946,8 @@ pub strict machine Editor {
 						dirty: true,
 					}
 					ctx.edit_seq += 1
+					ctx.recording_change = Option.Some(ChangeKind.ChangeLines(count))
+					ctx.recording_steps = []
 					return Insert
 				}
 
@@ -1559,8 +1969,11 @@ pub strict machine Editor {
 							ctx.hist = history.commit(ctx.hist, ctx.buf, "delete motion")
 							ctx.edit_seq += 1
 							ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "delete motion"))
+							ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteMotion((ch, count)), insert_steps: [] }
 						} else if op == OpKind.Change {
 							ctx.edit_seq += 1
+							ctx.recording_change = Option.Some(ChangeKind.ChangeMotion((ch, count)))
+							ctx.recording_steps = []
 						} else {
 							ctx.status = "yanked ${len(y)} bytes"
 						}
@@ -1590,8 +2003,11 @@ pub strict machine Editor {
 							ctx.hist = history.commit(ctx.hist, ctx.buf, "delete i${ch}")
 							ctx.edit_seq += 1
 							ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "di${ch}"))
+							ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteTextObj(ch), insert_steps: [] }
 						} else if op == OpKind.Change {
 							ctx.edit_seq += 1
+							ctx.recording_change = Option.Some(ChangeKind.ChangeTextObj(ch))
+							ctx.recording_steps = []
 						} else {
 							ctx.status = "yanked ${len(y)} bytes"
 						}
@@ -1622,6 +2038,100 @@ pub strict machine Editor {
 
 	on FindCharPending, Paste(text: str) -> Normal
 	on FindCharPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	// ==================== MARKS (m<a-z/A-Z>, `<key>, ~<key>, '<key>, ``, ~~, '') ====================
+
+	on MarkSetPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		match ev.key {
+			Term.Key.Esc => {},
+			Term.Key.Char(ch) => {
+				let loc = MarkLoc { path: ctx.buf.path, row: ctx.buf.cursor.row, col: ctx.buf.cursor.col }
+				if _is_lower_mark(ch) {
+					ctx.local_marks = Map.set(ctx.local_marks, _local_mark_key(ctx.buf.path, ch), loc)
+					ctx.status = "mark '${ch}' set (line ${loc.row + 1}, col ${loc.col + 1})"
+					ctx.status_is_err = false
+				} else if _is_upper_mark(ch) {
+					ctx.global_marks = Map.set(ctx.global_marks, ch, loc)
+					let pname = if loc.path == "" { "[No Name]" } else { loc.path }
+					ctx.status = "global mark '${ch}' set (${pname}:${loc.row + 1}:${loc.col + 1})"
+					ctx.status_is_err = false
+				} else {
+					ctx.status = "invalid mark '${ch}' (use a-z for local or A-Z for global)"
+					ctx.status_is_err = true
+				}
+			},
+			_ => {},
+		}
+		Normal
+	}
+
+	on MarkSetPending, Paste(text: str) -> Normal
+	on MarkSetPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	on MarkJumpPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		match ev.key {
+			Term.Key.Esc => {},
+			Term.Key.Char(ch) => {
+				let cur_loc = MarkLoc { path: ctx.buf.path, row: ctx.buf.cursor.row, col: ctx.buf.cursor.col }
+				let target_opt = if ch == "`" || ch == "~" || ch == "'" {
+					ctx.jump_prev
+				} else if _is_lower_mark(ch) {
+					Map.get(ctx.local_marks, _local_mark_key(ctx.buf.path, ch))
+				} else if _is_upper_mark(ch) {
+					Map.get(ctx.global_marks, ch)
+				} else {
+					Option.None
+				}
+
+				match target_opt {
+					Option.None => {
+						ctx.status = if ch == "`" || ch == "~" || ch == "'" { "no previous jump location" } else { "mark '${ch}' not set" }
+						ctx.status_is_err = true
+					},
+					Option.Some(loc) => {
+						ctx.jump_prev = Option.Some(cur_loc)
+						if loc.path == ctx.buf.path {
+							let max_r = buffer.line_count(ctx.buf) - 1
+							let clamped_r = if loc.row > max_r { max_r } else if loc.row < 0 { 0 } else { loc.row }
+							let target_col = if exact_col { loc.col } else { buffer.first_non_blank(buffer.line_at(ctx.buf, clamped_r)) }
+							ctx.buf = buffer.move_to(ctx.buf, clamped_r, target_col, false)
+							ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+							ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+							ctx.status = "jumped to mark '${ch}' (line ${clamped_r + 1})"
+							ctx.status_is_err = false
+						} else {
+							ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+							let existing = _find_tab_by_path(ctx.tabs, loc.path)
+							if existing >= 0 {
+								ctx.active_tab = existing
+								let tab = ctx.tabs[existing]
+								let max_r = buffer.line_count(tab.buf) - 1
+								let clamped_r = if loc.row > max_r { max_r } else if loc.row < 0 { 0 } else { loc.row }
+								let target_col = if exact_col { loc.col } else { buffer.first_non_blank(buffer.line_at(tab.buf, clamped_r)) }
+								ctx.buf = buffer.move_to(tab.buf, clamped_r, target_col, false)
+								ctx.hist = tab.hist
+								ctx.scroll_row = _clamp_scroll(tab.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+								ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+								ctx.status = "jumped to global mark '${ch}' (${loc.path}:${clamped_r + 1})"
+								ctx.status_is_err = false
+							} else {
+								ctx.pending_action = ShellAction.OpenFile((loc.path, loc.row + 1, if exact_col { loc.col } else { 0 }))
+								ctx.status = "opening global mark '${ch}' (${loc.path}:${loc.row + 1})"
+								ctx.status_is_err = false
+							}
+						}
+					},
+				}
+			},
+			_ => {},
+		}
+		Normal
+	}
+
+	on MarkJumpPending, Paste(text: str) -> Normal
+	on MarkJumpPending, Mouse(m: Term.MouseEvent) -> Normal
 
 	on GoPending, Key(ev: Term.KeyEvent) -> {
 		ctx.pending_action = ShellAction.None
@@ -1851,6 +2361,34 @@ pub strict machine Editor {
 					}
 					return Normal
 				}
+				if cmd == "marks" {
+					let items = _mark_picker_items(ctx.buf, ctx.local_marks, ctx.global_marks)
+					if len(items) == 0 {
+						ctx.status = "no marks set (press m<a-z> or m<A-Z>)"
+						return Normal
+					}
+					ctx.picker_items = items
+					ctx.picker_loading = false
+					return Picker(types.PickerMode.Marks, "Marks (${len(items)})", "", 0)
+				}
+				if cmd == "delmarks" || cmd == "delmarks!" {
+					if cmd == "delmarks!" {
+						ctx.local_marks = Map.new()
+						ctx.global_marks = Map.new()
+						ctx.status = "cleared all local & global marks"
+					} else {
+						let prefix = "${ctx.buf.path}\n"
+						var kept: Map<str, MarkLoc> = Map.new()
+						for kv in Map.entries(ctx.local_marks) {
+							if !Str.starts_with(kv.0, prefix) {
+								kept = Map.set(kept, kv.0, kv.1)
+							}
+						}
+						ctx.local_marks = kept
+						ctx.status = "cleared marks in current buffer"
+					}
+					return Normal
+				}
 				if cmd == "help" {
 					ctx.status = "dew help  —  j/k scroll  |  Esc or q to close"
 					return Help(0)
@@ -1978,6 +2516,12 @@ pub fn make_editor(buf: buffer.Buffer, cols: i64, rows: i64) -> Editor {
 		tape: [],
 		tape_seq: 0,
 		tape_pending: Option.None,
+		last_change: _empty_repeat(),
+		recording_change: Option.None,
+		recording_steps: [],
+		local_marks: Map.new(),
+		global_marks: Map.new(),
+		jump_prev: Option.None,
 	})
 }
 
@@ -2067,6 +2611,8 @@ pub fn save_session(ed: Editor) -> str {
 			durable: true,
 			tape: [],
 			tape_pending: Option.None,
+			recording_change: Option.None,
+			recording_steps: [],
 		},
 	}
 	return Editor.save(snap)
@@ -2306,6 +2852,107 @@ expect {
 		Result.Ok(ed1) => match replay_chunks(ed1, ["n", "n", "N", "\x1b"]) {
 			Result.Ok(ed2) => ed2.ctx.buf.cursor.row == 1 && len(ed2.ctx.var_events) == 0,
 			Result.Err(_) => false,
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Dot repeat (.): x, 2., dd, dw, and single-step undo of '.'
+	let ed0 = make_editor(buffer.from_text("dot.taza", "abcdef\nline2\nline3\none two three"), 80, 24)
+	match replay_keys(ed0, "x.2.jdd.") {
+		Result.Ok(ed1) => {
+			// Line 0 had a, b, c, d deleted (1 + 1 + 2 = 4 chars) -> "ef"
+			// Lines 1 and 2 were both deleted via dd then . -> line 1 is now "one two three"
+			let ok1 = buffer.line_at(ed1.ctx.buf, 0) == "ef" && buffer.line_at(ed1.ctx.buf, 1) == "one two three"
+			match replay_keys(ed1, "dw.") {
+				Result.Ok(ed2) => {
+					let ok2 = buffer.line_at(ed2.ctx.buf, 1) == "three"
+					// Pressing u undoes the second dw (.) atomically
+					match replay_keys(ed2, "u") {
+						Result.Ok(ed3) => ok1 && ok2 && buffer.line_at(ed3.ctx.buf, 1) == "two three",
+						Result.Err(_) => false,
+					}
+				},
+				Result.Err(_) => false,
+			}
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Dot repeat (.): classic Neovim search + ciw + n . workflow AND Insert mode A<text><Esc> + j.
+	let ed0 = make_editor(buffer.from_text("dot2.taza", "let foo = 1\nlet foo = 2\nlet foo = 3"), 80, 24)
+	match replay_chunks(ed0, ["/foo\r", "ciwbar", "\x1b", "n", ".", "n", "."]) {
+		Result.Ok(ed1) => {
+			let ok_ciw = buffer.line_at(ed1.ctx.buf, 0) == "let bar = 1" && buffer.line_at(ed1.ctx.buf, 1) == "let bar = 2" && buffer.line_at(ed1.ctx.buf, 2) == "let bar = 3"
+			// Now append ';' at EOL on line 0 via ggA;<Esc>, then j.j. on lines 1 and 2!
+			match replay_chunks(ed1, ["ggA;", "\x1b", "j.", "j."]) {
+				Result.Ok(ed2) => ok_ciw && buffer.line_at(ed2.ctx.buf, 0) == "let bar = 1;" && buffer.line_at(ed2.ctx.buf, 1) == "let bar = 2;" && buffer.line_at(ed2.ctx.buf, 2) == "let bar = 3;",
+				Result.Err(_) => false,
+			}
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Dot repeat (.): o<text><Esc> with Backspace + Visual d + durable save/load roundtrip preserves last_change!
+	let ed0 = make_editor(buffer.from_text("dot3.taza", "alpha\nbeta"), 80, 24)
+	match replay_chunks(ed0, ["oitemx\x7f!", "\x1b", "."]) {
+		Result.Ok(ed1) => {
+			let ok_o = buffer.line_count(ed1.ctx.buf) == 4 && buffer.line_at(ed1.ctx.buf, 1) == "item!" && buffer.line_at(ed1.ctx.buf, 2) == "item!"
+			let snap = save_session(ed1)
+			match load_session(snap, 80, 24) {
+				Result.Ok(ed2) => match replay_keys(ed2, ".") {
+					Result.Ok(ed3) => ok_o && buffer.line_count(ed3.ctx.buf) == 5 && buffer.line_at(ed3.ctx.buf, 3) == "item!",
+					Result.Err(_) => false,
+				},
+				Result.Err(_) => false,
+			}
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	// Marks: local marks (ma, `a, ~a, 'a), previous-jump toggle (`` / ~~), global cross-tab mark (mA -> ~A), :marks picker, and session persistence!
+	let ed0 = make_editor(buffer.from_text("a.taza", "  first line\n    second line\nthird line"), 80, 24)
+	// Move to row 1, col 6 ('c' in "second"), set local mark 'a' and global mark 'A', move to row 2 col 0
+	match replay_keys(ed0, "j6lmamAj0") {
+		Result.Ok(ed1) => {
+			// Jump back via ~a (exact col 6) -> then ~~ bounces back to row 2 col 0 -> then 'a lands on first non-blank (col 4)!
+			match replay_keys(ed1, "~a") {
+				Result.Ok(ed2) => {
+					let ok_tilde = ed2.ctx.buf.cursor.row == 1 && ed2.ctx.buf.cursor.col == 6
+					match replay_keys(ed2, "~~'a") {
+						Result.Ok(ed3) => {
+							let ok_line = ed3.ctx.buf.cursor.row == 1 && ed3.ctx.buf.cursor.col == 4
+							// Open a second tab b.taza and jump back to global mark A via `A!
+							match Editor.send(ed3, EditorEvent.OpenOrSwitchBuffer(buffer.from_text("b.taza", "other file"), 0, 0, "open b")) {
+								Result.Ok(ed4) => match replay_keys(ed4, "`A") {
+									Result.Ok(ed5) => {
+										let ok_global = ed5.ctx.buf.path == "a.taza" && ed5.ctx.buf.cursor.row == 1 && ed5.ctx.buf.cursor.col == 6
+										let snap = save_session(ed5)
+										match load_session(snap, 80, 24) {
+											Result.Ok(ed6) => match replay_keys(ed6, "gg~a") {
+												Result.Ok(ed7) => ok_tilde && ok_line && ok_global && ed7.ctx.buf.cursor.row == 1 && ed7.ctx.buf.cursor.col == 6,
+												Result.Err(_) => false,
+											},
+											Result.Err(_) => false,
+										}
+									},
+									Result.Err(_) => false,
+								},
+								Result.Err(_) => false,
+							}
+						},
+						Result.Err(_) => false,
+					}
+				},
+				Result.Err(_) => false,
+			}
 		},
 		Result.Err(_) => false,
 	}
