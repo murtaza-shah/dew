@@ -31,8 +31,37 @@ pub fn style_comment() -> Term.Style {
 	return Term.style() |> Term.fg(Term.Color.BrightBlack) |> Term.italic
 }
 
+pub fn style_func() -> Term.Style {
+	return Term.style() |> Term.fg(Term.Color.BrightBlue)
+}
+
 pub fn style_plain() -> Term.Style {
 	return Term.style()
+}
+
+pub fn style_for_category(cat: str) -> Term.Style {
+	if cat == "keyword" {
+		return style_keyword()
+	}
+	if cat == "type" {
+		return style_type()
+	}
+	if cat == "effect" {
+		return style_effect()
+	}
+	if cat == "string" {
+		return style_string()
+	}
+	if cat == "number" {
+		return style_number()
+	}
+	if cat == "comment" {
+		return style_comment()
+	}
+	if cat == "func" {
+		return style_func()
+	}
+	return style_plain()
 }
 
 fn _is_ident_start(b: i64) -> bool {

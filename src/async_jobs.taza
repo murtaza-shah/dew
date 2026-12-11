@@ -1,3 +1,4 @@
+import core.highlight
 import core.types
 import std.Fs
 import std.Map
@@ -16,7 +17,12 @@ pub enum BgEvent {
 	LspHover((str, str)),
 	LspDefinition((str, i64, i64)),
 	LspReferences((str, [types.PickerItem])),
+	LspCompletions([types.CompletionItem]),
+	LspRename((str, [types.FileTextEdit])),
 	LspStatus(str),
+	TsHighlights((str, Map<i64, [highlight.TokenSpan]>)),
+	TsStatus(str),
+	RuleDiagnostics((str, [types.DiagItem], str)),
 }
 
 // Thread-safe non-blocking event mailbox paired with Term.wake!().
@@ -54,7 +60,7 @@ pub fn bus_drain!(bus: BgBus) -> [BgEvent] {
 }
 
 fn _skip_dir(name: str) -> bool {
-	return name == ".git" || name == ".taza" || name == "node_modules" || name == "target" || name == ".cache" || name == "__pycache__" || name == "dist" || name == "build"
+	return name == ".git" || name == ".taza" || name == ".dew" || name == "node_modules" || name == "target" || name == ".cache" || name == "__pycache__" || name == "dist" || name == "build"
 }
 
 fn _walk_files!(root: str, rel_prefix: str, acc: [str], limit: i64) -> [str] {

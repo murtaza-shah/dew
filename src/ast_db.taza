@@ -1,0 +1,586 @@
+import core.oil
+import core.types
+import std.Db
+import std.Fs
+import std.Str
+import std.Test
+import std.Time
+import taza_db
+
+extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn taza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn taza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn taza_db_step!(stmt: Db.Stmt) -> i64
+extern fn taza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn taza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+pub struct AstNode {
+	local_id: i64,
+	parent_id: i64,
+	kind: str,
+	name: str,
+	start_line: i64,
+	start_col: i64,
+	end_line: i64,
+	end_col: i64,
+	is_decl: i64,
+	is_ref: i64,
+}
+
+pub fn index_db_path(root_dir: str) -> str {
+	let clean = oil.strip_trailing_slash(root_dir)
+	return if clean == "" || clean == "/" { "/.dew/index.db" } else { "${clean}/.dew/index.db" }
+}
+
+pub fn rel_to_root(file_path: str, root_dir: str) -> str {
+	let clean = oil.strip_trailing_slash(root_dir)
+	if clean != "" && Str.starts_with(file_path, "${clean}/") {
+		return Str.substr(file_path, len(clean) + 1, len(file_path) - len(clean) - 1)
+	}
+	return file_path
+}
+
+fn _full_path(rel: str, root_dir: str) -> str {
+	if Str.starts_with(rel, "/") {
+		return rel
+	}
+	let clean = oil.strip_trailing_slash(root_dir)
+	return if clean == "" { rel } else { "${clean}/${rel}" }
+}
+
+pub fn ensure_schema!(db: Db.Db) -> Result<i64, str> {
+	let _ = Db.exec!(db, "PRAGMA journal_mode=WAL")?
+	let _ = Db.exec!(db, "PRAGMA synchronous=NORMAL")?
+	let _ = Db.exec!(
+		db,
+		"CREATE TABLE IF NOT EXISTS ts_files (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, lang TEXT NOT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL, has_error INTEGER NOT NULL DEFAULT 0, indexed_ms INTEGER NOT NULL)"
+	)?
+	let _ = Db.exec!(
+		db,
+		"CREATE TABLE IF NOT EXISTS ts_nodes (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT NULL, local_id INTEGER NOT NULL, parent_local_id INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, start_line INTEGER NOT NULL, start_col INTEGER NOT NULL, end_line INTEGER NOT NULL, end_col INTEGER NOT NULL, is_decl INTEGER NOT NULL DEFAULT 0, is_ref INTEGER NOT NULL DEFAULT 0)"
+	)?
+	let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_ts_nodes_file ON ts_nodes(file_id, start_line)")?
+	let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_ts_nodes_name ON ts_nodes(name, is_decl)")?
+	let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_ts_nodes_kind ON ts_nodes(kind)")?
+	let _ = Db.exec!(
+		db,
+		"CREATE VIEW IF NOT EXISTS v_decls AS SELECT f.path, f.lang, n.kind, n.name, n.start_line, n.start_col, n.end_line, n.end_col FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name != ''"
+	)?
+	let _ = Db.exec!(
+		db,
+		"CREATE VIEW IF NOT EXISTS v_refs AS SELECT f.path, f.lang, n.kind, n.name, n.start_line, n.start_col FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_ref = 1 AND n.name != ''"
+	)?
+	let _ = Db.exec!(
+		db,
+		"CREATE VIEW IF NOT EXISTS v_imports AS SELECT f.path, f.lang, n.kind, n.name AS module, n.start_line FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.kind IN ('import_statement','import_from_statement','import_declaration','import_spec','preproc_include','use_declaration') AND n.name != ''"
+	)?
+	return Result.Ok(1)
+}
+
+fn _open_existing!(root_dir: str) -> Option<Db.Db> {
+	let db_path = index_db_path(root_dir)
+	if !Fs.is_file!(db_path) {
+		return Option.None
+	}
+	return match Db.open!(db_path) {
+		Result.Ok(d) => Option.Some(d),
+		Result.Err(_) => Option.None,
+	}
+}
+
+pub fn file_needs_reindex!(root_dir: str, rel_path: str, size: i64) -> bool {
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return true,
+	}
+	var cached_size = -1
+	{
+		let stmt = taza_db_prepare!(db, "SELECT size FROM ts_files WHERE path = ?1 LIMIT 1")
+		taza_db_bind_str!(stmt, 1, rel_path)
+		if taza_db_step!(stmt) == 1 {
+			cached_size = taza_db_col_i64(stmt, 0)
+		}
+	}
+	return cached_size != size
+}
+
+pub fn upsert_file_ast!(
+	root_dir: str,
+	rel_path: str,
+	lang: str,
+	mtime: i64,
+	size: i64,
+	has_error: bool,
+	nodes: [AstNode],
+) -> Result<i64, str> {
+	let clean = oil.strip_trailing_slash(root_dir)
+	let dew_dir = if clean == "" || clean == "/" { "/.dew" } else { "${clean}/.dew" }
+	if !Fs.is_dir!(dew_dir) {
+		let _ = Fs.mkdir_all!(dew_dir)?
+	}
+	let db = Db.open!(index_db_path(root_dir))?
+	let _ = ensure_schema!(db)?
+	let now_ms = Time.now_ms!()
+	let err_i = if has_error { 1 } else { 0 }
+
+	return Db.transaction!(db, |tx| {
+		{
+			let up = taza_db_prepare!(
+				tx,
+				"INSERT INTO ts_files(path, lang, mtime, size, has_error, indexed_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(path) DO UPDATE SET lang=excluded.lang, mtime=excluded.mtime, size=excluded.size, has_error=excluded.has_error, indexed_ms=excluded.indexed_ms"
+			)
+			taza_db_bind_str!(up, 1, rel_path)
+			taza_db_bind_str!(up, 2, lang)
+			taza_db_bind_i64!(up, 3, mtime)
+			taza_db_bind_i64!(up, 4, size)
+			taza_db_bind_i64!(up, 5, err_i)
+			taza_db_bind_i64!(up, 6, now_ms)
+			let _ = taza_db_step!(up)
+		}
+
+		var file_id = 0
+		{
+			let qid = taza_db_prepare!(tx, "SELECT id FROM ts_files WHERE path = ?1 LIMIT 1")
+			taza_db_bind_str!(qid, 1, rel_path)
+			if taza_db_step!(qid) == 1 {
+				file_id = taza_db_col_i64(qid, 0)
+			}
+		}
+		if file_id <= 0 {
+			return Result.Err("failed to resolve ts_files id for ${rel_path}")
+		}
+
+		{
+			let del = taza_db_prepare!(tx, "DELETE FROM ts_nodes WHERE file_id = ?1")
+			taza_db_bind_i64!(del, 1, file_id)
+			let _ = taza_db_step!(del)
+		}
+
+		var inserted = 0
+		for n in nodes {
+			let ins = taza_db_prepare!(
+				tx,
+				"INSERT INTO ts_nodes(file_id, local_id, parent_local_id, kind, name, start_line, start_col, end_line, end_col, is_decl, is_ref) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+			)
+			taza_db_bind_i64!(ins, 1, file_id)
+			taza_db_bind_i64!(ins, 2, n.local_id)
+			taza_db_bind_i64!(ins, 3, n.parent_id)
+			taza_db_bind_str!(ins, 4, n.kind)
+			taza_db_bind_str!(ins, 5, n.name)
+			taza_db_bind_i64!(ins, 6, n.start_line)
+			taza_db_bind_i64!(ins, 7, n.start_col)
+			taza_db_bind_i64!(ins, 8, n.end_line)
+			taza_db_bind_i64!(ins, 9, n.end_col)
+			taza_db_bind_i64!(ins, 10, n.is_decl)
+			taza_db_bind_i64!(ins, 11, n.is_ref)
+			let _ = taza_db_step!(ins)
+			inserted += 1
+		}
+		Result.Ok(inserted)
+	})
+}
+
+// Instant workspace go-to-definition from .dew/index.db (works with zero LSP!).
+pub fn lookup_definition!(root_dir: str, symbol: str) -> Option<taza_db.DefLocation> {
+	if symbol == "" {
+		return Option.None
+	}
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return Option.None,
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT f.path, n.start_line, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name = ?1 ORDER BY CASE WHEN n.kind LIKE '%function%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%class%' OR n.kind LIKE '%enum%' THEN 0 ELSE 1 END, f.path, n.start_line LIMIT 1"
+	)
+	taza_db_bind_str!(stmt, 1, symbol)
+	if taza_db_step!(stmt) == 1 {
+		let rel = taza_db_col_str(stmt, 0)
+		let ln = taza_db_col_i64(stmt, 1)
+		let nm = taza_db_col_str(stmt, 2)
+		return Option.Some(taza_db.DefLocation {
+			path: _full_path(rel, root_dir),
+			line: ln,
+			name: nm,
+		})
+	}
+	return Option.None
+}
+
+// Instant hover info from .dew/index.db: declaration kind, line span, and AST reference count.
+pub fn lookup_hover!(root_dir: str, symbol: str) -> Option<taza_db.HoverInfo> {
+	if symbol == "" {
+		return Option.None
+	}
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return Option.None,
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT n.kind, n.name, f.path, n.start_line, n.end_line, f.lang, (SELECT COUNT(*) FROM ts_nodes r WHERE r.name = n.name AND r.is_ref = 1) FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name = ?1 ORDER BY CASE WHEN n.kind LIKE '%function%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%class%' THEN 0 ELSE 1 END, n.id ASC LIMIT 1"
+	)
+	taza_db_bind_str!(stmt, 1, symbol)
+	if taza_db_step!(stmt) == 1 {
+		let kind = taza_db_col_str(stmt, 0)
+		let name = taza_db_col_str(stmt, 1)
+		let rel = taza_db_col_str(stmt, 2)
+		let sl = taza_db_col_i64(stmt, 3)
+		let el = taza_db_col_i64(stmt, 4)
+		let lang = taza_db_col_str(stmt, 5)
+		let refs = taza_db_col_i64(stmt, 6)
+		let span_str = if el > sl { "${sl}-${el}" } else { "${sl}" }
+		return Option.Some(taza_db.HoverInfo {
+			title: "${kind} ${name}  [ts:${lang}]",
+			body: "${rel}:${span_str}  |  ast refs: ${refs}",
+		})
+	}
+	return Option.None
+}
+
+// AST-accurate workspace references (skips comments and string literals!).
+pub fn lookup_references!(root_dir: str, symbol: str) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	if symbol == "" {
+		return out
+	}
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return out,
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT DISTINCT f.path, n.start_line, n.start_col, n.kind, n.is_decl FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.name = ?1 AND (n.is_decl = 1 OR n.is_ref = 1) ORDER BY n.is_decl DESC, f.path, n.start_line, n.start_col LIMIT 120"
+	)
+	taza_db_bind_str!(stmt, 1, symbol)
+	while taza_db_step!(stmt) == 1 {
+		let rel = taza_db_col_str(stmt, 0)
+		let ln = taza_db_col_i64(stmt, 1)
+		let col = taza_db_col_i64(stmt, 2)
+		let kind = taza_db_col_str(stmt, 3)
+		let is_decl = taza_db_col_i64(stmt, 4)
+		let tag = if is_decl == 1 { "def" } else { "ref" }
+		out = push(out, types.PickerItem {
+			title: "[${tag}] ${rel}:${ln}",
+			subtitle: "${kind} (col ${col + 1})",
+			path: _full_path(rel, root_dir),
+			line: ln,
+			col: col,
+		})
+	}
+	return out
+}
+
+// Workspace or single-file AST symbol outline from .dew/index.db (<Space>s).
+pub fn lookup_symbols!(root_dir: str, filter_rel_path: str) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return out,
+	}
+	if filter_rel_path != "" {
+		let stmt = taza_db_prepare!(
+			db,
+			"SELECT n.name, n.kind, f.path, n.start_line, n.start_col FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name != '' AND f.path = ?1 ORDER BY n.start_line, n.start_col LIMIT 300"
+		)
+		taza_db_bind_str!(stmt, 1, filter_rel_path)
+		while taza_db_step!(stmt) == 1 {
+			let name = taza_db_col_str(stmt, 0)
+			let kind = taza_db_col_str(stmt, 1)
+			let rel = taza_db_col_str(stmt, 2)
+			let ln = taza_db_col_i64(stmt, 3)
+			let col = taza_db_col_i64(stmt, 4)
+			out = push(out, types.PickerItem {
+				title: "${name}  (${kind})",
+				subtitle: "${rel}:${ln}",
+				path: _full_path(rel, root_dir),
+				line: ln,
+				col: col,
+			})
+		}
+		return out
+	}
+
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT n.name, n.kind, f.path, n.start_line, n.start_col FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name != '' ORDER BY f.path, n.start_line LIMIT 500"
+	)
+	while taza_db_step!(stmt) == 1 {
+		let name = taza_db_col_str(stmt, 0)
+		let kind = taza_db_col_str(stmt, 1)
+		let rel = taza_db_col_str(stmt, 2)
+		let ln = taza_db_col_i64(stmt, 3)
+		let col = taza_db_col_i64(stmt, 4)
+		out = push(out, types.PickerItem {
+			title: "${name}  (${kind})",
+			subtitle: "${rel}:${ln}",
+			path: _full_path(rel, root_dir),
+			line: ln,
+			col: col,
+		})
+	}
+	return out
+}
+
+// Also list workspace symbols from .taza/taza.db so <Space>s works uniformly across Taza & Tree-sitter repos!
+pub fn lookup_taza_symbols!(file_path: str) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	let found = match taza_db.find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return out,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return out,
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT n.name, n.kind, m.path, COALESCE(n.start_line, 1) FROM nodes n JOIN modules m ON m.id = n.module_id WHERE n.tombstoned = 0 AND n.name != '' AND n.kind IN ('fn','struct','enum','table','const','machine') AND m.path NOT LIKE 'std/%' ORDER BY m.path, n.start_line LIMIT 500"
+	)
+	while taza_db_step!(stmt) == 1 {
+		let name = taza_db_col_str(stmt, 0)
+		let kind = taza_db_col_str(stmt, 1)
+		let mpath = taza_db_col_str(stmt, 2)
+		let ln = taza_db_col_i64(stmt, 3)
+		let rel = rel_to_root(mpath, found.1)
+		out = push(out, types.PickerItem {
+			title: "${name}  (${kind})",
+			subtitle: "${rel}:${ln}",
+			path: _full_path(rel, found.1),
+			line: ln,
+			col: 0,
+		})
+	}
+	return out
+}
+
+// Return enclosing AST breadcrumb for (file_path, line1) from .dew/index.db (e.g. "struct Vec2 › fn dot").
+pub fn lookup_breadcrumb!(root_dir: str, file_path: str, line1: i64) -> str {
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return "",
+	}
+	let rel = rel_to_root(file_path, root_dir)
+	var parts: [str] = []
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT n.kind, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.is_decl = 1 AND n.name != '' AND n.start_line <= ?2 AND n.end_line >= ?2 ORDER BY (n.end_line - n.start_line) DESC, n.start_line ASC LIMIT 4"
+	)
+	taza_db_bind_str!(stmt, 1, rel)
+	taza_db_bind_i64!(stmt, 2, line1)
+	while taza_db_step!(stmt) == 1 {
+		let kind = taza_db_col_str(stmt, 0)
+		let name = taza_db_col_str(stmt, 1)
+		let short_k = if Str.contains(kind, "function") || Str.contains(kind, "method") {
+			"fn"
+		} else if Str.contains(kind, "struct") {
+			"struct"
+		} else if Str.contains(kind, "class") {
+			"class"
+		} else if Str.contains(kind, "interface") {
+			"iface"
+		} else if Str.contains(kind, "enum") {
+			"enum"
+		} else {
+			kind
+		}
+		parts = push(parts, "${short_k} ${name}")
+	}
+	return Str.join(parts, " › ")
+}
+
+// Jump to next (forward=true) or previous (forward=false) declaration line in file_path (]f / [f).
+pub fn lookup_next_decl!(root_dir: str, file_path: str, cur_line1: i64, forward: bool) -> Option<(i64, str)> {
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return Option.None,
+	}
+	let rel = rel_to_root(file_path, root_dir)
+	let query = if forward {
+		"SELECT n.start_line, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.is_decl = 1 AND n.name != '' AND n.start_line > ?2 ORDER BY n.start_line ASC LIMIT 1"
+	} else {
+		"SELECT n.start_line, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.is_decl = 1 AND n.name != '' AND n.start_line < ?2 ORDER BY n.start_line DESC LIMIT 1"
+	}
+	let stmt = taza_db_prepare!(db, query)
+	taza_db_bind_str!(stmt, 1, rel)
+	taza_db_bind_i64!(stmt, 2, cur_line1)
+	if taza_db_step!(stmt) == 1 {
+		return Option.Some((taza_db_col_i64(stmt, 0), taza_db_col_str(stmt, 1)))
+	}
+	return Option.None
+}
+
+// Zero-LSP completion fallback: prefix-match declarations from .dew/index.db.
+pub fn lookup_completion_symbols!(root_dir: str, prefix: str) -> [types.CompletionItem] {
+	var out: [types.CompletionItem] = []
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return out,
+	}
+	let pat = "${prefix}%"
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT DISTINCT n.name, n.kind, f.path FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name != '' AND n.name LIKE ?1 ORDER BY length(n.name), n.name LIMIT 24"
+	)
+	taza_db_bind_str!(stmt, 1, pat)
+	while taza_db_step!(stmt) == 1 {
+		let nm = taza_db_col_str(stmt, 0)
+		let kind = taza_db_col_str(stmt, 1)
+		let rel = taza_db_col_str(stmt, 2)
+		let short_k = if Str.contains(kind, "function") || Str.contains(kind, "method") {
+			"fn"
+		} else if Str.contains(kind, "struct") || Str.contains(kind, "class") || Str.contains(kind, "interface") {
+			"type"
+		} else {
+			"sym"
+		}
+		out = push(out, types.CompletionItem {
+			label: nm,
+			insert_text: nm,
+			detail: rel,
+			kind: short_k,
+		})
+	}
+	return out
+}
+
+// Zero-LSP AST rename fallback: find exact identifier spans for `symbol` in file_path (skips comments/strings!).
+pub fn lookup_file_ident_edits!(root_dir: str, file_path: str, symbol: str, new_name: str) -> [types.FileTextEdit] {
+	var out: [types.FileTextEdit] = []
+	if symbol == "" || new_name == "" {
+		return out
+	}
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return out,
+	}
+	let rel = rel_to_root(file_path, root_dir)
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT DISTINCT n.start_line, n.start_col, n.end_line, n.end_col FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.name = ?2 AND n.kind IN ('identifier','type_identifier','field_identifier','property_identifier','shorthand_property_identifier','sym_lit') ORDER BY n.start_line, n.start_col LIMIT 400"
+	)
+	taza_db_bind_str!(stmt, 1, rel)
+	taza_db_bind_str!(stmt, 2, symbol)
+	while taza_db_step!(stmt) == 1 {
+		let sl = taza_db_col_i64(stmt, 0)
+		let sc = taza_db_col_i64(stmt, 1)
+		let el = taza_db_col_i64(stmt, 2)
+		let ec = taza_db_col_i64(stmt, 3)
+		if sl == el && ec > sc {
+			out = push(out, types.FileTextEdit {
+				path: file_path,
+				start_row: sl - 1,
+				start_col: sc,
+				end_row: el - 1,
+				end_col: ec,
+				new_text: new_name,
+			})
+		}
+	}
+	return out
+}
+
+// Return (indexed_files, total_ast_nodes) for .dew/index.db.
+pub fn stats!(root_dir: str) -> (i64, i64) {
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return (0, 0),
+	}
+	var files = 0
+	var nodes = 0
+	{
+		let s1 = taza_db_prepare!(db, "SELECT COUNT(*) FROM ts_files")
+		if taza_db_step!(s1) == 1 {
+			files = taza_db_col_i64(s1, 0)
+		}
+	}
+	{
+		let s2 = taza_db_prepare!(db, "SELECT COUNT(*) FROM ts_nodes")
+		if taza_db_step!(s2) == 1 {
+			nodes = taza_db_col_i64(s2, 0)
+		}
+	}
+	return (files, nodes)
+}
+
+fn test_ast_db_roundtrip!() -> void {
+	let tmp = match Fs.temp_dir!("dew-astdb-test-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+	let nodes = [
+		AstNode {
+			local_id: 1,
+			parent_id: 0,
+			kind: "translation_unit",
+			name: "",
+			start_line: 1,
+			start_col: 0,
+			end_line: 10,
+			end_col: 0,
+			is_decl: 0,
+			is_ref: 0,
+		},
+		AstNode {
+			local_id: 2,
+			parent_id: 1,
+			kind: "function_definition",
+			name: "compute_sum",
+			start_line: 3,
+			start_col: 0,
+			end_line: 6,
+			end_col: 1,
+			is_decl: 1,
+			is_ref: 0,
+		},
+		AstNode {
+			local_id: 3,
+			parent_id: 1,
+			kind: "call_expression",
+			name: "compute_sum",
+			start_line: 8,
+			start_col: 4,
+			end_line: 8,
+			end_col: 17,
+			is_decl: 0,
+			is_ref: 1,
+		},
+	]
+	match upsert_file_ast!(tmp, "src/math.c", "c", 1000, 128, false, nodes) {
+		Result.Ok(n) => Test.assert_eq_i64!(n, 3, "should insert 3 AST nodes"),
+		Result.Err(e) => {
+			Test.fail!("upsert_file_ast! failed: ${e}")
+			return
+		},
+	}
+	let st = stats!(tmp)
+	Test.assert_eq_i64!(st.0, 1, "1 file indexed")
+	Test.assert_eq_i64!(st.1, 3, "3 nodes indexed")
+	Test.assert_false!(file_needs_reindex!(tmp, "src/math.c", 128), "same size should skip reindex")
+	Test.assert_true!(file_needs_reindex!(tmp, "src/math.c", 256), "changed size should require reindex")
+
+	match lookup_definition!(tmp, "compute_sum") {
+		Option.Some(loc) => {
+			Test.assert_eq_i64!(loc.line, 3, "definition line")
+			Test.assert_eq_str!(loc.name, "compute_sum", "definition name")
+		},
+		Option.None => Test.fail!("expected definition for compute_sum"),
+	}
+	match lookup_hover!(tmp, "compute_sum") {
+		Option.Some(h) => {
+			Test.assert_contains!(h.title, "function_definition compute_sum", "hover title")
+			Test.assert_contains!(h.body, "ast refs: 1", "hover ref count")
+		},
+		Option.None => Test.fail!("expected hover for compute_sum"),
+	}
+	let refs = lookup_references!(tmp, "compute_sum")
+	Test.assert_eq_i64!(len(refs), 2, "expected def + ref")
+	let syms = lookup_symbols!(tmp, "")
+	Test.assert_eq_i64!(len(syms), 1, "expected 1 decl symbol")
+}

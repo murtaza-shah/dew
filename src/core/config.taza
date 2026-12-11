@@ -11,6 +11,7 @@ pub struct Config {
 	live_preview: bool,
 	provenance: bool,
 	mouse: bool,
+	clipboard: bool,
 	scrolloff: i64,
 }
 
@@ -24,6 +25,7 @@ pub fn default_config() -> Config {
 		live_preview: true,
 		provenance: true,
 		mouse: true,
+		clipboard: true,
 		scrolloff: 3,
 	}
 }

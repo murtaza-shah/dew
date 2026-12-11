@@ -1,13 +1,15 @@
 # Build artifacts
 /dew
+/dew-ts
 /dist/
 /bin/
 a.out
 *.o
 *.ll
 
-# Taza local AST DB & compiler cache
+# Taza & dew local AST DB & compiler cache
 /.taza/
+/.dew/
 *.db
 *.db-shm
 *.db-wal

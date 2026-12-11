@@ -297,6 +297,96 @@ pub fn lookup_var_lifecycle!(file_path: str, symbol: str) -> [types.VarEventInfo
 	return out
 }
 
+// Return enclosing declaration breadcrumb for (file_path, line1) from .taza/taza.db.
+pub fn lookup_breadcrumb!(file_path: str, line1: i64) -> str {
+	if file_path == "" {
+		return ""
+	}
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return "",
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return "",
+	}
+	let rel = _rel_to_root(file_path, found.1)
+	let like_suffix = "%/${rel}"
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT n.kind, n.name FROM nodes n JOIN modules m ON m.id = n.module_id WHERE n.tombstoned = 0 AND n.kind IN ('fn','struct','enum','table','machine') AND n.name != '' AND (m.path = ?1 OR m.path LIKE ?2) AND COALESCE(n.start_line, 1) <= ?3 AND COALESCE(n.end_line, n.start_line) >= ?3 ORDER BY (COALESCE(n.end_line, n.start_line) - COALESCE(n.start_line, 1)) DESC LIMIT 3"
+	)
+	taza_db_bind_str!(stmt, 1, rel)
+	taza_db_bind_str!(stmt, 2, like_suffix)
+	taza_db_bind_i64!(stmt, 3, line1)
+	var parts: [str] = []
+	while taza_db_step!(stmt) == 1 {
+		parts = push(parts, "${taza_db_col_str(stmt, 0)} ${taza_db_col_str(stmt, 1)}")
+	}
+	return Str.join(parts, " › ")
+}
+
+// Jump to next (forward=true) or previous (forward=false) top-level declaration in a .taza file (]f / [f).
+pub fn lookup_next_decl!(file_path: str, cur_line1: i64, forward: bool) -> Option<(i64, str)> {
+	if file_path == "" {
+		return Option.None
+	}
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return Option.None,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return Option.None,
+	}
+	let rel = _rel_to_root(file_path, found.1)
+	let like_suffix = "%/${rel}"
+	let query = if forward {
+		"SELECT COALESCE(n.start_line, 1), n.name FROM nodes n JOIN modules m ON m.id = n.module_id WHERE n.tombstoned = 0 AND n.kind IN ('fn','struct','enum','table','machine') AND n.name != '' AND (m.path = ?1 OR m.path LIKE ?2) AND COALESCE(n.start_line, 1) > ?3 ORDER BY COALESCE(n.start_line, 1) ASC LIMIT 1"
+	} else {
+		"SELECT COALESCE(n.start_line, 1), n.name FROM nodes n JOIN modules m ON m.id = n.module_id WHERE n.tombstoned = 0 AND n.kind IN ('fn','struct','enum','table','machine') AND n.name != '' AND (m.path = ?1 OR m.path LIKE ?2) AND COALESCE(n.start_line, 1) < ?3 ORDER BY COALESCE(n.start_line, 1) DESC LIMIT 1"
+	}
+	let stmt = taza_db_prepare!(db, query)
+	taza_db_bind_str!(stmt, 1, rel)
+	taza_db_bind_str!(stmt, 2, like_suffix)
+	taza_db_bind_i64!(stmt, 3, cur_line1)
+	if taza_db_step!(stmt) == 1 {
+		return Option.Some((taza_db_col_i64(stmt, 0), taza_db_col_str(stmt, 1)))
+	}
+	return Option.None
+}
+
+// Prefix-match project declarations in .taza/taza.db for Insert autocomplete fallback.
+pub fn lookup_completion_symbols!(file_path: str, prefix: str) -> [types.CompletionItem] {
+	var out: [types.CompletionItem] = []
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return out,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return out,
+	}
+	let pat = "${prefix}%"
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT DISTINCT n.name, n.kind, m.path FROM nodes n JOIN modules m ON m.id = n.module_id WHERE n.tombstoned = 0 AND n.name != '' AND n.kind IN ('fn','struct','enum','table','const','machine') AND m.path NOT LIKE 'std/%' AND n.name LIKE ?1 ORDER BY length(n.name), n.name LIMIT 24"
+	)
+	taza_db_bind_str!(stmt, 1, pat)
+	while taza_db_step!(stmt) == 1 {
+		let nm = taza_db_col_str(stmt, 0)
+		let kind = taza_db_col_str(stmt, 1)
+		let mpath = taza_db_col_str(stmt, 2)
+		out = push(out, types.CompletionItem {
+			label: nm,
+			insert_text: nm,
+			detail: _rel_to_root(mpath, found.1),
+			kind: kind,
+		})
+	}
+	return out
+}
+
 // Run `taza sync` and parse any `taza check` diagnostics for file_path (invoked in a background spawn worker on :w!).
 pub fn refresh_file_state!(file_path: str) -> (Map<i64, str>, [types.DiagItem], str) {
 	let found = match find_project_db!(file_path) {

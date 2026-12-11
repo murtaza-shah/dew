@@ -37,12 +37,16 @@ pub enum ChangeKind {
 	DeleteLines(i64),
 	DeleteMotion((str, i64)),
 	DeleteTextObj(str),
+	DeleteAroundObj(str),
 	InsertEnter(str),
 	ChangeLines(i64),
 	ChangeMotion((str, i64)),
 	ChangeTextObj(str),
+	ChangeAroundObj(str),
 	VisualDelete((i64, i64)),
 	VisualChange((i64, i64)),
+	ReplaceChar((i64, str)),
+	IndentLines((bool, i64)),
 }
 
 pub struct RepeatRecord {
@@ -162,6 +166,22 @@ fn _visual_repeat_span(buf: buffer.Buffer, row_delta: i64, col_val: i64) -> buff
 	return buffer.Span { start: start, end: buffer.Pos { row: er, col: ec } }
 }
 
+fn _change_line_range(buf: buffer.Buffer, r0_in: i64, r1_in: i64) -> (buffer.Buffer, str) {
+	let n = len(buf.lines)
+	let r0 = if r0_in < 0 { 0 } else if r0_in >= n { n - 1 } else { r0_in }
+	let r1 = if r1_in < r0 { r0 } else if r1_in >= n { n - 1 } else { r1_in }
+	let yanked = Str.join(Array.slice(buf.lines, r0, r1 + 1), "\n")
+	let nl = Array.take(buf.lines, r0) + [""] + Array.drop(buf.lines, r1 + 1)
+	let nb = buffer.Buffer {
+		..buf,
+		lines: nl,
+		cursor: buffer.Pos { row: r0, col: 0 },
+		desired_col: 0,
+		dirty: true,
+	}
+	return (nb, yanked)
+}
+
 fn _apply_repeat(
 	buf: buffer.Buffer,
 	reg: str,
@@ -243,6 +263,15 @@ fn _apply_repeat(
 				Option.None => Option.None,
 			}
 		},
+		ChangeKind.DeleteAroundObj(obj) => {
+			match buffer.around_object_span(buf, obj) {
+				Option.Some(sp) => {
+					let (nb, y, _) = _apply_op_span(buf, OpKind.Delete, sp)
+					Option.Some((nb, y, false))
+				},
+				Option.None => Option.None,
+			}
+		},
 		ChangeKind.InsertEnter(mode_ch) => {
 			let c = if explicit_count > 0 { explicit_count } else { 1 }
 			var b = buf
@@ -268,22 +297,7 @@ fn _apply_repeat(
 		ChangeKind.ChangeLines(n) => {
 			let c = if explicit_count > 0 { explicit_count } else { n }
 			let r0 = buf.cursor.row
-			var b = buf
-			var y = buffer.line_at(buf, r0)
-			if c > 1 {
-				let (nb, del_y) = buffer.delete_lines(buf, r0, r0 + c - 1)
-				y = del_y
-				b = buffer.open_line_above(nb)
-			} else {
-				let nl = Array.set(buf.lines, r0, "")
-				b = buffer.Buffer {
-					..buf,
-					lines: nl,
-					cursor: buffer.Pos { row: r0, col: 0 },
-					desired_col: 0,
-					dirty: true,
-				}
-			}
+			let (b, y) = _change_line_range(buf, r0, r0 + c - 1)
 			let final_b = _replay_insert_steps(b, rec.insert_steps, cfg)
 			Option.Some((final_b, y, true))
 		},
@@ -316,6 +330,30 @@ fn _apply_repeat(
 				Option.None => Option.None,
 			}
 		},
+		ChangeKind.ChangeAroundObj(obj) => {
+			match buffer.around_object_span(buf, obj) {
+				Option.Some(sp) => {
+					let (nb, y, _) = _apply_op_span(buf, OpKind.Change, sp)
+					let final_b = _replay_insert_steps(nb, rec.insert_steps, cfg)
+					Option.Some((final_b, y, false))
+				},
+				Option.None => Option.None,
+			}
+		},
+		ChangeKind.ReplaceChar(info) => {
+			let c = if explicit_count > 0 { explicit_count } else { info.0 }
+			Option.Some((buffer.replace_chars(buf, c, info.1), reg, reg_linewise))
+		},
+		ChangeKind.IndentLines(info) => {
+			let c = if explicit_count > 0 { explicit_count } else { info.1 }
+			let r0 = buf.cursor.row
+			let nb = if info.0 {
+				buffer.indent_lines(buf, r0, r0 + c - 1, cfg.expandtab, cfg.tabstop)
+			} else {
+				buffer.dedent_lines(buf, r0, r0 + c - 1, cfg.tabstop)
+			}
+			Option.Some((nb, reg, reg_linewise))
+		},
 		ChangeKind.VisualDelete(dims) => {
 			let sp = _visual_repeat_span(buf, dims.0, dims.1)
 			let (nb, y, _) = _apply_op_span(buf, OpKind.Delete, sp)
@@ -344,6 +382,16 @@ pub enum ShellAction {
 	StartFileFinder,
 	RunGrep(str),
 	BufferClosed(str),
+	OpenSymbolPicker,
+	ReindexAst,
+	ShowTsStatus,
+	ShowLspStatus,
+	RunArchRules,
+	JumpFunc(bool),
+	AstExpandSelection,
+	AstShrinkSelection,
+	RequestCompletion,
+	RenameSymbol(str),
 }
 
 // Parsed :s/pattern/replacement/[g] or :%s/pattern/replacement/[g] command (used for execution & live COW preview).
@@ -588,6 +636,11 @@ pub strict machine Editor {
 		local_marks: Map<str, MarkLoc>,
 		global_marks: Map<str, MarkLoc>,
 		jump_prev: Option<MarkLoc>,
+		yank_seq: i64,
+		last_find: Option<(str, bool, bool)>,
+		completion_items: [types.CompletionItem],
+		completion_sel: i64,
+		breadcrumb: str,
 	}
 
 	initial state Normal
@@ -595,8 +648,12 @@ pub strict machine Editor {
 	state Visual(anchor: buffer.Pos)
 	state VisualLine(anchor_row: i64)
 	state OperatorPending(op: OpKind, count: i64)
-	state TextObjectPending(op: OpKind, count: i64)
-	state FindCharPending(till: bool)
+	state TextObjectPending(op: OpKind, count: i64, around: bool)
+	state FindCharPending(till: bool, forward: bool)
+	state ReplaceCharPending(count: i64)
+	state IndentPending(indent: bool, count: i64)
+	state ViewPending
+	state BracketPending(forward: bool)
 	state MarkSetPending
 	state MarkJumpPending(exact_col: bool)
 	state GoPending
@@ -653,6 +710,40 @@ pub strict machine Editor {
 		ctx.status = msg
 		ctx.status_is_err = false
 		ctx.pending_action = ShellAction.None
+		Normal
+	}
+
+	on Normal | Visual | VisualLine, SelectSpan(anchor: buffer.Pos, end_pos: buffer.Pos, label: str) -> {
+		let clamped_a = buffer.clamp_pos(ctx.buf, anchor, false)
+		let clamped_e = buffer.clamp_pos(ctx.buf, end_pos, false)
+		ctx.buf = buffer.move_to(ctx.buf, clamped_e.row, clamped_e.col, false)
+		ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+		ctx.status = label
+		ctx.status_is_err = false
+		ctx.pending_action = ShellAction.None
+		Visual(clamped_a)
+	}
+
+	on Insert, ShowCompletions(items: [types.CompletionItem]) -> {
+		ctx.completion_items = items
+		ctx.completion_sel = 0
+		ctx.pending_action = ShellAction.None
+		if len(items) == 0 {
+			ctx.status = "no completions"
+		}
+		Insert
+	}
+
+	on Normal | Command, ApplyEdits(new_buf: buffer.Buffer, msg: str) -> {
+		ctx.buf = new_buf
+		ctx.hist = history.commit(ctx.hist, ctx.buf, "rename")
+		ctx.edit_seq += 1
+		ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+		ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+		ctx.status = msg
+		ctx.status_is_err = false
+		ctx.pending_action = ShellAction.None
+		ctx.tape_pending = Option.Some((tape.TapeKind.Edit, msg))
 		Normal
 	}
 
@@ -995,11 +1086,113 @@ pub strict machine Editor {
 				if ch == "y" {
 					return OperatorPending(OpKind.Yank, cnt)
 				}
+				if ch == "S" {
+					let r0 = ctx.buf.cursor.row
+					let (nb, y) = _change_line_range(ctx.buf, r0, r0 + cnt - 1)
+					ctx.buf = nb
+					ctx.register = y
+					ctx.register_linewise = true
+					ctx.edit_seq += 1
+					ctx.recording_change = Option.Some(ChangeKind.ChangeLines(cnt))
+					ctx.recording_steps = []
+					return Insert
+				}
+				if ch == "C" {
+					let line_len = len(buffer.line_at(ctx.buf, ctx.buf.cursor.row))
+					let sp = buffer.Span {
+						start: ctx.buf.cursor,
+						end: buffer.Pos { row: ctx.buf.cursor.row, col: line_len },
+					}
+					let (nb, y, _) = _apply_op_span(ctx.buf, OpKind.Change, sp)
+					ctx.buf = nb
+					ctx.register = y
+					ctx.register_linewise = false
+					ctx.edit_seq += 1
+					ctx.recording_change = Option.Some(ChangeKind.ChangeMotion(("$", 1)))
+					ctx.recording_steps = []
+					return Insert
+				}
+				if ch == "D" {
+					let line_len = len(buffer.line_at(ctx.buf, ctx.buf.cursor.row))
+					let sp = buffer.Span {
+						start: ctx.buf.cursor,
+						end: buffer.Pos { row: ctx.buf.cursor.row, col: line_len },
+					}
+					let (nb, y, _) = _apply_op_span(ctx.buf, OpKind.Delete, sp)
+					ctx.buf = nb
+					ctx.register = y
+					ctx.register_linewise = false
+					ctx.hist = history.commit(ctx.hist, ctx.buf, "delete to eol")
+					ctx.edit_seq += 1
+					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "D"))
+					ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteMotion(("$", 1)), insert_steps: [] }
+					return Normal
+				}
+				if ch == "s" {
+					let line_len = len(buffer.line_at(ctx.buf, ctx.buf.cursor.row))
+					let end_col = if ctx.buf.cursor.col + cnt <= line_len { ctx.buf.cursor.col + cnt } else { line_len }
+					let sp = buffer.Span {
+						start: ctx.buf.cursor,
+						end: buffer.Pos { row: ctx.buf.cursor.row, col: end_col },
+					}
+					let (nb, y, _) = _apply_op_span(ctx.buf, OpKind.Change, sp)
+					ctx.buf = nb
+					ctx.register = y
+					ctx.register_linewise = false
+					ctx.edit_seq += 1
+					ctx.recording_change = Option.Some(ChangeKind.ChangeMotion(("l", cnt)))
+					ctx.recording_steps = []
+					return Insert
+				}
 				if ch == "f" {
-					return FindCharPending(false)
+					return FindCharPending(false, true)
 				}
 				if ch == "t" {
-					return FindCharPending(true)
+					return FindCharPending(true, true)
+				}
+				if ch == "F" {
+					return FindCharPending(false, false)
+				}
+				if ch == "T" {
+					return FindCharPending(true, false)
+				}
+				if ch == ";" || ch == "," {
+					match ctx.last_find {
+						Option.Some(lf) => {
+							let (fch, ftill, ffwd) = lf
+							let go_fwd = if ch == ";" { ffwd } else { !ffwd }
+							ctx.buf = if go_fwd {
+								buffer.find_char_forward(ctx.buf, fch, ftill)
+							} else {
+								buffer.find_char_backward(ctx.buf, fch, ftill)
+							}
+						},
+						Option.None => {},
+					}
+					return Normal
+				}
+				if ch == "%" {
+					ctx.buf = buffer.find_matching_bracket(ctx.buf)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Normal
+				}
+				if ch == "r" {
+					return ReplaceCharPending(cnt)
+				}
+				if ch == ">" {
+					return IndentPending(true, cnt)
+				}
+				if ch == "<" {
+					return IndentPending(false, cnt)
+				}
+				if ch == "z" {
+					return ViewPending
+				}
+				if ch == "]" {
+					return BracketPending(true)
+				}
+				if ch == "[" {
+					return BracketPending(false)
 				}
 				if ch == "m" {
 					return MarkSetPending
@@ -1053,6 +1246,20 @@ pub strict machine Editor {
 					ctx.edit_seq += 1
 					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "join lines"))
 					ctx.last_change = RepeatRecord { kind: ChangeKind.JoinLine, insert_steps: [] }
+					return Normal
+				}
+				if ch == "P" {
+					if ctx.register != "" {
+						if ctx.register_linewise {
+							ctx.buf = buffer.paste_lines_above(ctx.buf, ctx.register)
+						} else {
+							ctx.buf = buffer.insert_str(ctx.buf, ctx.register) |> buffer.clamp_cursor(false)
+						}
+						ctx.hist = history.commit(ctx.hist, ctx.buf, "paste above")
+						ctx.edit_seq += 1
+						ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "paste above"))
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					}
 					return Normal
 				}
 				if ch == "p" {
@@ -1254,6 +1461,18 @@ pub strict machine Editor {
 					ctx.picker_items = items
 					ctx.picker_loading = false
 					return Picker(types.PickerMode.Marks, "Marks (${len(items)})", "", 0)
+				}
+				if ch == "s" {
+					ctx.pending_action = ShellAction.OpenSymbolPicker
+					return Normal
+				}
+				if ch == "e" {
+					ctx.pending_action = ShellAction.AstExpandSelection
+					return Normal
+				}
+				if ch == "r" {
+					ctx.status = "rename symbol under cursor"
+					return Command("rename ")
 				}
 				if ch == "v" {
 					let word = buffer.word_under_cursor(ctx.buf)
@@ -1667,9 +1886,31 @@ pub strict machine Editor {
 
 	on Insert, Key(ev: Term.KeyEvent) -> {
 		ctx.pending_action = ShellAction.None
+		let has_comp = len(ctx.completion_items) > 0
 		if ev.mods.ctrl {
 			return match ev.key {
+				Term.Key.Char(ch) if ch == " " || ch == "@" => {
+					ctx.pending_action = ShellAction.RequestCompletion
+					Insert
+				},
+				Term.Key.Char(ch) if ch == "n" => {
+					if has_comp {
+						ctx.completion_sel = (ctx.completion_sel + 1) % len(ctx.completion_items)
+					} else {
+						ctx.pending_action = ShellAction.RequestCompletion
+					}
+					Insert
+				},
+				Term.Key.Char(ch) if ch == "p" => {
+					if has_comp {
+						let n = len(ctx.completion_items)
+						ctx.completion_sel = (ctx.completion_sel - 1 + n) % n
+					}
+					Insert
+				},
 				Term.Key.Char(ch) if ch == "c" => {
+					ctx.completion_items = []
+					ctx.completion_sel = 0
 					ctx.buf = buffer.move_left(ctx.buf, 1, false) |> buffer.clamp_cursor(false)
 					match ctx.recording_change {
 						Option.Some(ck) => {
@@ -1692,6 +1933,11 @@ pub strict machine Editor {
 
 		return match ev.key {
 			Term.Key.Esc => {
+				if has_comp {
+					ctx.completion_items = []
+					ctx.completion_sel = 0
+					return Insert
+				}
 				ctx.buf = buffer.move_left(ctx.buf, 1, false) |> buffer.clamp_cursor(false)
 				match ctx.recording_change {
 					Option.Some(ck) => {
@@ -1709,6 +1955,22 @@ pub strict machine Editor {
 				Normal
 			},
 			Term.Key.Enter => {
+				if has_comp {
+					let idx = if ctx.completion_sel >= 0 && ctx.completion_sel < len(ctx.completion_items) { ctx.completion_sel } else { 0 }
+					let item = ctx.completion_items[idx]
+					let (start_col, _) = buffer.ident_prefix_before_cursor(ctx.buf)
+					let sp = buffer.Span {
+						start: buffer.Pos { row: ctx.buf.cursor.row, col: start_col },
+						end: ctx.buf.cursor,
+					}
+					let (after_del, _) = buffer.delete_span(ctx.buf, sp)
+					let ins = if item.insert_text != "" { item.insert_text } else { item.label }
+					ctx.buf = buffer.insert_str(after_del, ins)
+					ctx.edit_seq += 1
+					ctx.completion_items = []
+					ctx.completion_sel = 0
+					return Insert
+				}
 				ctx.buf = buffer.insert_newline(ctx.buf)
 				ctx.edit_seq += 1
 				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Newline)
@@ -1716,6 +1978,8 @@ pub strict machine Editor {
 				Insert
 			},
 			Term.Key.Backspace => {
+				ctx.completion_items = []
+				ctx.completion_sel = 0
 				ctx.buf = buffer.backspace(ctx.buf)
 				ctx.edit_seq += 1
 				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Backspace)
@@ -1723,6 +1987,10 @@ pub strict machine Editor {
 				Insert
 			},
 			Term.Key.Tab => {
+				if has_comp {
+					ctx.completion_sel = (ctx.completion_sel + 1) % len(ctx.completion_items)
+					return Insert
+				}
 				let tab_txt = if ctx.cfg.expandtab { Str.repeat(" ", ctx.cfg.tabstop) } else { "\t" }
 				ctx.buf = buffer.insert_str(ctx.buf, tab_txt)
 				ctx.edit_seq += 1
@@ -1730,28 +1998,43 @@ pub strict machine Editor {
 				Insert
 			},
 			Term.Key.Left => {
+				ctx.completion_items = []
+				ctx.completion_sel = 0
 				ctx.buf = buffer.move_left(ctx.buf, 1, true)
 				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Left)
 				Insert
 			},
 			Term.Key.Right => {
+				ctx.completion_items = []
+				ctx.completion_sel = 0
 				ctx.buf = buffer.move_right(ctx.buf, 1, true)
 				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Right)
 				Insert
 			},
 			Term.Key.Up => {
+				if has_comp {
+					let n = len(ctx.completion_items)
+					ctx.completion_sel = (ctx.completion_sel - 1 + n) % n
+					return Insert
+				}
 				ctx.buf = buffer.move_up(ctx.buf, 1, true)
 				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Up)
 				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 				Insert
 			},
 			Term.Key.Down => {
+				if has_comp {
+					ctx.completion_sel = (ctx.completion_sel + 1) % len(ctx.completion_items)
+					return Insert
+				}
 				ctx.buf = buffer.move_down(ctx.buf, 1, true)
 				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Down)
 				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 				Insert
 			},
 			Term.Key.Char(ch) => {
+				ctx.completion_items = []
+				ctx.completion_sel = 0
 				ctx.buf = buffer.insert_str(ctx.buf, ch)
 				ctx.edit_seq += 1
 				ctx.recording_steps = push(ctx.recording_steps, InsertStep.Text(ch))
@@ -1778,12 +2061,44 @@ pub strict machine Editor {
 		ctx.pending_action = ShellAction.None
 		return match ev.key {
 			Term.Key.Esc => Normal,
+			Term.Key.Enter => {
+				ctx.pending_action = ShellAction.AstExpandSelection
+				Visual(anchor)
+			},
+			Term.Key.Backspace => {
+				ctx.pending_action = ShellAction.AstShrinkSelection
+				Visual(anchor)
+			},
+			Term.Key.Left => {
+				ctx.buf = buffer.move_left(ctx.buf, 1, false)
+				Visual(anchor)
+			},
+			Term.Key.Right => {
+				ctx.buf = buffer.move_right(ctx.buf, 1, false)
+				Visual(anchor)
+			},
+			Term.Key.Down => {
+				ctx.buf = buffer.move_down(ctx.buf, 1, false)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Visual(anchor)
+			},
+			Term.Key.Up => {
+				ctx.buf = buffer.move_up(ctx.buf, 1, false)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				Visual(anchor)
+			},
 			Term.Key.Char(ch) => {
 				if ch == "v" {
 					return Normal
 				}
 				if ch == "V" {
 					return VisualLine(anchor.row)
+				}
+				if ch == "o" {
+					let old_cur = ctx.buf.cursor
+					ctx.buf = buffer.move_to(ctx.buf, anchor.row, anchor.col, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Visual(old_cur)
 				}
 				if ch == "h" {
 					ctx.buf = buffer.move_left(ctx.buf, 1, false)
@@ -1815,18 +2130,62 @@ pub strict machine Editor {
 					ctx.buf = buffer.move_word_end(ctx.buf, 1)
 					return Visual(anchor)
 				}
-				if ch == "d" || ch == "x" || ch == "c" || ch == "y" {
+				if ch == "0" {
+					ctx.buf = buffer.move_line_start(ctx.buf)
+					return Visual(anchor)
+				}
+				if ch == "^" {
+					ctx.buf = buffer.move_first_non_blank(ctx.buf)
+					return Visual(anchor)
+				}
+				if ch == "$" {
+					ctx.buf = buffer.move_line_end(ctx.buf, false)
+					return Visual(anchor)
+				}
+				if ch == "G" {
+					ctx.buf = buffer.move_bottom(ctx.buf)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return Visual(anchor)
+				}
+				if ch == ">" || ch == "<" {
+					let r0 = if anchor.row <= ctx.buf.cursor.row { anchor.row } else { ctx.buf.cursor.row }
+					let r1 = if anchor.row >= ctx.buf.cursor.row { anchor.row } else { ctx.buf.cursor.row }
+					ctx.buf = if ch == ">" {
+						buffer.indent_lines(ctx.buf, r0, r1, ctx.cfg.expandtab, ctx.cfg.tabstop)
+					} else {
+						buffer.dedent_lines(ctx.buf, r0, r1, ctx.cfg.tabstop)
+					}
+					ctx.hist = history.commit(ctx.hist, ctx.buf, if ch == ">" { "indent" } else { "dedent" })
+					ctx.edit_seq += 1
+					return Normal
+				}
+				if ch == "S" {
+					let r0 = if anchor.row <= ctx.buf.cursor.row { anchor.row } else { ctx.buf.cursor.row }
+					let r1 = if anchor.row >= ctx.buf.cursor.row { anchor.row } else { ctx.buf.cursor.row }
+					let (nb, y) = _change_line_range(ctx.buf, r0, r1)
+					ctx.buf = nb
+					ctx.register = y
+					ctx.register_linewise = true
+					ctx.yank_seq += 1
+					ctx.edit_seq += 1
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					ctx.recording_change = Option.Some(ChangeKind.ChangeLines(r1 - r0 + 1))
+					ctx.recording_steps = []
+					return Insert
+				}
+				if ch == "d" || ch == "x" || ch == "c" || ch == "s" || ch == "y" {
 					let raw = buffer.normalize_span(anchor, ctx.buf.cursor)
 					let end_line_len = len(buffer.line_at(ctx.buf, raw.end.row))
 					let end_col = if raw.end.col + 1 <= end_line_len { raw.end.col + 1 } else { end_line_len }
 					let sp = buffer.Span { start: raw.start, end: buffer.Pos { row: raw.end.row, col: end_col } }
 					let row_delta = sp.end.row - sp.start.row
 					let col_val = if row_delta == 0 { sp.end.col - sp.start.col } else { sp.end.col }
-					let op = if ch == "c" { OpKind.Change } else if ch == "y" { OpKind.Yank } else { OpKind.Delete }
+					let op = if ch == "c" || ch == "s" { OpKind.Change } else if ch == "y" { OpKind.Yank } else { OpKind.Delete }
 					let (nb, y, go_ins) = _apply_op_span(ctx.buf, op, sp)
 					ctx.buf = nb
 					ctx.register = y
 					ctx.register_linewise = false
+					ctx.yank_seq += 1
 					if ch != "y" {
 						if go_ins {
 							ctx.recording_change = Option.Some(ChangeKind.VisualChange((row_delta, col_val)))
@@ -1854,9 +2213,28 @@ pub strict machine Editor {
 		ctx.pending_action = ShellAction.None
 		return match ev.key {
 			Term.Key.Esc => Normal,
+			Term.Key.Down => {
+				ctx.buf = buffer.move_down(ctx.buf, 1, false)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				VisualLine(anchor_row)
+			},
+			Term.Key.Up => {
+				ctx.buf = buffer.move_up(ctx.buf, 1, false)
+				ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+				VisualLine(anchor_row)
+			},
 			Term.Key.Char(ch) => {
 				if ch == "V" {
 					return Normal
+				}
+				if ch == "v" {
+					return Visual(buffer.Pos { row: anchor_row, col: 0 })
+				}
+				if ch == "o" {
+					let old_row = ctx.buf.cursor.row
+					ctx.buf = buffer.move_to(ctx.buf, anchor_row, ctx.buf.cursor.col, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return VisualLine(old_row)
 				}
 				if ch == "j" {
 					ctx.buf = buffer.move_down(ctx.buf, 1, false)
@@ -1868,21 +2246,55 @@ pub strict machine Editor {
 					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 					return VisualLine(anchor_row)
 				}
-				if ch == "d" || ch == "x" || ch == "y" {
+				if ch == "G" {
+					ctx.buf = buffer.move_bottom(ctx.buf)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					return VisualLine(anchor_row)
+				}
+				if ch == ">" || ch == "<" {
 					let r0 = if anchor_row <= ctx.buf.cursor.row { anchor_row } else { ctx.buf.cursor.row }
 					let r1 = if anchor_row >= ctx.buf.cursor.row { anchor_row } else { ctx.buf.cursor.row }
-					if ch == "y" {
+					ctx.buf = if ch == ">" {
+						buffer.indent_lines(ctx.buf, r0, r1, ctx.cfg.expandtab, ctx.cfg.tabstop)
+					} else {
+						buffer.dedent_lines(ctx.buf, r0, r1, ctx.cfg.tabstop)
+					}
+					ctx.hist = history.commit(ctx.hist, ctx.buf, if ch == ">" { "indent" } else { "dedent" })
+					ctx.edit_seq += 1
+					return Normal
+				}
+				if ch == "c" || ch == "s" || ch == "S" {
+					let r0 = if anchor_row <= ctx.buf.cursor.row { anchor_row } else { ctx.buf.cursor.row }
+					let r1 = if anchor_row >= ctx.buf.cursor.row { anchor_row } else { ctx.buf.cursor.row }
+					let (nb, y) = _change_line_range(ctx.buf, r0, r1)
+					ctx.buf = nb
+					ctx.register = y
+					ctx.register_linewise = true
+					ctx.yank_seq += 1
+					ctx.edit_seq += 1
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					ctx.recording_change = Option.Some(ChangeKind.ChangeLines(r1 - r0 + 1))
+					ctx.recording_steps = []
+					return Insert
+				}
+				if ch == "d" || ch == "x" || ch == "D" || ch == "X" || ch == "y" || ch == "Y" {
+					let r0 = if anchor_row <= ctx.buf.cursor.row { anchor_row } else { ctx.buf.cursor.row }
+					let r1 = if anchor_row >= ctx.buf.cursor.row { anchor_row } else { ctx.buf.cursor.row }
+					if ch == "y" || ch == "Y" {
 						let lines = Array.slice(ctx.buf.lines, r0, r1 + 1)
 						ctx.register = Str.join(lines, "\n")
 						ctx.register_linewise = true
+						ctx.yank_seq += 1
 						ctx.status = "yanked ${r1 - r0 + 1} line(s)"
 					} else {
 						let (nb, y) = buffer.delete_lines(ctx.buf, r0, r1)
 						ctx.buf = nb
 						ctx.register = y
 						ctx.register_linewise = true
+						ctx.yank_seq += 1
 						ctx.hist = history.commit(ctx.hist, ctx.buf, "delete lines")
 						ctx.edit_seq += 1
+						ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
 						ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteLines(r1 - r0 + 1), insert_steps: [] }
 					}
 					return Normal
@@ -1904,7 +2316,10 @@ pub strict machine Editor {
 			Term.Key.Esc => Normal,
 			Term.Key.Char(ch) => {
 				if ch == "i" {
-					return TextObjectPending(op, count)
+					return TextObjectPending(op, count, false)
+				}
+				if ch == "a" {
+					return TextObjectPending(op, count, true)
 				}
 				let is_doubled = match op {
 					OpKind.Delete => ch == "d",
@@ -1920,6 +2335,7 @@ pub strict machine Editor {
 						let lines = Array.slice(ctx.buf.lines, r0, end_r + 1)
 						ctx.register = Str.join(lines, "\n")
 						ctx.register_linewise = true
+						ctx.yank_seq += 1
 						ctx.status = "yanked ${end_r - r0 + 1} line(s)"
 						return Normal
 					}
@@ -1928,23 +2344,18 @@ pub strict machine Editor {
 						ctx.buf = nb
 						ctx.register = y
 						ctx.register_linewise = true
+						ctx.yank_seq += 1
 						ctx.hist = history.commit(ctx.hist, ctx.buf, "delete line")
 						ctx.edit_seq += 1
 						ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "dd"))
 						ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteLines(count), insert_steps: [] }
 						return Normal
 					}
-					let old = buffer.line_at(ctx.buf, r0)
-					ctx.register = old
+					let (nb, y) = _change_line_range(ctx.buf, r0, r1)
+					ctx.buf = nb
+					ctx.register = y
 					ctx.register_linewise = true
-					let nl = Array.set(ctx.buf.lines, r0, "")
-					ctx.buf = buffer.Buffer {
-						..ctx.buf,
-						lines: nl,
-						cursor: buffer.Pos { row: r0, col: 0 },
-						desired_col: 0,
-						dirty: true,
-					}
+					ctx.yank_seq += 1
 					ctx.edit_seq += 1
 					ctx.recording_change = Option.Some(ChangeKind.ChangeLines(count))
 					ctx.recording_steps = []
@@ -1965,6 +2376,7 @@ pub strict machine Editor {
 						ctx.buf = nb
 						ctx.register = y
 						ctx.register_linewise = false
+						ctx.yank_seq += 1
 						if op == OpKind.Delete {
 							ctx.hist = history.commit(ctx.hist, ctx.buf, "delete motion")
 							ctx.edit_seq += 1
@@ -1993,20 +2405,29 @@ pub strict machine Editor {
 		ctx.pending_action = ShellAction.None
 		return match ev.key {
 			Term.Key.Char(ch) => {
-				match buffer.inner_object_span(ctx.buf, ch) {
+				let span_opt = if around {
+					buffer.around_object_span(ctx.buf, ch)
+				} else {
+					buffer.inner_object_span(ctx.buf, ch)
+				}
+				match span_opt {
 					Option.Some(sp) => {
 						let (nb, y, go_ins) = _apply_op_span(ctx.buf, op, sp)
 						ctx.buf = nb
 						ctx.register = y
 						ctx.register_linewise = false
+						ctx.yank_seq += 1
+						let pfx = if around { "a" } else { "i" }
 						if op == OpKind.Delete {
-							ctx.hist = history.commit(ctx.hist, ctx.buf, "delete i${ch}")
+							ctx.hist = history.commit(ctx.hist, ctx.buf, "delete ${pfx}${ch}")
 							ctx.edit_seq += 1
-							ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "di${ch}"))
-							ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteTextObj(ch), insert_steps: [] }
+							ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "d${pfx}${ch}"))
+							let ck = if around { ChangeKind.DeleteAroundObj(ch) } else { ChangeKind.DeleteTextObj(ch) }
+							ctx.last_change = RepeatRecord { kind: ck, insert_steps: [] }
 						} else if op == OpKind.Change {
 							ctx.edit_seq += 1
-							ctx.recording_change = Option.Some(ChangeKind.ChangeTextObj(ch))
+							let ck = if around { ChangeKind.ChangeAroundObj(ch) } else { ChangeKind.ChangeTextObj(ch) }
+							ctx.recording_change = Option.Some(ck)
 							ctx.recording_steps = []
 						} else {
 							ctx.status = "yanked ${len(y)} bytes"
@@ -2023,13 +2444,18 @@ pub strict machine Editor {
 	on TextObjectPending, Paste(text: str) -> Normal
 	on TextObjectPending, Mouse(m: Term.MouseEvent) -> Normal
 
-	// ==================== FIND-CHAR (f/t) & GO-PREFIX (gg, gd, gr, gv, gt, gT, g-, g+) ====================
+	// ==================== FIND-CHAR (f/t/F/T), REPLACE (r<c>), INDENT (>>/<<), VIEW (zz/zt/zb), BRACKETS (]d/]f) ====================
 
 	on FindCharPending, Key(ev: Term.KeyEvent) -> {
 		ctx.pending_action = ShellAction.None
 		match ev.key {
 			Term.Key.Char(ch) => {
-				ctx.buf = buffer.find_char_forward(ctx.buf, ch, till)
+				ctx.last_find = Option.Some((ch, till, forward))
+				ctx.buf = if forward {
+					buffer.find_char_forward(ctx.buf, ch, till)
+				} else {
+					buffer.find_char_backward(ctx.buf, ch, till)
+				}
 			},
 			_ => {},
 		}
@@ -2038,6 +2464,136 @@ pub strict machine Editor {
 
 	on FindCharPending, Paste(text: str) -> Normal
 	on FindCharPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	on ReplaceCharPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		match ev.key {
+			Term.Key.Char(ch) => {
+				ctx.buf = buffer.replace_chars(ctx.buf, count, ch)
+				ctx.hist = history.commit(ctx.hist, ctx.buf, "replace char")
+				ctx.edit_seq += 1
+				ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "r${ch}"))
+				ctx.last_change = RepeatRecord { kind: ChangeKind.ReplaceChar((count, ch)), insert_steps: [] }
+			},
+			_ => {},
+		}
+		Normal
+	}
+
+	on ReplaceCharPending, Paste(text: str) -> Normal
+	on ReplaceCharPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	on IndentPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		match ev.key {
+			Term.Key.Char(ch) if (indent && ch == ">") || (!indent && ch == "<") => {
+				let r0 = ctx.buf.cursor.row
+				ctx.buf = if indent {
+					buffer.indent_lines(ctx.buf, r0, r0 + count - 1, ctx.cfg.expandtab, ctx.cfg.tabstop)
+				} else {
+					buffer.dedent_lines(ctx.buf, r0, r0 + count - 1, ctx.cfg.tabstop)
+				}
+				ctx.hist = history.commit(ctx.hist, ctx.buf, if indent { "indent" } else { "dedent" })
+				ctx.edit_seq += 1
+				ctx.tape_pending = Option.Some((tape.TapeKind.Edit, if indent { ">>" } else { "<<" }))
+				ctx.last_change = RepeatRecord { kind: ChangeKind.IndentLines((indent, count)), insert_steps: [] }
+			},
+			_ => {},
+		}
+		Normal
+	}
+
+	on IndentPending, Paste(text: str) -> Normal
+	on IndentPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	on ViewPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		let total = buffer.line_count(ctx.buf)
+		let vh = if ctx.view_rows < 1 { 1 } else { ctx.view_rows }
+		let max_sr = if total > vh { total - vh } else { 0 }
+		match ev.key {
+			Term.Key.Char(ch) => {
+				var sr = ctx.scroll_row
+				if ch == "z" {
+					sr = ctx.buf.cursor.row - (vh / 2)
+				} else if ch == "t" {
+					sr = ctx.buf.cursor.row
+				} else if ch == "b" {
+					sr = ctx.buf.cursor.row - vh + 1
+				}
+				if sr < 0 {
+					sr = 0
+				}
+				if sr > max_sr {
+					sr = max_sr
+				}
+				ctx.scroll_row = sr
+			},
+			_ => {},
+		}
+		Normal
+	}
+
+	on ViewPending, Paste(text: str) -> Normal
+	on ViewPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	on BracketPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		match ev.key {
+			Term.Key.Char(ch) => {
+				if ch == "f" {
+					ctx.pending_action = ShellAction.JumpFunc(forward)
+					return Normal
+				}
+				if ch == "d" {
+					let n = len(ctx.diagnostics)
+					if n == 0 {
+						ctx.status = "no diagnostics in current buffer"
+						return Normal
+					}
+					let cur1 = ctx.buf.cursor.row + 1
+					var pick_idx = -1
+					if forward {
+						var i = 0
+						while i < n {
+							if ctx.diagnostics[i].line > cur1 {
+								pick_idx = i
+								break
+							}
+							i += 1
+						}
+						if pick_idx < 0 {
+							pick_idx = 0
+						}
+					} else {
+						var i = n - 1
+						while i >= 0 {
+							if ctx.diagnostics[i].line < cur1 {
+								pick_idx = i
+								break
+							}
+							i -= 1
+						}
+						if pick_idx < 0 {
+							pick_idx = n - 1
+						}
+					}
+					let d = ctx.diagnostics[pick_idx]
+					let row0 = if d.line > 0 { d.line - 1 } else { 0 }
+					ctx.buf = buffer.move_to(ctx.buf, row0, d.col, false)
+					ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+					ctx.status = "[${pick_idx + 1}/${n}] ${d.message}"
+					ctx.status_is_err = d.severity == 1
+					return Normal
+				}
+			},
+			_ => {},
+		}
+		Normal
+	}
+
+	on BracketPending, Paste(text: str) -> Normal
+	on BracketPending, Mouse(m: Term.MouseEvent) -> Normal
 
 	// ==================== MARKS (m<a-z/A-Z>, `<key>, ~<key>, '<key>, ``, ~~, '') ====================
 
@@ -2393,6 +2949,36 @@ pub strict machine Editor {
 					ctx.status = "dew help  —  j/k scroll  |  Esc or q to close"
 					return Help(0)
 				}
+				if cmd == "symbols" || cmd == "ast" {
+					ctx.pending_action = ShellAction.OpenSymbolPicker
+					return Normal
+				}
+				if cmd == "ts" {
+					ctx.pending_action = ShellAction.ShowTsStatus
+					return Normal
+				}
+				if cmd == "reindex" || cmd == "ts-index" {
+					ctx.pending_action = ShellAction.ReindexAst
+					return Normal
+				}
+				if cmd == "lsp" {
+					ctx.pending_action = ShellAction.ShowLspStatus
+					return Normal
+				}
+				if cmd == "check" || cmd == "rules" {
+					ctx.pending_action = ShellAction.RunArchRules
+					return Normal
+				}
+				if Str.starts_with(cmd, "rename ") {
+					let new_name = Str.trim(Str.substr(cmd, 7, len(cmd) - 7))
+					if new_name == "" {
+						ctx.status = "usage: :rename <new_name>"
+						ctx.status_is_err = true
+					} else {
+						ctx.pending_action = ShellAction.RenameSymbol(new_name)
+					}
+					return Normal
+				}
 				match parse_sub_cmd(cmd) {
 					Option.Some(sc) => {
 						match buffer.substitute(ctx.buf, sc.pattern, sc.replacement, sc.all_lines, sc.global_flag) {
@@ -2522,7 +3108,19 @@ pub fn make_editor(buf: buffer.Buffer, cols: i64, rows: i64) -> Editor {
 		local_marks: Map.new(),
 		global_marks: Map.new(),
 		jump_prev: Option.None,
+		yank_seq: 0,
+		last_find: Option.None,
+		completion_items: [],
+		completion_sel: 0,
+		breadcrumb: "",
 	})
+}
+
+pub fn set_breadcrumb(ed: Editor, bc: str) -> Editor {
+	return Editor {
+		state: ed.state,
+		ctx: EditorCtx { ..ed.ctx, breadcrumb: bc },
+	}
 }
 
 pub fn with_durable(ed: Editor, on: bool) -> Editor {

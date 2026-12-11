@@ -1,0 +1,241 @@
+import core.buffer
+import core.config
+import core.highlight
+import core.history
+import core.modal
+import core.oil
+import core.render
+import core.rules_parse
+import core.types
+import std.Map
+import std.Prop
+import std.Str
+import std.Test
+
+// ==================== 1. RAW BYTE FUZZ: dew.toml + SQL VALIDATOR + GLOB ====================
+
+pub fn fuzz_dew_toml(raw: str) -> bool {
+	match rules_parse.parse_dew_toml(raw) {
+		Result.Ok(rs) => {
+			for r in rs {
+				if r.name == "" {
+					return false
+				}
+				if r.sql_query != "" {
+					let _ = rules_parse.validate_readonly_sql(r.sql_query)
+				}
+				// Guard glob_match with reasonable pattern length against pathological backtracking
+				if len(r.files) <= 48 {
+					let _ = rules_parse.glob_match(r.files, "src/core/example.ts")
+				}
+			}
+		},
+		Result.Err(_) => {},
+	}
+	let _ = rules_parse.validate_readonly_sql(raw)
+	return true
+}
+
+// ==================== 2. RAW BYTE FUZZ: SYNTAX HIGHLIGHTER ====================
+
+pub fn fuzz_highlight_spans(raw: str) -> bool {
+	let spans = highlight.highlight_line(raw, true)
+	let n = len(raw)
+	var prev_end = 0
+	for sp in spans {
+		if sp.start < prev_end || sp.start >= sp.end || sp.end > n {
+			return false
+		}
+		prev_end = sp.end
+	}
+	return true
+}
+
+// ==================== 3. RAW BYTE FUZZ: OIL DIR DIFF + CONFIG :set + :s ====================
+
+pub fn fuzz_oil_diff(raw: str) -> bool {
+	let lines = Str.lines(raw)
+	let mid = len(lines) / 2
+	var orig: [str] = []
+	var edited: [str] = []
+	var i = 0
+	while i < len(lines) {
+		if i < mid {
+			orig = push(orig, lines[i])
+		} else {
+			edited = push(edited, lines[i])
+		}
+		i += 1
+	}
+	let _ = oil.diff_dir_buffer(orig, edited)
+	let _ = config.apply_set(config.default_config(), raw)
+	let _ = modal.parse_sub_cmd(raw)
+	return true
+}
+
+// ==================== 4. RAW BYTE FUZZ: MODAL EDITOR + RENDERER ====================
+
+pub fn fuzz_editor_keys(raw: str) -> bool {
+	let b = buffer.from_text("fuzz.taza", "fn f(a: i64) -> i64 {\n\treturn a + 1\n}\n")
+	var ed = modal.make_editor(b, 60, 16)
+	// Cap length so libFuzzer explores deep state transitions rapidly
+	let slice = if len(raw) > 64 { Str.substr(raw, 0, 64) } else { raw }
+	match modal.replay_keys(ed, slice) {
+		Result.Ok(next) => {
+			ed = next
+		},
+		Result.Err(_) => {},
+	}
+	let n = len(ed.ctx.buf.lines)
+	if n < 1 {
+		return false
+	}
+	if ed.ctx.buf.cursor.row < 0 || ed.ctx.buf.cursor.row >= n {
+		return false
+	}
+	let llen = len(ed.ctx.buf.lines[ed.ctx.buf.cursor.row])
+	if ed.ctx.buf.cursor.col < 0 || ed.ctx.buf.cursor.col > llen {
+		return false
+	}
+	let fr = render.render_editor(ed, 60, 16, Map.new())
+	return fr.cols == 60 && fr.rows == 16
+}
+
+// ==================== 5. STRUCTURED MBT FUZZ: BUFFER EDITING ====================
+
+enum FuzzBufOp {
+	Ins(str),
+	Nl,
+	Bs,
+	DelChar,
+	DelLine,
+	Join,
+	Left,
+	Right,
+	Up,
+	Down,
+	WordNext,
+	WordPrev,
+}
+
+fn _fuzz_buf_model() -> Prop.Model<i64, buffer.Buffer, FuzzBufOp> {
+	return Prop.Model {
+		init: || (0, buffer.from_text("fb.taza", "alpha beta\ngamma delta\n")),
+		gen_cmd: |_| Prop.one_of([
+			Prop.map(Prop.str_ascii(1, 5), |s| FuzzBufOp.Ins(s)),
+			Prop.just(FuzzBufOp.Nl),
+			Prop.just(FuzzBufOp.Bs),
+			Prop.just(FuzzBufOp.DelChar),
+			Prop.just(FuzzBufOp.DelLine),
+			Prop.just(FuzzBufOp.Join),
+			Prop.just(FuzzBufOp.Left),
+			Prop.just(FuzzBufOp.Right),
+			Prop.just(FuzzBufOp.Up),
+			Prop.just(FuzzBufOp.Down),
+			Prop.just(FuzzBufOp.WordNext),
+			Prop.just(FuzzBufOp.WordPrev),
+		]),
+		precond: |_, _| true,
+		step_model: |n, _| n + 1,
+		step_sut: |buf, op| match op {
+			FuzzBufOp.Ins(s) => buffer.insert_str(buf, s),
+			FuzzBufOp.Nl => buffer.insert_newline(buf),
+			FuzzBufOp.Bs => buffer.backspace(buf),
+			FuzzBufOp.DelChar => buffer.delete_char_at_cursor(buf).0,
+			FuzzBufOp.DelLine => buffer.delete_lines(buf, buf.cursor.row, buf.cursor.row).0,
+			FuzzBufOp.Join => buffer.join_line_below(buf),
+			FuzzBufOp.Left => buffer.move_left(buf, 1, true),
+			FuzzBufOp.Right => buffer.move_right(buf, 1, true),
+			FuzzBufOp.Up => buffer.move_up(buf, 1, true),
+			FuzzBufOp.Down => buffer.move_down(buf, 1, true),
+			FuzzBufOp.WordNext => buffer.move_word_next(buf, 1),
+			FuzzBufOp.WordPrev => buffer.move_word_prev(buf, 1),
+		},
+		check: |_, s, _| {
+			let n = len(s.lines)
+			if n < 1 || s.cursor.row < 0 || s.cursor.row >= n {
+				return Prop.Verdict.Fail("invalid row")
+			}
+			let llen = len(s.lines[s.cursor.row])
+			if s.cursor.col < 0 || s.cursor.col > llen {
+				return Prop.Verdict.Fail("invalid col")
+			}
+			if buffer.from_text(s.path, buffer.to_text(s)).lines != s.lines {
+				return Prop.Verdict.Fail("round-trip mismatch")
+			}
+			Prop.Verdict.Pass
+		},
+	}
+}
+
+pub fn fuzz_buffer_model(tape: Prop.Tape) -> Prop.Verdict {
+	return Prop.fuzz_model(_fuzz_buf_model(), tape, 30)
+}
+
+// ==================== 6. STRUCTURED MBT FUZZ: COW BRANCHING UNDO TREE ====================
+
+enum FuzzHistOp {
+	Commit(str),
+	Undo,
+	Redo,
+	Switch(i64),
+}
+
+fn _fuzz_hist_model() -> Prop.Model<i64, history.History, FuzzHistOp> {
+	return Prop.Model {
+		init: || (1, history.init(buffer.from_text("fh.taza", "init\n"))),
+		gen_cmd: |_| Prop.one_of([
+			Prop.map(Prop.str_lower(1, 6), |s| FuzzHistOp.Commit(s)),
+			Prop.just(FuzzHistOp.Undo),
+			Prop.just(FuzzHistOp.Redo),
+			Prop.map(Prop.one_of_vals([1, -1]), |d| FuzzHistOp.Switch(d)),
+		]),
+		precond: |_, _| true,
+		step_model: |n, _| n + 1,
+		step_sut: |h, op| match op {
+			FuzzHistOp.Commit(s) => history.commit(h, buffer.from_text("fh.taza", s + "\n"), "f"),
+			FuzzHistOp.Undo => match history.undo(h) {
+				Option.Some(r) => r.0,
+				Option.None => h,
+			},
+			FuzzHistOp.Redo => match history.redo(h) {
+				Option.Some(r) => r.0,
+				Option.None => h,
+			},
+			FuzzHistOp.Switch(d) => match history.switch_branch(h, d) {
+				Option.Some(r) => r.0,
+				Option.None => h,
+			},
+		},
+		check: |_, h, _| {
+			let rows = history.flatten_tree(h)
+			if len(rows) < 1 {
+				return Prop.Verdict.Fail("empty undo tree")
+			}
+			match history.node_buffer(h, h.current) {
+				Option.Some(_) => Prop.Verdict.Pass,
+				Option.None => Prop.Verdict.Fail("dangling current node ${h.current}"),
+			}
+		},
+	}
+}
+
+pub fn fuzz_history_model(tape: Prop.Tape) -> Prop.Verdict {
+	return Prop.fuzz_model(_fuzz_hist_model(), tape, 30)
+}
+
+// Smoke test so `taza test` always compiles and validates all fuzz targets against bitrot!
+fn test_fuzz_targets_smoke!() -> void {
+	Test.assert_true!(fuzz_dew_toml("[[rule]]\nname=\"a\"\nsql=\"\"\"SELECT 1\"\"\"\n"), "fuzz_dew_toml smoke")
+	Test.assert_true!(fuzz_highlight_spans("fn main!() { return \"hi\" } // ok"), "fuzz_highlight_spans smoke")
+	Test.assert_true!(fuzz_oil_diff("a/\nb.taza\na/\nc.taza\n"), "fuzz_oil_diff smoke")
+	Test.assert_true!(fuzz_editor_keys("ixyz\x1buj:set syntax!\r"), "fuzz_editor_keys smoke")
+	match fuzz_buffer_model(Prop.tape_from_bytes("abcdefghijkl")) {
+		Prop.Verdict.Fail(msg) => Test.fail!("fuzz_buffer_model failed: ${msg}"),
+		_ => {},
+	}
+	match fuzz_history_model(Prop.tape_from_bytes("abcdefghijkl")) {
+		Prop.Verdict.Fail(msg) => Test.fail!("fuzz_history_model failed: ${msg}"),
+		_ => {},
+	}
+}

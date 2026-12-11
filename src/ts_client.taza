@@ -1,0 +1,587 @@
+import ast_db
+import async_jobs
+import core.highlight
+import core.oil
+import core.types
+import std.Fs
+import std.Json
+import std.Map
+import std.Os
+import std.Str
+import std.Sync
+import std.Test
+
+pub struct TsClient {
+	bin_path: str,
+	root_dir: str,
+	proc: Os.Proc,
+	mu: Sync.Mutex,
+	next_id: Cell<i64>,
+	alive: Cell<bool>,
+	lib_path: Cell<str>,
+	parsers: Cell<[str]>,
+	parser_dirs: Cell<[str]>,
+}
+
+pub fn detect_ts_language(path: str) -> str {
+	if Str.ends_with(path, ".c") || Str.ends_with(path, ".h") {
+		return "c"
+	}
+	if Str.ends_with(path, ".cpp") || Str.ends_with(path, ".cc") || Str.ends_with(path, ".cxx") || Str.ends_with(path, ".hpp") {
+		return "cpp"
+	}
+	if Str.ends_with(path, ".lua") {
+		return "lua"
+	}
+	if Str.ends_with(path, ".py") || Str.ends_with(path, ".pyi") {
+		return "python"
+	}
+	if Str.ends_with(path, ".rs") {
+		return "rust"
+	}
+	if Str.ends_with(path, ".go") {
+		return "go"
+	}
+	if Str.ends_with(path, ".ts") || Str.ends_with(path, ".mts") || Str.ends_with(path, ".cts") {
+		return "typescript"
+	}
+	if Str.ends_with(path, ".tsx") {
+		return "tsx"
+	}
+	if Str.ends_with(path, ".js") || Str.ends_with(path, ".jsx") || Str.ends_with(path, ".mjs") || Str.ends_with(path, ".cjs") {
+		return "javascript"
+	}
+	if Str.ends_with(path, ".zig") {
+		return "zig"
+	}
+	if Str.ends_with(path, ".odin") {
+		return "odin"
+	}
+	if Str.ends_with(path, ".sh") || Str.ends_with(path, ".bash") || Str.ends_with(path, ".zsh") {
+		return "bash"
+	}
+	if Str.ends_with(path, ".java") {
+		return "java"
+	}
+	if Str.ends_with(path, ".groovy") || Str.ends_with(path, ".gradle") {
+		return "groovy"
+	}
+	if Str.ends_with(path, ".clj") || Str.ends_with(path, ".cljs") || Str.ends_with(path, ".cljc") || Str.ends_with(path, ".edn") {
+		return "clojure"
+	}
+	if Str.ends_with(path, ".json") {
+		return "json"
+	}
+	if Str.ends_with(path, ".toml") {
+		return "toml"
+	}
+	if Str.ends_with(path, ".yaml") || Str.ends_with(path, ".yml") {
+		return "yaml"
+	}
+	if Str.ends_with(path, ".vim") {
+		return "vim"
+	}
+	if Str.ends_with(path, ".scm") {
+		return "query"
+	}
+	if Str.ends_with(path, ".html") {
+		return "html"
+	}
+	if Str.ends_with(path, ".css") {
+		return "css"
+	}
+	if Str.ends_with(path, ".sql") {
+		return "sql"
+	}
+	if Str.ends_with(path, ".md") {
+		return "markdown"
+	}
+	if Str.ends_with(path, ".taza") {
+		return "taza"
+	}
+	return ""
+}
+
+fn _parent_dir(p: str) -> str {
+	let n = len(p)
+	var i = n - 1
+	while i > 0 && Str.byte_at(p, i) == 47 {
+		i -= 1
+	}
+	while i > 0 && Str.byte_at(p, i) != 47 {
+		i -= 1
+	}
+	if i <= 0 {
+		return if Str.starts_with(p, "/") { "/" } else { "" }
+	}
+	return Str.substr(p, 0, i)
+}
+
+// Discover the dew-ts sidecar binary:
+// 1. $DEW_TS_BIN
+// 2. Sibling of the running `dew` executable
+// 3. ./dew-ts in current working directory
+// 4. PATH (`dew-ts`)
+// 5. ~/.local/share/dew/bin/dew-ts
+pub fn find_sidecar_bin!() -> Option<str> {
+	let env_bin = Str.trim(Os.env!("DEW_TS_BIN"))
+	if env_bin != "" && Fs.is_file!(env_bin) {
+		return Option.Some(env_bin)
+	}
+	let argv = Os.args!()
+	if len(argv) > 0 && Str.contains(argv[0], "/") {
+		let dir = _parent_dir(argv[0])
+		if dir != "" {
+			let sib = "${dir}/dew-ts"
+			if Fs.is_file!(sib) {
+				return Option.Some(sib)
+			}
+		}
+	}
+	let cwd_bin = "${oil.strip_trailing_slash(Os.cwd!())}/dew-ts"
+	if Fs.is_file!(cwd_bin) {
+		return Option.Some(cwd_bin)
+	}
+	match Os.which!("dew-ts") {
+		Option.Some(p) => return Option.Some(p),
+		Option.None => {},
+	}
+	match Os.home_dir!() {
+		Option.Some(home) => {
+			let hbin = "${oil.strip_trailing_slash(home)}/.local/share/dew/bin/dew-ts"
+			if Fs.is_file!(hbin) {
+				return Option.Some(hbin)
+			}
+		},
+		Option.None => {},
+	}
+	return Option.None
+}
+
+fn _rpc!(client: TsClient, build_req: fn(i64) -> str) -> Option<Json.Value> {
+	if !cell_get!(client.alive) {
+		return Option.None
+	}
+	return Sync.with_mutex!(client.mu, || {
+		if !cell_get!(client.alive) {
+			return Option.None
+		}
+		let id = cell_get!(client.next_id)
+		cell_set!(client.next_id, id + 1)
+		let payload = build_req(id) + "\n"
+		match Os.proc_write!(client.proc, payload) {
+			Result.Ok(_) => {},
+			Result.Err(_) => {
+				cell_set!(client.alive, false)
+				return Option.None
+			},
+		}
+		match Os.proc_read_line!(client.proc) {
+			Result.Ok(opt) => match opt {
+				Option.Some(line) => match Json.parse(line) {
+					Result.Ok(doc) => Option.Some(doc),
+					Result.Err(_) => Option.None,
+				},
+				Option.None => {
+					cell_set!(client.alive, false)
+					Option.None
+				},
+			},
+			Result.Err(_) => {
+				cell_set!(client.alive, false)
+				Option.None
+			},
+		}
+	})
+}
+
+pub fn start!(root_dir: str) -> Option<TsClient> {
+	let bin = match find_sidecar_bin!() {
+		Option.Some(p) => p,
+		Option.None => return Option.None,
+	}
+	let proc = match Os.spawn_proc!(bin, []) {
+		Result.Ok(p) => p,
+		Result.Err(_) => return Option.None,
+	}
+	let empty_s: [str] = []
+	let empty_d: [str] = []
+	let client = TsClient {
+		bin_path: bin,
+		root_dir: oil.strip_trailing_slash(root_dir),
+		proc: proc,
+		mu: Sync.mutex_new!(),
+		next_id: cell_new!(1),
+		alive: cell_new!(true),
+		lib_path: cell_new!(""),
+		parsers: cell_new!(empty_s),
+		parser_dirs: cell_new!(empty_d),
+	}
+
+	// Probe status & discover Neovim + dew grammars immediately
+	match _rpc!(client, |id| {
+		Json.object([
+			Json.entry("id", Json.encode_i64(id)),
+			Json.entry("op", Json.encode_str("status")),
+		])
+	}) {
+		Option.Some(doc) => {
+			if !Json.bool_or(doc, "ok", false) {
+				shutdown!(Option.Some(client))
+				return Option.None
+			}
+			cell_set!(client.lib_path, Json.str_or(doc, "lib", ""))
+			var ps: [str] = []
+			for it in Json.array_items(Json.get(doc, "parsers")) {
+				let s = Json.as_str(it)
+				if s != "" {
+					ps = push(ps, s)
+				}
+			}
+			cell_set!(client.parsers, ps)
+			var ds: [str] = []
+			for it in Json.array_items(Json.get(doc, "parser_dirs")) {
+				let s = Json.as_str(it)
+				if s != "" {
+					ds = push(ds, s)
+				}
+			}
+			cell_set!(client.parser_dirs, ds)
+			return Option.Some(client)
+		},
+		Option.None => {
+			shutdown!(Option.Some(client))
+			return Option.None
+		},
+	}
+}
+
+pub fn has_parser!(client: TsClient, lang: str) -> bool {
+	if lang == "" {
+		return false
+	}
+	for p in cell_get!(client.parsers) {
+		if p == lang {
+			return true
+		}
+	}
+	return false
+}
+
+fn _decode_ast(doc: Json.Value) -> [ast_db.AstNode] {
+	var nodes: [ast_db.AstNode] = []
+	for it in Json.array_items(Json.get(doc, "ast")) {
+		nodes = push(nodes, ast_db.AstNode {
+			local_id: Json.i64_or(it, "id", 0),
+			parent_id: Json.i64_or(it, "parent", 0),
+			kind: Json.str_or(it, "kind", ""),
+			name: Json.str_or(it, "name", ""),
+			start_line: Json.i64_or(it, "sl", 1),
+			start_col: Json.i64_or(it, "sc", 0),
+			end_line: Json.i64_or(it, "el", 1),
+			end_col: Json.i64_or(it, "ec", 0),
+			is_decl: Json.i64_or(it, "decl", 0),
+			is_ref: Json.i64_or(it, "ref", 0),
+		})
+	}
+	return nodes
+}
+
+fn _decode_highlights(doc: Json.Value) -> Map<i64, [highlight.TokenSpan]> {
+	var hl: Map<i64, [highlight.TokenSpan]> = Map.new()
+	for it in Json.array_items(Json.get(doc, "highlights")) {
+		let ln = Json.i64_or(it, "l", -1)
+		let s = Json.i64_or(it, "s", 0)
+		let e = Json.i64_or(it, "e", 0)
+		let cat = Json.str_or(it, "k", "")
+		if ln >= 0 && e > s && cat != "" {
+			let sp = highlight.TokenSpan {
+				start: s,
+				end: e,
+				style: highlight.style_for_category(cat),
+			}
+			let cur = match Map.get(hl, ln) {
+				Option.Some(arr) => arr,
+				Option.None => [],
+			}
+			hl = Map.set(hl, ln, push(cur, sp))
+		}
+	}
+	return hl
+}
+
+// Parse in-memory buffer via dew-ts, persist AST into .dew/index.db, and return per-line highlight spans + node count.
+pub fn parse_and_index!(
+	client: TsClient,
+	file_path: str,
+	text: str,
+	want_highlights: bool,
+) -> (Map<i64, [highlight.TokenSpan]>, i64) {
+	let empty_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
+	let lang = detect_ts_language(file_path)
+	if lang == "" || !has_parser!(client, lang) {
+		return (empty_hl, 0)
+	}
+	let doc = match _rpc!(client, |id| {
+		Json.object([
+			Json.entry("id", Json.encode_i64(id)),
+			Json.entry("op", Json.encode_str("parse")),
+			Json.entry("path", Json.encode_str(file_path)),
+			Json.entry("lang", Json.encode_str(lang)),
+			Json.entry("text", Json.encode_str(text)),
+			Json.entry("want_ast", Json.encode_bool(true)),
+			Json.entry("want_highlights", Json.encode_bool(want_highlights)),
+		])
+	}) {
+		Option.Some(v) => v,
+		Option.None => return (empty_hl, 0),
+	}
+	if !Json.bool_or(doc, "ok", false) {
+		return (empty_hl, 0)
+	}
+	let nodes = _decode_ast(doc)
+	let rel = ast_db.rel_to_root(file_path, client.root_dir)
+	let has_err = Json.bool_or(doc, "has_error", false)
+	let _ = ast_db.upsert_file_ast!(client.root_dir, rel, lang, 0, len(text), has_err, nodes)
+	let hl = if want_highlights { _decode_highlights(doc) } else { empty_hl }
+	return (hl, len(nodes))
+}
+
+// Background worker: parse active buffer for Tree-sitter syntax highlighting & live AST index update.
+pub fn spawn_parse_buffer!(client: TsClient, file_path: str, text: str, bus: async_jobs.BgBus) -> void {
+	let lang = detect_ts_language(file_path)
+	if lang == "" || !has_parser!(client, lang) {
+		return
+	}
+	let _t = spawn || {
+		let (hl, _) = parse_and_index!(client, file_path, text, true)
+		if len(hl) > 0 {
+			async_jobs.bus_push!(bus, async_jobs.BgEvent.TsHighlights((file_path, hl)))
+		}
+	}
+}
+
+fn _skip_dir(name: str) -> bool {
+	return name == ".git" || name == ".taza" || name == ".dew" || name == "node_modules" || name == "target" || name == ".cache" || name == "__pycache__" || name == "dist" || name == "build"
+}
+
+fn _walk_source_files!(root: str, rel_prefix: str, acc: [str], limit: i64) -> [str] {
+	if len(acc) >= limit {
+		return acc
+	}
+	let full = if rel_prefix == "" { root } else { "${root}/${rel_prefix}" }
+	let entries = match Fs.read_dir!(full) {
+		Result.Ok(es) => es,
+		Result.Err(_) => return acc,
+	}
+	var out = acc
+	for name in entries {
+		if len(out) >= limit {
+			break
+		}
+		let rel = if rel_prefix == "" { name } else { "${rel_prefix}/${name}" }
+		let child_full = "${root}/${rel}"
+		if Fs.is_dir!(child_full) {
+			if !_skip_dir(name) {
+				out = _walk_source_files!(root, rel, out, limit)
+			}
+		} else if Fs.is_file!(child_full) {
+			out = push(out, rel)
+		}
+	}
+	return out
+}
+
+// Synchronously walk workspace and index supported source files into .dew/index.db via dew-ts.
+// Returns (indexed_files, total_nodes_written).
+pub fn index_workspace_sync!(client: TsClient, force: bool) -> (i64, i64) {
+	let root = client.root_dir
+	let rels = _walk_source_files!(root, "", [], 1200)
+	var indexed_files = 0
+	var total_nodes = 0
+	for rel in rels {
+		let lang = detect_ts_language(rel)
+		if lang == "" || lang == "taza" || !has_parser!(client, lang) {
+			continue
+		}
+		let full = "${root}/${rel}"
+		let sz = match Fs.size!(full) {
+			Result.Ok(n) => n,
+			Result.Err(_) => continue,
+		}
+		if sz > 524288 {
+			continue
+		}
+		if !force && !ast_db.file_needs_reindex!(root, rel, sz) {
+			continue
+		}
+		let doc = match _rpc!(client, |id| {
+			Json.object([
+				Json.entry("id", Json.encode_i64(id)),
+				Json.entry("op", Json.encode_str("parse")),
+				Json.entry("path", Json.encode_str(full)),
+				Json.entry("lang", Json.encode_str(lang)),
+				Json.entry("want_ast", Json.encode_bool(true)),
+				Json.entry("want_highlights", Json.encode_bool(false)),
+			])
+		}) {
+			Option.Some(v) => v,
+			Option.None => continue,
+		}
+		if !Json.bool_or(doc, "ok", false) {
+			continue
+		}
+		let nodes = _decode_ast(doc)
+		let mtime = Json.i64_or(doc, "mtime", 0)
+		let has_err = Json.bool_or(doc, "has_error", false)
+		match ast_db.upsert_file_ast!(root, rel, lang, mtime, sz, has_err, nodes) {
+			Result.Ok(n) => {
+				indexed_files += 1
+				total_nodes += n
+			},
+			Result.Err(_) => {},
+		}
+	}
+	return (indexed_files, total_nodes)
+}
+
+// Background worker: walk workspace and index all supported source files into .dew/index.db via dew-ts.
+pub fn spawn_index_workspace!(client: TsClient, bus: async_jobs.BgBus, force: bool) -> void {
+	let _t = spawn || {
+		let root = client.root_dir
+		let (indexed_files, total_nodes) = index_workspace_sync!(client, force)
+		if indexed_files > 0 {
+			async_jobs.bus_push!(bus, async_jobs.BgEvent.TsStatus("TS indexed ${indexed_files} file(s) (${total_nodes} AST nodes) → .dew/index.db"))
+		} else if force {
+			let st = ast_db.stats!(root)
+			async_jobs.bus_push!(bus, async_jobs.BgEvent.TsStatus("TS index up to date: ${st.0} file(s), ${st.1} AST nodes"))
+		}
+	}
+}
+
+// Query dew-ts for the ancestor AST node chain at (row0, col0), ordered from root -> leaf.
+pub fn query_node_at!(client: TsClient, file_path: str, text: str, row0: i64, col0: i64) -> [types.AstRange] {
+	var out: [types.AstRange] = []
+	let lang = detect_ts_language(file_path)
+	if lang == "" || !has_parser!(client, lang) {
+		return out
+	}
+	let doc = match _rpc!(client, |id| {
+		Json.object([
+			Json.entry("id", Json.encode_i64(id)),
+			Json.entry("op", Json.encode_str("node_at")),
+			Json.entry("path", Json.encode_str(file_path)),
+			Json.entry("lang", Json.encode_str(lang)),
+			Json.entry("line", Json.encode_i64(row0 + 1)),
+			Json.entry("col", Json.encode_i64(col0)),
+			Json.entry("text", Json.encode_str(text)),
+		])
+	}) {
+		Option.Some(v) => v,
+		Option.None => return out,
+	}
+	if !Json.bool_or(doc, "ok", false) {
+		return out
+	}
+	for it in Json.array_items(Json.get(doc, "chain")) {
+		out = push(out, types.AstRange {
+			kind: Json.str_or(it, "kind", ""),
+			name: Json.str_or(it, "name", ""),
+			start_line: Json.i64_or(it, "sl", 1),
+			start_col: Json.i64_or(it, "sc", 0),
+			end_line: Json.i64_or(it, "el", 1),
+			end_col: Json.i64_or(it, "ec", 0),
+		})
+	}
+	return out
+}
+
+pub fn status_summary!(client_opt: Option<TsClient>, root_dir: str) -> str {
+	let st = ast_db.stats!(root_dir)
+	return match client_opt {
+		Option.Some(c) => {
+			let ps = cell_get!(c.parsers)
+			let pstr = if len(ps) > 0 { Str.join(ps, ",") } else { "none" }
+			"TS ready (${cell_get!(c.lib_path)}) | parsers: [${pstr}] | .dew/index.db: ${st.0} files, ${st.1} nodes"
+		},
+		Option.None => "TS sidecar inactive (build sidecar/dew-ts.c -> ./dew-ts) | .dew/index.db: ${st.0} files, ${st.1} nodes",
+	}
+}
+
+pub fn shutdown!(client_opt: Option<TsClient>) -> void {
+	match client_opt {
+		Option.Some(c) => {
+			if cell_get!(c.alive) {
+				let _ = _rpc!(c, |id| {
+					Json.object([
+						Json.entry("id", Json.encode_i64(id)),
+						Json.entry("op", Json.encode_str("shutdown")),
+					])
+				})
+				cell_set!(c.alive, false)
+			}
+			Os.proc_close_stdin!(c.proc)
+			Os.proc_kill!(c.proc)
+		},
+		Option.None => {},
+	}
+}
+
+fn test_ts_sidecar_end_to_end!() -> void {
+	// Skip cleanly if ./dew-ts hasn't been compiled yet
+	match find_sidecar_bin!() {
+		Option.None => return,
+		Option.Some(_) => {},
+	}
+	let tmp = match Fs.temp_dir!("dew-ts-e2e-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+	let client = match start!(tmp) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	defer {
+		shutdown!(Option.Some(client))
+	}
+	// If Neovim bundled c.so parser is available on this host, verify real parsing + SQLite AST persistence!
+	if has_parser!(client, "c") {
+		let sample_c = "struct Vec2 { int x; int y; };\nint dot(struct Vec2 a, struct Vec2 b) {\n    return a.x * b.x + a.y * b.y;\n}\nint main(void) { struct Vec2 v = {1, 2}; return dot(v, v); }\n"
+		let c_path = "${tmp}/vec.c"
+		let _ = Fs.write_file!(c_path, sample_c)
+		let (hl, n_nodes) = parse_and_index!(client, c_path, sample_c, true)
+		Test.assert_true!(n_nodes > 10, "expected real Tree-sitter C AST nodes to be indexed")
+		Test.assert_true!(len(hl) >= 3, "expected multi-line Tree-sitter highlight spans")
+
+		match ast_db.lookup_definition!(tmp, "dot") {
+			Option.Some(loc) => Test.assert_eq_i64!(loc.line, 2, "dot function defined on line 2"),
+			Option.None => Test.fail!("expected AST definition for 'dot' in .dew/index.db"),
+		}
+		match ast_db.lookup_definition!(tmp, "Vec2") {
+			Option.Some(loc) => Test.assert_eq_i64!(loc.line, 1, "Vec2 struct defined on line 1"),
+			Option.None => Test.fail!("expected AST definition for 'Vec2' in .dew/index.db"),
+		}
+		let refs = ast_db.lookup_references!(tmp, "dot")
+		Test.assert_true!(len(refs) >= 2, "expected def + call reference for 'dot'")
+
+		// Verify Pillar 2 & 3 AST queries: node_at chain, breadcrumb, ]f/[f decl jump, completion & AST rename!
+		let chain = query_node_at!(client, c_path, sample_c, 2, 11)
+		Test.assert_true!(len(chain) >= 3, "expected root -> fn -> return -> expr AST chain")
+		let bc = ast_db.lookup_breadcrumb!(tmp, c_path, 3)
+		Test.assert_contains!(bc, "dot", "breadcrumb inside dot() should mention dot")
+		match ast_db.lookup_next_decl!(tmp, c_path, 1, true) {
+			Option.Some(nxt) => Test.assert_eq_i64!(nxt.0, 2, "]f from line 1 jumps to dot on line 2"),
+			Option.None => Test.fail!("expected next decl after line 1"),
+		}
+		let comps = ast_db.lookup_completion_symbols!(tmp, "do")
+		Test.assert_true!(len(comps) >= 1 && comps[0].label == "dot", "AST completion finds 'dot'")
+		let ren_edits = ast_db.lookup_file_ident_edits!(tmp, c_path, "dot", "dot_prod")
+		Test.assert_true!(len(ren_edits) >= 2, "AST rename finds def + call occurrences of 'dot'")
+	}
+}

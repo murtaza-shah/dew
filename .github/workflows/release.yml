@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.13)'
+        description: 'Release tag (e.g. v0.0.14)'
         required: true
-        default: 'v0.0.13'
+        default: 'v0.0.14'
 
 permissions: {}
 
 env:
   TAZA_REPO: murtaza-shah/taza
-  TAZA_RELEASE: v0.0.2
+  TAZA_RELEASE: v0.0.3
 
 jobs:
   build:
@@ -28,13 +28,13 @@ jobs:
         include:
           - os: macos-latest
             target: macos-arm64
-            taza_sha256: e066ea78c40e9071a541040338370d44808b8352331348015dfaa434b5201ded
+            taza_sha256: 69d651e2eea9f5abe3e677247c64a7c4bb361c4b1b48350a4b7b653c9ed8c148
           - os: ubuntu-latest
             target: linux-amd64
-            taza_sha256: ee5e10572dba3cb2195a3fa9e71a81b4786132a1076b26741db11abfd8997c46
+            taza_sha256: 6ebccc8ce057136ae734a70fe4113d556c387f57be521d32d31e6d3936596451
           - os: ubuntu-24.04-arm
             target: linux-arm64
-            taza_sha256: f1d5a05f19111195588eb691a38154fa505f8f9b0d05fde8e578b0cc4ea76647
+            taza_sha256: 921fb128277ec0fec090df9267a20aec1f2a9a4979529e7b266d86f9350c96ed
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
 
@@ -78,20 +78,26 @@ jobs:
           taza check
           taza test
 
-      - name: Build optimized dew binary
+      - name: Build optimized dew binary & Tree-sitter sidecar
         run: |
           mkdir -p dist
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cc -O2 -Wall -Wextra sidecar/dew-ts.c -ldl -o dist/dew-ts
+          else
+            cc -O2 -Wall -Wextra sidecar/dew-ts.c -o dist/dew-ts
+          fi
+          ./dist/dew-ts --version
           taza build --release -o dist/dew
           ./dist/dew --version
           ./dist/dew --help
 
-      - name: Package release archives (dew + taza toolchain)
+      - name: Package release archives (dew + dew-ts + taza toolchain)
         env:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
           archive="dist/dew-${RELEASE_TAG}-${TARGET}.tar.gz"
-          tar -czf "$archive" -C dist dew
+          tar -czf "$archive" -C dist dew dew-ts
           cp "/tmp/taza-${TAZA_RELEASE}-${TARGET}.tar.gz" dist/
           ls -lh dist/*.tar.gz
 
@@ -131,22 +137,22 @@ jobs:
           cat > /tmp/release_notes.md <<EOF
           ## dew ${RELEASE_TAG}
 
-          A fast, crisp modal terminal text editor written in Taza with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), oil.nvim-style directory editing (\`dew <dir>\` / \`-\`), async fuzzy finder & grep, native \`.taza/taza.db\` intelligence, and multi-language LSP support.
+          A fast, crisp modal terminal text editor written in Taza (${TAZA_RELEASE}) with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), oil.nvim-style directory editing (\`dew <dir>\` / \`-\`), async fuzzy finder & grep, native \`.taza/taza.db\` intelligence, multi-language LSP (auto-discovering Neovim Mason servers, completion, and workspace rename), and a zero-dependency Tree-sitter sidecar (\`dew-ts\`, auto-discovering Neovim grammars) backing \`.dew/index.db\` SQLite ASTs, \`dew.toml [[rule]]\` architecture checks (\`dew check\`), AST breadcrumbs/expand-selection, and OSC-52 clipboard sync.
 
-          ### Install \`dew\` (macOS Apple Silicon)
+          ### Install \`dew\` + \`dew-ts\` (macOS Apple Silicon)
 
           \`\`\`sh
           curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-macos-arm64.tar.gz" | tar -xz
-          sudo mv dew /usr/local/bin/dew
+          sudo mv dew dew-ts /usr/local/bin/
           dew --help
           \`\`\`
 
-          ### Install \`dew\` (Linux)
+          ### Install \`dew\` + \`dew-ts\` (Linux)
 
           \`\`\`sh
           # Replace linux-amd64 with linux-arm64 on ARM
           curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-linux-amd64.tar.gz" | tar -xz
-          sudo mv dew /usr/local/bin/dew
+          sudo mv dew dew-ts /usr/local/bin/
           dew --help
           \`\`\`
 

@@ -1,0 +1,386 @@
+import std.Conv
+import std.Str
+
+// Declarative (Tier 1) and read-only SQL (Tier 2) architecture rule parsed from dew.toml [[rule]] blocks.
+pub struct ArchRule {
+	name: str,
+	files: str,
+	except: str,
+	severity: i64,
+	forbid_import: str,
+	forbid_call: str,
+	forbid_kind: str,
+	max_fn_lines: i64,
+	sql_query: str,
+	message: str,
+}
+
+pub fn empty_rule() -> ArchRule {
+	return ArchRule {
+		name: "",
+		files: "**",
+		except: "",
+		severity: 1,
+		forbid_import: "",
+		forbid_call: "",
+		forbid_kind: "",
+		max_fn_lines: 0,
+		sql_query: "",
+		message: "",
+	}
+}
+
+fn _strip_inline_comment(raw: str) -> str {
+	var in_dq = false
+	var in_sq = false
+	var esc = false
+	let n = len(raw)
+	var i = 0
+	while i < n {
+		let b = Str.byte_at(raw, i)
+		if esc {
+			esc = false
+			i += 1
+			continue
+		}
+		if b == 92 && in_dq {
+			esc = true
+			i += 1
+			continue
+		}
+		if b == 34 && !in_sq {
+			in_dq = !in_dq
+		} else if b == 39 && !in_dq {
+			in_sq = !in_sq
+		} else if b == 35 && !in_dq && !in_sq {
+			return Str.trim(Str.substr(raw, 0, i))
+		}
+		i += 1
+	}
+	return Str.trim(raw)
+}
+
+fn _unquote_basic(s: str) -> str {
+	let n = len(s)
+	if n >= 2 && Str.starts_with(s, "\"") && Str.ends_with(s, "\"") {
+		let inner = Str.substr(s, 1, n - 2)
+		var out = Str.replace(inner, "\\n", "\n")
+		out = Str.replace(out, "\\t", "\t")
+		out = Str.replace(out, "\\\"", "\"")
+		out = Str.replace(out, "\\\\", "\\")
+		return out
+	}
+	if n >= 2 && Str.starts_with(s, "'") && Str.ends_with(s, "'") {
+		return Str.substr(s, 1, n - 2)
+	}
+	return s
+}
+
+fn _parse_severity(raw: str) -> i64 {
+	let low = Str.lower(Str.trim(raw))
+	if low == "warning" || low == "warn" {
+		return 2
+	}
+	if low == "info" || low == "hint" {
+		return 3
+	}
+	return 1
+}
+
+fn _apply_field(r_in: ArchRule, key: str, val: str) -> Result<ArchRule, str> {
+	var r = r_in
+	if key == "name" {
+		r.name = val
+	} else if key == "files" {
+		r.files = val
+	} else if key == "except" {
+		r.except = val
+	} else if key == "severity" {
+		r.severity = _parse_severity(val)
+	} else if key == "forbid_import" {
+		r.forbid_import = val
+	} else if key == "forbid_call" {
+		r.forbid_call = val
+	} else if key == "forbid_kind" {
+		r.forbid_kind = val
+	} else if key == "max_fn_lines" {
+		let n = Conv.parse_i64(Str.trim(val))?
+		r.max_fn_lines = n
+	} else if key == "sql" {
+		r.sql_query = val
+	} else if key == "message" {
+		r.message = val
+	}
+	return Result.Ok(r)
+}
+
+// Pure parser for dew.toml [[rule]] blocks (supports single-line strings and multi-line """...""" / '''...''' SQL).
+pub fn parse_dew_toml(raw: str) -> Result<[ArchRule], str> {
+	let lines = Str.lines(raw)
+	var rules: [ArchRule] = []
+	var in_rule = false
+	var cur = empty_rule()
+
+	var ml_active = false
+	var ml_key = ""
+	var ml_delim = ""
+	var ml_lines: [str] = []
+
+	var idx = 0
+	while idx < len(lines) {
+		let raw_line = lines[idx]
+		idx += 1
+
+		if ml_active {
+			let end_pos = Str.find(raw_line, ml_delim)
+			if end_pos >= 0 {
+				let head = Str.substr(raw_line, 0, end_pos)
+				if head != "" {
+					ml_lines = push(ml_lines, head)
+				}
+				let joined = Str.trim(Str.join(ml_lines, "\n"))
+				cur = _apply_field(cur, ml_key, joined)?
+				ml_active = false
+				ml_key = ""
+				ml_delim = ""
+				ml_lines = []
+			} else {
+				ml_lines = push(ml_lines, raw_line)
+			}
+			continue
+		}
+
+		let trimmed = Str.trim(raw_line)
+		if trimmed == "" || Str.starts_with(trimmed, "#") {
+			continue
+		}
+
+		// Section header: [[rule]] or [other]
+		if Str.starts_with(trimmed, "[[") {
+			if in_rule {
+				rules = push(rules, cur)
+			}
+			let sec = _strip_inline_comment(trimmed)
+			if sec == "[[rule]]" {
+				in_rule = true
+				cur = empty_rule()
+			} else {
+				in_rule = false
+			}
+			continue
+		}
+		if Str.starts_with(trimmed, "[") {
+			if in_rule {
+				rules = push(rules, cur)
+				in_rule = false
+			}
+			continue
+		}
+
+		if !in_rule {
+			continue
+		}
+
+		let eq = Str.find(raw_line, "=")
+		if eq <= 0 {
+			continue
+		}
+		let key = Str.trim(Str.substr(raw_line, 0, eq))
+		let rhs_raw = Str.trim(Str.substr(raw_line, eq + 1, len(raw_line) - eq - 1))
+
+		// Triple-quoted multiline string (""" or ''')
+		if Str.starts_with(rhs_raw, "\"\"\"") || Str.starts_with(rhs_raw, "'''") {
+			let delim = Str.substr(rhs_raw, 0, 3)
+			let after = Str.substr(rhs_raw, 3, len(rhs_raw) - 3)
+			let close_pos = Str.find(after, delim)
+			if close_pos >= 0 {
+				let val = Str.trim(Str.substr(after, 0, close_pos))
+				cur = _apply_field(cur, key, val)?
+			} else {
+				ml_active = true
+				ml_key = key
+				ml_delim = delim
+				ml_lines = if Str.trim(after) != "" { [after] } else { [] }
+			}
+			continue
+		}
+
+		let rhs = _strip_inline_comment(rhs_raw)
+		let val = _unquote_basic(rhs)
+		cur = _apply_field(cur, key, val)?
+	}
+
+	if ml_active {
+		return Result.Err("unterminated multiline string for '${ml_key}' in dew.toml")
+	}
+	if in_rule {
+		rules = push(rules, cur)
+	}
+
+	// Fill default rule names if omitted
+	var out: [ArchRule] = []
+	var ri = 0
+	while ri < len(rules) {
+		var r = rules[ri]
+		if r.name == "" {
+			r.name = "rule-${ri + 1}"
+		}
+		out = push(out, r)
+		ri += 1
+	}
+	return Result.Ok(out)
+}
+
+// Pure path glob matcher supporting ** (cross-dir), * (within segment), and ? (single non-slash char).
+fn _glob_match_at(pat: str, pi: i64, text: str, ti: i64) -> bool {
+	let pn = len(pat)
+	let tn = len(text)
+	if pi >= pn {
+		return ti >= tn
+	}
+	// Check "**" wildcard
+	if pi + 1 < pn && Str.byte_at(pat, pi) == 42 && Str.byte_at(pat, pi + 1) == 42 {
+		var next_pi = pi + 2
+		// Handle "**/" matching zero or more directories
+		if next_pi < pn && Str.byte_at(pat, next_pi) == 47 {
+			if _glob_match_at(pat, next_pi + 1, text, ti) {
+				return true
+			}
+		}
+		if _glob_match_at(pat, next_pi, text, ti) {
+			return true
+		}
+		if ti < tn {
+			return _glob_match_at(pat, pi, text, ti + 1)
+		}
+		return false
+	}
+	// Single "*" matches any char except '/'
+	if Str.byte_at(pat, pi) == 42 {
+		if _glob_match_at(pat, pi + 1, text, ti) {
+			return true
+		}
+		if ti < tn && Str.byte_at(text, ti) != 47 {
+			return _glob_match_at(pat, pi, text, ti + 1)
+		}
+		return false
+	}
+	if ti >= tn {
+		return false
+	}
+	// '?' matches single non-slash char
+	if Str.byte_at(pat, pi) == 63 {
+		if Str.byte_at(text, ti) == 47 {
+			return false
+		}
+		return _glob_match_at(pat, pi + 1, text, ti + 1)
+	}
+	if Str.byte_at(pat, pi) == Str.byte_at(text, ti) {
+		return _glob_match_at(pat, pi + 1, text, ti + 1)
+	}
+	return false
+}
+
+pub fn glob_match(pattern: str, path: str) -> bool {
+	let p = Str.trim(pattern)
+	if p == "" || p == "**" || p == "*" {
+		return true
+	}
+	return _glob_match_at(p, 0, path, 0)
+}
+
+pub fn rule_applies_to(rule: ArchRule, rel_path: str) -> bool {
+	if !glob_match(rule.files, rel_path) {
+		return false
+	}
+	if rule.except != "" && glob_match(rule.except, rel_path) {
+		return false
+	}
+	return true
+}
+
+fn _is_sql_word_char(b: i64) -> bool {
+	return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn _contains_sql_word(upper: str, word: str) -> bool {
+	let un = len(upper)
+	let wn = len(word)
+	if wn == 0 || wn > un {
+		return false
+	}
+	var i = 0
+	while i <= un - wn {
+		if Str.substr(upper, i, wn) == word {
+			let left_ok = i == 0 || !_is_sql_word_char(Str.byte_at(upper, i - 1))
+			let right_ok = i + wn == un || !_is_sql_word_char(Str.byte_at(upper, i + wn))
+			if left_ok && right_ok {
+				return true
+			}
+		}
+		i += 1
+	}
+	return false
+}
+
+// Enforce strictly read-only Tier 2 SQL rules (SELECT / WITH only, no writes or stacked statements).
+pub fn validate_readonly_sql(raw: str) -> Result<str, str> {
+	// Strip SQL single-line comments (-- ...)
+	var clean_lines: [str] = []
+	for line in Str.lines(raw) {
+		let t = Str.trim(line)
+		if t != "" && !Str.starts_with(t, "--") {
+			clean_lines = push(clean_lines, line)
+		}
+	}
+	let q = Str.trim(Str.join(clean_lines, "\n"))
+	if q == "" {
+		return Result.Err("empty SQL rule")
+	}
+	// Strip a single trailing semicolon if present, reject any internal semicolon (stacked queries)
+	let q_no_semi = if Str.ends_with(q, ";") { Str.trim(Str.substr(q, 0, len(q) - 1)) } else { q }
+	if Str.contains(q_no_semi, ";") {
+		return Result.Err("SQL rule must be a single SELECT/WITH query (no semicolons)")
+	}
+	let up = Str.upper(q_no_semi)
+	if !Str.starts_with(up, "SELECT") && !Str.starts_with(up, "WITH") {
+		return Result.Err("SQL rule must start with SELECT or WITH")
+	}
+	let forbidden = ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE", "ATTACH", "DETACH", "PRAGMA", "VACUUM"]
+	for kw in forbidden {
+		if _contains_sql_word(up, kw) {
+			return Result.Err("SQL rule cannot contain '${kw}' (read-only queries only)")
+		}
+	}
+	return Result.Ok(q_no_semi)
+}
+
+expect {
+	let toml = "[[rule]]\nname = \"core-no-fs\"\nfiles = \"src/core/**\"\nexcept = \"src/core/test_*\"\nforbid_import = \"node:fs\"\nmessage = \"No fs in core\"\n\n[[rule]]\nname = \"long-fn\"\nseverity = \"warning\"\nmax_fn_lines = 50\n\n[[rule]]\nname = \"custom-sql\"\nsql = \"\"\"\nSELECT f.path, n.start_line, n.name\nFROM ts_nodes n JOIN ts_files f ON f.id = n.file_id\nWHERE n.kind = 'debugger_statement'\n\"\"\"\nmessage = \"Remove debugger\"\n"
+	match parse_dew_toml(toml) {
+		Result.Ok(rs) => {
+			len(rs) == 3 && rs[0].name == "core-no-fs" && rs[0].forbid_import == "node:fs" && rs[0].severity == 1 && rs[1].max_fn_lines == 50 && rs[1].severity == 2 && Str.contains(rs[2].sql_query, "debugger_statement")
+		},
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	glob_match("src/core/**", "src/core/math.ts") && glob_match("src/core/**", "src/core/a/b.ts") && !glob_match("src/core/**", "src/shell/io.ts") && glob_match("src/**/test_*.py", "src/test_app.py") && glob_match("src/**/test_*.py", "src/sub/test_app.py")
+}
+
+expect {
+	let ok1 = match validate_readonly_sql("SELECT path, start_line FROM v_imports;") {
+		Result.Ok(_) => true,
+		Result.Err(_) => false,
+	}
+	let bad1 = match validate_readonly_sql("DELETE FROM ts_nodes") {
+		Result.Ok(_) => false,
+		Result.Err(_) => true,
+	}
+	let bad2 = match validate_readonly_sql("SELECT 1; DROP TABLE ts_nodes") {
+		Result.Ok(_) => false,
+		Result.Err(_) => true,
+	}
+	ok1 && bad1 && bad2
+}

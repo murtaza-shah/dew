@@ -459,6 +459,159 @@ pub fn find_char_forward(buf: Buffer, ch: str, till: bool) -> Buffer {
 	return buf
 }
 
+// Find character ch backward on current line (if till=true, stop one char after).
+pub fn find_char_backward(buf: Buffer, ch: str, till: bool) -> Buffer {
+	if len(ch) != 1 {
+		return buf
+	}
+	let target = Str.byte_at(ch, 0)
+	let line = line_at(buf, buf.cursor.row)
+	var i = buf.cursor.col - 1
+	while i >= 0 {
+		if Str.byte_at(line, i) == target {
+			let dest = if till && i + 1 < len(line) { i + 1 } else { i }
+			return move_to(buf, buf.cursor.row, dest, false)
+		}
+		i -= 1
+	}
+	return buf
+}
+
+// Jump to matching balanced bracket ()[]{} across lines (% motion).
+pub fn find_matching_bracket(buf: Buffer) -> Buffer {
+	let nlines = len(buf.lines)
+	if nlines == 0 {
+		return buf
+	}
+	let line = line_at(buf, buf.cursor.row)
+	let llen = len(line)
+	if llen == 0 {
+		return buf
+	}
+	// Find bracket at cursor or first bracket to the right on the current line
+	var start_col = buf.cursor.col
+	if start_col >= llen {
+		start_col = llen - 1
+	}
+	var found_b = -1
+	var c = start_col
+	while c < llen {
+		let b = Str.byte_at(line, c)
+		if b == 40 || b == 41 || b == 91 || b == 93 || b == 123 || b == 125 {
+			found_b = b
+			start_col = c
+			break
+		}
+		c += 1
+	}
+	if found_b < 0 {
+		return buf
+	}
+	let (is_open, match_b) = if found_b == 40 {
+		(true, 41)
+	} else if found_b == 41 {
+		(false, 40)
+	} else if found_b == 91 {
+		(true, 93)
+	} else if found_b == 93 {
+		(false, 91)
+	} else if found_b == 123 {
+		(true, 125)
+	} else {
+		(false, 123)
+	}
+
+	var depth = 0
+	if is_open {
+		var r = buf.cursor.row
+		var col = start_col
+		while r < nlines {
+			let l = buf.lines[r]
+			let ln = len(l)
+			while col < ln {
+				let b = Str.byte_at(l, col)
+				if b == found_b {
+					depth += 1
+				} else if b == match_b {
+					depth -= 1
+					if depth == 0 {
+						return move_to(buf, r, col, false)
+					}
+				}
+				col += 1
+			}
+			r += 1
+			col = 0
+		}
+	} else {
+		var r = buf.cursor.row
+		var col = start_col
+		while r >= 0 {
+			let l = buf.lines[r]
+			while col >= 0 {
+				if col < len(l) {
+					let b = Str.byte_at(l, col)
+					if b == found_b {
+						depth += 1
+					} else if b == match_b {
+						depth -= 1
+						if depth == 0 {
+							return move_to(buf, r, col, false)
+						}
+					}
+				}
+				col -= 1
+			}
+			r -= 1
+			if r >= 0 {
+				col = len(buf.lines[r]) - 1
+			}
+		}
+	}
+	return buf
+}
+
+// Compute "around" text-object span for aw, a", a', a(, a[, a{.
+pub fn around_object_span(buf: Buffer, obj: str) -> Option<Span> {
+	let inner = match inner_object_span(buf, obj) {
+		Option.Some(sp) => sp,
+		Option.None => return Option.None,
+	}
+	let row = inner.start.row
+	let line = line_at(buf, row)
+	let n = len(line)
+	if obj == "w" {
+		var lo = inner.start.col
+		var hi = inner.end.col
+		if hi < n && char_class(Str.byte_at(line, hi)) == 0 {
+			while hi < n && char_class(Str.byte_at(line, hi)) == 0 {
+				hi += 1
+			}
+		} else if lo > 0 && char_class(Str.byte_at(line, lo - 1)) == 0 {
+			while lo > 0 && char_class(Str.byte_at(line, lo - 1)) == 0 {
+				lo -= 1
+			}
+		}
+		return Option.Some(Span { start: Pos { row: row, col: lo }, end: Pos { row: row, col: hi } })
+	}
+	// For quotes and brackets, include the surrounding delimiters
+	let lo = if inner.start.col > 0 { inner.start.col - 1 } else { 0 }
+	let hi = if inner.end.col < n { inner.end.col + 1 } else { n }
+	return Option.Some(Span { start: Pos { row: row, col: lo }, end: Pos { row: row, col: hi } })
+}
+
+// Return (start_col, prefix) of the identifier immediately before the Insert cursor (for completion).
+pub fn ident_prefix_before_cursor(buf: Buffer) -> (i64, str) {
+	let line = line_at(buf, buf.cursor.row)
+	let n = len(line)
+	let col = if buf.cursor.col > n { n } else if buf.cursor.col < 0 { 0 } else { buf.cursor.col }
+	var lo = col
+	while lo > 0 && char_class(Str.byte_at(line, lo - 1)) == 1 {
+		lo -= 1
+	}
+	return (lo, Str.substr(line, lo, col - lo))
+}
+
 // Extract the identifier word under cursor (useful for gd / K / gr / gv).
 pub fn word_under_cursor(buf: Buffer) -> str {
 	let line = line_at(buf, buf.cursor.row)
@@ -808,6 +961,127 @@ pub fn paste_lines_below(buf: Buffer, text: str) -> Buffer {
 		desired_col: nc,
 		dirty: true,
 	}
+}
+
+pub fn paste_lines_above(buf: Buffer, text: str) -> Buffer {
+	let r = buf.cursor.row
+	let parts = Str.split(text, "\n")
+	var out = Array.take(buf.lines, r) + parts + Array.drop(buf.lines, r)
+	let nc = first_non_blank(out[r])
+	return Buffer {
+		..buf,
+		lines: out,
+		cursor: Pos { row: r, col: nc },
+		desired_col: nc,
+		dirty: true,
+	}
+}
+
+// Replace up to `count` characters starting at cursor with `ch` (Vim r<c>).
+pub fn replace_chars(buf: Buffer, count: i64, ch: str) -> Buffer {
+	let r = buf.cursor.row
+	let line = line_at(buf, r)
+	let n = len(line)
+	let c = buf.cursor.col
+	let k = if count < 1 { 1 } else { count }
+	if n == 0 || c >= n || c + k > n {
+		return buf
+	}
+	let repl = Str.repeat(ch, k)
+	let updated = Str.substr(line, 0, c) + repl + Str.substr(line, c + k, n - (c + k))
+	let end_col = c + len(repl) - len(ch)
+	let nl = Array.set(buf.lines, r, updated)
+	return Buffer {
+		..buf,
+		lines: nl,
+		cursor: clamp_pos(Buffer { ..buf, lines: nl }, Pos { row: r, col: end_col }, false),
+		desired_col: end_col,
+		dirty: true,
+	}
+}
+
+// Indent inclusive line range [r0_in..r1_in] by one shiftwidth (>> / Visual >).
+pub fn indent_lines(buf: Buffer, r0_in: i64, r1_in: i64, expandtab: bool, tabstop: i64) -> Buffer {
+	let n = len(buf.lines)
+	if n == 0 {
+		return buf
+	}
+	let r0 = if r0_in < 0 { 0 } else if r0_in >= n { n - 1 } else { r0_in }
+	let r1 = if r1_in < r0 { r0 } else if r1_in >= n { n - 1 } else { r1_in }
+	let sw = if tabstop < 1 { 4 } else { tabstop }
+	let pad = if expandtab { Str.repeat(" ", sw) } else { "\t" }
+	var nl = buf.lines
+	var r = r0
+	while r <= r1 {
+		if nl[r] != "" {
+			nl = Array.set(nl, r, pad + nl[r])
+		}
+		r += 1
+	}
+	let nc = first_non_blank(nl[r0])
+	return Buffer {
+		..buf,
+		lines: nl,
+		cursor: Pos { row: r0, col: nc },
+		desired_col: nc,
+		dirty: true,
+	}
+}
+
+// Dedent inclusive line range [r0_in..r1_in] by one shiftwidth (<< / Visual <).
+pub fn dedent_lines(buf: Buffer, r0_in: i64, r1_in: i64, tabstop: i64) -> Buffer {
+	let n = len(buf.lines)
+	if n == 0 {
+		return buf
+	}
+	let r0 = if r0_in < 0 { 0 } else if r0_in >= n { n - 1 } else { r0_in }
+	let r1 = if r1_in < r0 { r0 } else if r1_in >= n { n - 1 } else { r1_in }
+	let sw = if tabstop < 1 { 4 } else { tabstop }
+	var nl = buf.lines
+	var r = r0
+	while r <= r1 {
+		let line = nl[r]
+		let ln = len(line)
+		if ln > 0 {
+			if Str.byte_at(line, 0) == 9 {
+				nl = Array.set(nl, r, Str.substr(line, 1, ln - 1))
+			} else {
+				var sp = 0
+				while sp < ln && sp < sw && Str.byte_at(line, sp) == 32 {
+					sp += 1
+				}
+				if sp > 0 {
+					nl = Array.set(nl, r, Str.substr(line, sp, ln - sp))
+				}
+			}
+		}
+		r += 1
+	}
+	let nc = first_non_blank(nl[r0])
+	return Buffer {
+		..buf,
+		lines: nl,
+		cursor: Pos { row: r0, col: nc },
+		desired_col: nc,
+		dirty: true,
+	}
+}
+
+// Apply a batch of (Span, replacement) edits bottom-to-top so earlier offsets never shift.
+pub fn apply_text_edits(buf: Buffer, edits: [(Span, str)]) -> Buffer {
+	if len(edits) == 0 {
+		return buf
+	}
+	let sorted = Array.sort_by(edits, |a, b| {
+		let cmp = pos_cmp(a.0.start, b.0.start)
+		if cmp > 0 { -1 } else if cmp < 0 { 1 } else { 0 }
+	})
+	var b = buf
+	for ed in sorted {
+		let (after_del, _) = delete_span(b, ed.0)
+		b = insert_str(after_del, ed.1)
+	}
+	return clamp_cursor(b, false)
 }
 
 pub fn join_line_below(buf: Buffer) -> Buffer {

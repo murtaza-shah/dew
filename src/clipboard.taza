@@ -1,0 +1,22 @@
+import core.types
+import std.Io
+import std.Os
+import std.Str
+
+// Emit an OSC-52 terminal escape sequence to copy `text` to the host system clipboard.
+// Works seamlessly over SSH, exe.dev, tmux, and modern terminals without external binaries.
+pub fn copy_osc52!(text: str) -> void {
+	if text == "" || !Io.is_tty!() {
+		return
+	}
+	// Cap OSC-52 payload to ~64KB raw (~86KB base64) so terminal emulators don't drop it
+	let bounded = if len(text) > 65536 { Str.substr(text, 0, 65536) } else { text }
+	let b64 = types.base64_encode(bounded)
+	let in_tmux = Str.trim(Os.env!("TMUX")) != ""
+	if in_tmux {
+		Io.print!("\x1bPtmux;\x1b\x1b]52;c;${b64}\x07\x1b\\")
+	} else {
+		Io.print!("\x1b]52;c;${b64}\x07")
+	}
+	Io.flush!()
+}

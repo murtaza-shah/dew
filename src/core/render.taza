@@ -52,13 +52,33 @@ fn _mode_badge(st: modal.EditorState) -> (str, Term.Style, Term.CursorShape) {
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
 			Term.CursorShape.Underline,
 		),
-		modal.EditorState.TextObjectPending(_, _) => (
+		modal.EditorState.TextObjectPending(_, _, _) => (
 			" OBJ ",
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
 			Term.CursorShape.Underline,
 		),
-		modal.EditorState.FindCharPending(_) => (
+		modal.EditorState.FindCharPending(_, _) => (
 			" FIND ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.ReplaceCharPending(_) => (
+			" REPL ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.IndentPending(_, _) => (
+			" INDENT ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.ViewPending => (
+			" VIEW ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.BracketPending(_) => (
+			" JUMP ",
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
 			Term.CursorShape.Underline,
 		),
@@ -302,30 +322,36 @@ fn _help_lines() -> [(str, str)] {
 		("  <Space> f", "Async fuzzy file finder (also Ctrl+P)"),
 		("  <Space> /", "Async live regex project grep"),
 		("  <Space> b", "Open buffers picker (also :ls)"),
-		("  <Space> d", "Diagnostics picker for current file (also :diag)"),
+		("  <Space> s", "AST workspace symbols picker (.taza/taza.db or .dew/index.db, :symbols)"),
+		("  <Space> e", "AST expand selection (Enter/Backspace in Visual to expand/shrink node)"),
+		("  <Space> r", "Rename symbol across workspace (LSP or AST, also :rename <new>)"),
+		("  <Space> d", "Diagnostics picker for current file (also :diag, ]d/[d jump)"),
 		("  <Space> v", "Highlight variable lifecycle in .taza/taza.db (also gv)"),
 		("", ""),
-		("#", "TAZA DB & MULTI-LANGUAGE LSP INTELLIGENCE"),
-		("  K", "Hover: inferred type, callers & provenance (.taza/taza.db or LSP)"),
-		("  gd", "Go to definition (cross-file via .taza/taza.db or LSP)"),
-		("  gr", "Callers & callees (.taza/taza.db) or references (LSP)"),
-		("  gv", "Variable lifecycle overlay (init / assign / capture badges)"),
-		("  n / N", "Jump next / prev var lifecycle event (or /search match)"),
-		("  Esc", "Clear var lifecycle overlay / dismiss popups"),
+		("#", "TAZA DB & MULTI-LANGUAGE LSP / TREE-SITTER AST"),
+		("  K / gd / gr", "Hover / Go to definition / Callers & References (.taza/taza.db, LSP, or TS)"),
+		("  Ctrl+Space", "Autocomplete popup in Insert mode (LSP or AST symbols; Tab/Enter accept)"),
+		("  ]f / [f", "Jump to next / previous function or declaration in file (AST)"),
+		("  :ts / :reindex", "Inspect Tree-sitter sidecar & Neovim parsers / re-index .dew/index.db"),
+		("  :check / :rules", "Run dew.toml [[rule]] architecture checks across .dew/index.db"),
+		("  :lsp", "Inspect active language servers & Mason bin discovery"),
+		("  gv / n / N", "Variable lifecycle overlay / jump next or prev match"),
 		("  Gutter", "│ human  ◆ agent  · tool   |   ● error  ▲ warning"),
 		("", ""),
 		("#", "MODAL EDITING & MOTIONS"),
 		("  h j k l", "Move left / down / up / right (supports counts, e.g. 5j)"),
-		("  w / b / e", "Next word / previous word / end of word"),
+		("  w / b / e / %", "Word motions & matching bracket jump ()[]{}"),
 		("  0 / ^ / $", "Start of line / first non-blank / end of line"),
-		("  gg / G", "Top of file / bottom of file (or <N>G for line N)"),
-		("  f<c> / t<c>", "Jump onto / before character <c> on current line"),
+		("  gg / G / zz", "Top / bottom (<N>G line N) / viewport center (zz, zt, zb)"),
+		("  f/t/F/T ; ,", "Find/till char forward/backward & repeat (;) / reverse (,)"),
 		("  Ctrl+d / Ctrl+u", "Half-page down / up  (also PageDown / PageUp / mouse scroll)"),
 		("  i I a A o O", "Enter Insert mode (before, BOL, after, EOL, open below/above)"),
-		("  v / V", "Visual character / Visual line selection (d/c/y to act)"),
-		("  d / c / y + m", "Operators with motions (dw, cw, d$, dd, cc, yy)"),
-		("  diw ciw yi\"", "Inner text objects: iw, i\", i', i(, i[, i{"),
-		("  x / p / J", "Delete char / paste register / join line below"),
+		("  v / V", "Visual char / line (d/c/y/>/<, Enter/Backspace AST expand/shrink)"),
+		("  d / c / y + m", "Operators with motions (dw, cw, d$, dd, cc, yy, C, D, S, s)"),
+		("  diw daw ca\"", "Inner (i) & around (a) text objects: w, \", ', (, [, {"),
+		("  r<c> >> <<", "Replace char / indent & dedent lines (also Visual > / <)"),
+		("  x / p / P / J", "Delete char / paste below-after / paste above-before / join line"),
+		("  OSC-52 yank", "Yanks auto-copy to system clipboard (:set noclipboard to disable)"),
 		("  . / <N>.", "Repeat last edit (supports count override, e.g. 3., or /pat + ciw + n.)"),
 		("  m<a-z / A-Z>", "Set buffer-local mark (a-z) or global cross-buffer mark (A-Z)"),
 		("  `<k> ~<k> '<k>", "Jump to mark exact col (` or ~) / line start (')  |  `` / ~~ bounce back"),
@@ -371,6 +397,17 @@ fn _help_lines() -> [(str, str)] {
 
 // Render the entire Editor state into a pure Term.Frame using std.Term's zero-clone batch DrawOp builder.
 pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i64, str>) -> Term.Frame {
+	let empty_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
+	return render_editor_with_highlights(ed, cols, rows, line_authors, empty_hl)
+}
+
+pub fn render_editor_with_highlights(
+	ed: modal.Editor,
+	cols: i64,
+	rows: i64,
+	line_authors: Map<i64, str>,
+	ts_highlights: Map<i64, [highlight.TokenSpan]>,
+) -> Term.Frame {
 	let w = if cols < 16 { 16 } else { cols }
 	let h = if rows < 5 { 5 } else { rows }
 
@@ -469,8 +506,18 @@ pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i
 		let var_badge = if len(ed.ctx.var_events) > 0 { _var_badge_on_line(ed.ctx.var_events, line1) } else { "" }
 		let has_var_hl = var_badge != ""
 
-		let has_bg = preview_changed || has_var_hl || is_cur
-		let bg_col = if preview_changed {
+		let is_vline_sel = match ed.state {
+			modal.EditorState.VisualLine(arow) => {
+				let r0 = if arow <= disp_buf.cursor.row { arow } else { disp_buf.cursor.row }
+				let r1 = if arow >= disp_buf.cursor.row { arow } else { disp_buf.cursor.row }
+				doc_r >= r0 && doc_r <= r1
+			},
+			_ => false,
+		}
+		let has_bg = is_vline_sel || preview_changed || has_var_hl || is_cur
+		let bg_col = if is_vline_sel {
+			Term.Color.Ansi256(60)
+		} else if preview_changed {
 			st_preview_bg
 		} else if has_var_hl {
 			st_var_bg
@@ -550,7 +597,14 @@ pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i
 			}
 			if line == "" { [] } else { [Term.span(line, entry_style)] }
 		} else {
-			let toks = highlight.highlight_line(line, ed.ctx.cfg.syntax)
+			let toks = if ed.ctx.cfg.syntax && !is_preview {
+				match Map.get(ts_highlights, doc_r) {
+					Option.Some(ts_spans) => ts_spans,
+					Option.None => highlight.highlight_line(line, true),
+				}
+			} else {
+				highlight.highlight_line(line, ed.ctx.cfg.syntax)
+			}
 			_line_spans(line, toks, ed.ctx.cfg.tabstop, bg_col, has_bg, has_visual, ed.state, disp_buf.cursor, doc_r, content_w)
 		}
 
@@ -836,6 +890,66 @@ pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i
 		_ => {},
 	}
 
+	// Autocomplete floating popup (Insert mode Ctrl+Space / Ctrl+n)
+	if len(ed.ctx.completion_items) > 0 && text_rows >= 4 && w >= 24 {
+		let cur_line_c = buffer.line_at(disp_buf, disp_buf.cursor.row)
+		let cur_vc = buffer.byte_to_visual_col(cur_line_c, disp_buf.cursor.col, ed.ctx.cfg.tabstop)
+		let cur_sr = top_off + (disp_buf.cursor.row - view_scroll)
+		let max_show = if len(ed.ctx.completion_items) < 8 { len(ed.ctx.completion_items) } else { 8 }
+		let pop_h = if max_show > text_rows - 1 { text_rows - 1 } else { max_show }
+		let pop_w = if w - gutter_w > 46 { 46 } else if w > 22 { w - 4 } else { 18 }
+		var pop_x = gutter_w + cur_vc
+		if pop_x + pop_w > w {
+			pop_x = if w > pop_w { w - pop_w } else { 0 }
+		}
+		let pop_y = if cur_sr + 1 + pop_h <= top_off + text_rows {
+			cur_sr + 1
+		} else if cur_sr - pop_h >= top_off {
+			cur_sr - pop_h
+		} else {
+			top_off
+		}
+		let st_cbg = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.White)
+		let st_csel = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.White) |> Term.bold
+		let st_cdet = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.BrightBlack)
+		let st_cdet_sel = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.Cyan)
+
+		let sel = if ed.ctx.completion_sel >= len(ed.ctx.completion_items) {
+			len(ed.ctx.completion_items) - 1
+		} else if ed.ctx.completion_sel < 0 {
+			0
+		} else {
+			ed.ctx.completion_sel
+		}
+		let start_i = if sel >= pop_h && pop_h > 0 { sel - pop_h + 1 } else { 0 }
+		ops = push(ops, Term.op_fill(pop_x, pop_y, pop_w, pop_h, " ", st_cbg))
+		var ci = 0
+		while ci < pop_h {
+			let idx = start_i + ci
+			if idx < len(ed.ctx.completion_items) {
+				let it = ed.ctx.completion_items[idx]
+				let is_sel = idx == sel
+				let ry = pop_y + ci
+				if is_sel {
+					ops = push(ops, Term.op_fill(pop_x, ry, pop_w, 1, " ", st_csel))
+				}
+				let kind_tag = if it.kind != "" { "[${it.kind}] " } else { "" }
+				let main_s = " ${kind_tag}${it.label}"
+				let max_m = pop_w - 2
+				let shown_m = if len(main_s) > max_m { Str.substr(main_s, 0, max_m - 1) + "…" } else { main_s }
+				ops = push(ops, Term.op_text(pop_x, ry, shown_m, if is_sel { st_csel } else { st_cbg }))
+				if it.detail != "" {
+					let rem = pop_w - len(shown_m) - 2
+					if rem > 4 {
+						let dclip = if len(it.detail) > rem { Str.substr(it.detail, 0, rem - 1) + "…" } else { it.detail }
+						ops = push(ops, Term.op_text(pop_x + pop_w - len(dclip) - 1, ry, dclip, if is_sel { st_cdet_sel } else { st_cdet }))
+					}
+				}
+			}
+			ci += 1
+		}
+	}
+
 	// Hover / Help floating popup (for K inferred-type hover)
 	if ed.ctx.hover_title != "" && text_rows >= 4 && w >= 24 {
 		let pop_w = if w - 6 > 76 { 76 } else { w - 6 }
@@ -868,7 +982,9 @@ pub fn render_editor(ed: modal.Editor, cols: i64, rows: i64, line_authors: Map<i
 	let diag_count = len(ed.ctx.diagnostics)
 	let diag_badge = if diag_count > 0 { "  ●${diag_count}" } else { "" }
 	let dur_badge = if ed.ctx.durable { "  [PERSISTENT]" } else { "" }
-	let left_info = " ${fname}${dir_tag}${dirty_mark}${diag_badge}${dur_badge} "
+	let bc_raw = if ed.ctx.breadcrumb != "" && !disp_buf.is_dir { "  › ${ed.ctx.breadcrumb}" } else { "" }
+	let bc_part = if len(bc_raw) > 36 { Str.substr(bc_raw, 0, 35) + "…" } else { bc_raw }
+	let left_info = " ${fname}${dir_tag}${dirty_mark}${diag_badge}${dur_badge}${bc_part} "
 	ops = push(ops, Term.op_spans(0, status_row, [Term.span(badge, badge_style), Term.span(left_info, st_bar)]))
 
 	let cur_line_str = buffer.line_at(disp_buf, disp_buf.cursor.row)

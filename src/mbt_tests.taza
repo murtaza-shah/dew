@@ -1,0 +1,386 @@
+import core.buffer
+import core.history
+import core.modal
+import core.render
+import std.Array
+import std.Map
+import std.Prop
+import std.Str
+
+// ==================== 1. BUFFER EDITING MBT ====================
+
+pub enum BufCmd {
+	InsertText(str),
+	Newline,
+	Backspace,
+	DeleteChar,
+	DeleteCurLine,
+	JoinLine,
+	OpenBelow,
+	OpenAbove,
+	PasteBelow(str),
+	MoveLeft(i64),
+	MoveRight(i64),
+	MoveUp(i64),
+	MoveDown(i64),
+	WordNext,
+	WordPrev,
+	WordEnd,
+	LineStart,
+	LineEnd,
+	Top,
+	Bottom,
+	Substitute((str, str)),
+}
+
+pub fn buffer_mbt_spec() -> Prop.Model<i64, buffer.Buffer, BufCmd> {
+	return Prop.Model {
+		init: || (0, buffer.from_text("mbt.taza", "fn main!() -> i64 {\n\tlet x = 1\n\treturn x\n}\n")),
+		gen_cmd: |_| Prop.one_of([
+			Prop.map(Prop.str_ascii(1, 6), |s| BufCmd.InsertText(s)),
+			Prop.just(BufCmd.Newline),
+			Prop.just(BufCmd.Backspace),
+			Prop.just(BufCmd.DeleteChar),
+			Prop.just(BufCmd.DeleteCurLine),
+			Prop.just(BufCmd.JoinLine),
+			Prop.just(BufCmd.OpenBelow),
+			Prop.just(BufCmd.OpenAbove),
+			Prop.map(Prop.str_ascii(0, 8), |s| BufCmd.PasteBelow(s)),
+			Prop.map(Prop.int_range(1, 4), |n| BufCmd.MoveLeft(n)),
+			Prop.map(Prop.int_range(1, 4), |n| BufCmd.MoveRight(n)),
+			Prop.map(Prop.int_range(1, 4), |n| BufCmd.MoveUp(n)),
+			Prop.map(Prop.int_range(1, 4), |n| BufCmd.MoveDown(n)),
+			Prop.just(BufCmd.WordNext),
+			Prop.just(BufCmd.WordPrev),
+			Prop.just(BufCmd.WordEnd),
+			Prop.just(BufCmd.LineStart),
+			Prop.just(BufCmd.LineEnd),
+			Prop.just(BufCmd.Top),
+			Prop.just(BufCmd.Bottom),
+			Prop.map(Prop.zip2(Prop.str_lower(1, 3), Prop.str_lower(0, 3)), |p| BufCmd.Substitute(p)),
+		]),
+		precond: |_, _| true,
+		step_model: |steps, _| steps + 1,
+		step_sut: |buf, cmd| match cmd {
+			BufCmd.InsertText(s) => buffer.insert_str(buf, s),
+			BufCmd.Newline => buffer.insert_newline(buf),
+			BufCmd.Backspace => buffer.backspace(buf),
+			BufCmd.DeleteChar => buffer.delete_char_at_cursor(buf).0,
+			BufCmd.DeleteCurLine => buffer.delete_lines(buf, buf.cursor.row, buf.cursor.row).0,
+			BufCmd.JoinLine => buffer.join_line_below(buf),
+			BufCmd.OpenBelow => buffer.open_line_below(buf),
+			BufCmd.OpenAbove => buffer.open_line_above(buf),
+			BufCmd.PasteBelow(s) => buffer.paste_lines_below(buf, s),
+			BufCmd.MoveLeft(n) => buffer.move_left(buf, n, true),
+			BufCmd.MoveRight(n) => buffer.move_right(buf, n, true),
+			BufCmd.MoveUp(n) => buffer.move_up(buf, n, true),
+			BufCmd.MoveDown(n) => buffer.move_down(buf, n, true),
+			BufCmd.WordNext => buffer.move_word_next(buf, 1),
+			BufCmd.WordPrev => buffer.move_word_prev(buf, 1),
+			BufCmd.WordEnd => buffer.move_word_end(buf, 1),
+			BufCmd.LineStart => buffer.move_line_start(buf),
+			BufCmd.LineEnd => buffer.move_line_end(buf, true),
+			BufCmd.Top => buffer.move_top(buf),
+			BufCmd.Bottom => buffer.move_bottom(buf),
+			BufCmd.Substitute(pair) => match buffer.substitute(buf, pair.0, pair.1, true, true) {
+				Result.Ok(res) => res.0,
+				Result.Err(_) => buf,
+			},
+		},
+		check: |_, s, _| {
+			let n = len(s.lines)
+			if n < 1 {
+				return Prop.Verdict.Fail("buffer has 0 lines")
+			}
+			if s.cursor.row < 0 || s.cursor.row >= n {
+				return Prop.Verdict.Fail("cursor.row ${s.cursor.row} out of [0, ${n})")
+			}
+			let llen = len(s.lines[s.cursor.row])
+			if s.cursor.col < 0 || s.cursor.col > llen {
+				return Prop.Verdict.Fail("cursor.col ${s.cursor.col} out of [0, ${llen}]")
+			}
+			let reloaded = buffer.from_text(s.path, buffer.to_text(s))
+			if reloaded.lines != s.lines {
+				return Prop.Verdict.Fail("to_text/from_text round-trip mismatch")
+			}
+			Prop.Verdict.Pass
+		},
+	}
+}
+
+fn test_mbt_buffer_editing!() -> void {
+	Prop.model_for_all!("buffer editing preserves cursor & round-trip invariants", buffer_mbt_spec())
+}
+
+// ==================== 2. COW BRANCHING UNDO TREE MBT ====================
+
+pub struct HistRef {
+	texts: Map<i64, str>,
+	parents: Map<i64, i64>,
+	children: Map<i64, [i64]>,
+	active: Map<i64, i64>,
+	cur: i64,
+	next_id: i64,
+}
+
+pub enum HistCmd {
+	Commit(str),
+	Undo,
+	Redo,
+	SwitchBranch(i64),
+	JumpTo(i64),
+}
+
+fn _hist_ref_step(m: HistRef, cmd: HistCmd) -> HistRef {
+	return match cmd {
+		HistCmd.Commit(txt) => {
+			let cur_txt = Map.get_or(m.texts, m.cur, "")
+			let full = txt + "\n"
+			if full == cur_txt {
+				return m
+			}
+			let nid = m.next_id
+			let kids = match Map.get(m.children, m.cur) {
+				Option.Some(ks) => push(ks, nid),
+				Option.None => [nid],
+			}
+			HistRef {
+				texts: Map.set(m.texts, nid, full),
+				parents: Map.set(m.parents, nid, m.cur),
+				children: Map.set(Map.set(m.children, m.cur, kids), nid, []),
+				active: Map.set(Map.set(m.active, m.cur, len(kids) - 1), nid, -1),
+				cur: nid,
+				next_id: nid + 1,
+			}
+		},
+		HistCmd.Undo => {
+			let par = Map.get_or(m.parents, m.cur, -1)
+			if par < 0 {
+				m
+			} else {
+				HistRef { ..m, cur: par }
+			}
+		},
+		HistCmd.Redo => {
+			let kids = match Map.get(m.children, m.cur) {
+				Option.Some(ks) => ks,
+				Option.None => [],
+			}
+			if len(kids) == 0 {
+				return m
+			}
+			let act = Map.get_or(m.active, m.cur, len(kids) - 1)
+			let idx = if act >= 0 && act < len(kids) { act } else { len(kids) - 1 }
+			HistRef { ..m, cur: kids[idx] }
+		},
+		HistCmd.SwitchBranch(delta) => {
+			let par = Map.get_or(m.parents, m.cur, -1)
+			if par < 0 {
+				return m
+			}
+			let sibs = match Map.get(m.children, par) {
+				Option.Some(ks) => ks,
+				Option.None => [],
+			}
+			if len(sibs) <= 1 {
+				return m
+			}
+			var pos = 0
+			var i = 0
+			while i < len(sibs) {
+				if sibs[i] == m.cur {
+					pos = i
+					break
+				}
+				i += 1
+			}
+			let nxt = ((pos + delta) % len(sibs) + len(sibs)) % len(sibs)
+			HistRef {
+				..m,
+				active: Map.set(m.active, par, nxt),
+				cur: sibs[nxt],
+			}
+		},
+		HistCmd.JumpTo(raw_id) => {
+			let target = raw_id % m.next_id
+			if target < 0 || target >= m.next_id {
+				return m
+			}
+			// Walk up updating active_child along the path to match history.jump_to
+			var act = m.active
+			var child = target
+			var par = Map.get_or(m.parents, child, -1)
+			while par >= 0 {
+				let sibs = match Map.get(m.children, par) {
+					Option.Some(ks) => ks,
+					Option.None => [],
+				}
+				var k = 0
+				while k < len(sibs) {
+					if sibs[k] == child {
+						act = Map.set(act, par, k)
+						break
+					}
+					k += 1
+				}
+				child = par
+				par = Map.get_or(m.parents, child, -1)
+			}
+			HistRef { ..m, active: act, cur: target }
+		},
+	}
+}
+
+pub fn history_mbt_spec() -> Prop.Model<HistRef, history.History, HistCmd> {
+	return Prop.Model {
+		init: || {
+			let b0 = buffer.from_text("h.taza", "root\n")
+			let empty_t: Map<i64, str> = Map.new()
+			let empty_p: Map<i64, i64> = Map.new()
+			let empty_c: Map<i64, [i64]> = Map.new()
+			let empty_a: Map<i64, i64> = Map.new()
+			let m0 = HistRef {
+				texts: Map.set(empty_t, 0, "root\n"),
+				parents: Map.set(empty_p, 0, -1),
+				children: Map.set(empty_c, 0, []),
+				active: Map.set(empty_a, 0, -1),
+				cur: 0,
+				next_id: 1,
+			}
+			(m0, history.init(b0))
+		},
+		gen_cmd: |m| Prop.frequency([
+			(4, Prop.map(Prop.str_lower(1, 8), |s| HistCmd.Commit(s))),
+			(3, Prop.just(HistCmd.Undo)),
+			(2, Prop.just(HistCmd.Redo)),
+			(2, Prop.map(Prop.one_of_vals([1, -1]), |d| HistCmd.SwitchBranch(d))),
+			(2, Prop.map(Prop.nat(if m.next_id > 0 { m.next_id - 1 } else { 0 }), |id| HistCmd.JumpTo(id))),
+		]),
+		precond: |_, _| true,
+		step_model: _hist_ref_step,
+		step_sut: |h, cmd| match cmd {
+			HistCmd.Commit(txt) => history.commit(h, buffer.from_text("h.taza", txt + "\n"), "edit"),
+			HistCmd.Undo => match history.undo(h) {
+				Option.Some(res) => res.0,
+				Option.None => h,
+			},
+			HistCmd.Redo => match history.redo(h) {
+				Option.Some(res) => res.0,
+				Option.None => h,
+			},
+			HistCmd.SwitchBranch(delta) => match history.switch_branch(h, delta) {
+				Option.Some(res) => res.0,
+				Option.None => h,
+			},
+			HistCmd.JumpTo(id) => match history.jump_to(h, id) {
+				Option.Some(res) => res.0,
+				Option.None => h,
+			},
+		},
+		check: |m, h, _| {
+			if h.current != m.cur {
+				return Prop.Verdict.Fail("history.current=${h.current} != model.cur=${m.cur}")
+			}
+			let cur_text = buffer.to_text(history.current_node(h).buf)
+			let exp_text = Map.get_or(m.texts, m.cur, "")
+			if cur_text != exp_text {
+				return Prop.Verdict.Fail("current snapshot mismatch: got '${cur_text}', expected '${exp_text}'")
+			}
+			if history.can_undo(h) != (m.cur != 0) {
+				return Prop.Verdict.Fail("can_undo mismatch at node ${m.cur}")
+			}
+			let rows = history.flatten_tree(h)
+			if len(rows) != m.next_id {
+				return Prop.Verdict.Fail("flatten_tree len=${len(rows)} != expected nodes=${m.next_id}")
+			}
+			// Verify COW immutability: every historical snapshot still matches its original text!
+			var nid = 0
+			while nid < m.next_id {
+				match history.node_buffer(h, nid) {
+					Option.Some(nb) => {
+						let got = buffer.to_text(nb)
+						let want = Map.get_or(m.texts, nid, "")
+						if got != want {
+							return Prop.Verdict.Fail("COW violation on node #${nid}: got '${got}', expected '${want}'")
+						}
+					},
+					Option.None => return Prop.Verdict.Fail("missing node #${nid}"),
+				}
+				nid += 1
+			}
+			Prop.Verdict.Pass
+		},
+	}
+}
+
+fn test_mbt_history_cow_branching!() -> void {
+	Prop.model_for_all!("ARC+COW branching undo tree matches reference model", history_mbt_spec())
+}
+
+// ==================== 3. STRICT MODAL EDITOR MACHINE + SNAPSHOT MBT ====================
+
+pub fn modal_editor_mbt_spec() -> Prop.Model<i64, modal.Editor, str> {
+	let base = Prop.Model {
+		init: || {
+			let b = buffer.from_text("demo.taza", "fn main!() -> i64 {\n\tlet alpha = 10\n\tlet beta = 20\n\treturn alpha + beta\n}\n")
+			(0, modal.make_editor(b, 80, 24))
+		},
+		gen_cmd: |_| Prop.one_of_vals([
+			"h", "j", "k", "l", "w", "b", "e", "0", "$", "gg", "G", "%",
+			"iabc\x1b", "A!\x1b", "onew\x1b", "Otop\x1b", "x", "dd", "yy", "p", "P", "J",
+			"rx", ">>", "<<", "Srep\x1b", "Cend\x1b", "D", "zz", "zt", "zb",
+			"fa", ";", ",", "u", "\x12", "g-", "g+", ".",
+			"vll d", "Vj y", "Vcabc\x1b", "diw", "daw", "ciwfoo\x1b",
+			"ma", "'a", "`a", "]d", "[d",
+			" ?", " u", " t", " b", " m",
+			":set syntax!\r", ":set number!\r", ":s/a/A/g\r", "/let\r", "n", "N",
+			"\x1b",
+		]),
+		precond: |_, _| true,
+		step_model: |steps, _| steps + 1,
+		step_sut: |ed, keys| {
+			if modal.Editor.is_done(ed) {
+				return ed
+			}
+			match modal.replay_keys(ed, keys) {
+				Result.Ok(next) => next,
+				Result.Err(_) => ed,
+			}
+		},
+		check: |_, ed, _| {
+			let n = len(ed.ctx.buf.lines)
+			if n < 1 {
+				return Prop.Verdict.Fail("editor buffer has 0 lines")
+			}
+			if ed.ctx.buf.cursor.row < 0 || ed.ctx.buf.cursor.row >= n {
+				return Prop.Verdict.Fail("editor cursor.row=${ed.ctx.buf.cursor.row} out of [0, ${n})")
+			}
+			let llen = len(ed.ctx.buf.lines[ed.ctx.buf.cursor.row])
+			if ed.ctx.buf.cursor.col < 0 || ed.ctx.buf.cursor.col > llen {
+				return Prop.Verdict.Fail("editor cursor.col=${ed.ctx.buf.cursor.col} out of [0, ${llen}]")
+			}
+			if ed.ctx.scroll_row < 0 {
+				return Prop.Verdict.Fail("negative scroll_row=${ed.ctx.scroll_row}")
+			}
+			// Render the full terminal frame at every step — must never panic!
+			let fr = render.render_editor(ed, 80, 24, Map.new())
+			if fr.cols != 80 || fr.rows != 24 {
+				return Prop.Verdict.Fail("render frame dimension mismatch")
+			}
+			Prop.Verdict.Pass
+		},
+	}
+	// Wrap with Prop.with_snapshot so EVERY step verifies Editor.load(Editor.save(ed)) == Ok(ed)!
+	return Prop.with_snapshot(base, modal.Editor.save, modal.Editor.load)
+}
+
+fn test_mbt_modal_editor_with_snapshot!() -> void {
+	let cfg = Prop.Config {
+		cases: 40,
+		seed: 42,
+		max_shrinks: 60,
+		max_discards: 200,
+		max_steps: 20,
+	}
+	Prop.model_test!("modal.Editor strict machine + Editor.save/load snapshot + render invariants", cfg, modal_editor_mbt_spec())
+}

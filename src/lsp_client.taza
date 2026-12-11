@@ -7,6 +7,7 @@ import std.Map
 import std.Os
 import std.Str
 import std.Sync
+import std.Test
 
 pub struct LspClient {
 	lang_id: str,
@@ -57,13 +58,13 @@ pub fn detect_language(path: str) -> str {
 	if Str.ends_with(path, ".taza") {
 		return "taza"
 	}
-	if Str.ends_with(path, ".py") {
+	if Str.ends_with(path, ".py") || Str.ends_with(path, ".pyi") {
 		return "python"
 	}
-	if Str.ends_with(path, ".ts") || Str.ends_with(path, ".tsx") {
+	if Str.ends_with(path, ".ts") || Str.ends_with(path, ".tsx") || Str.ends_with(path, ".mts") || Str.ends_with(path, ".cts") {
 		return "typescript"
 	}
-	if Str.ends_with(path, ".js") || Str.ends_with(path, ".jsx") {
+	if Str.ends_with(path, ".js") || Str.ends_with(path, ".jsx") || Str.ends_with(path, ".mjs") || Str.ends_with(path, ".cjs") {
 		return "javascript"
 	}
 	if Str.ends_with(path, ".rs") {
@@ -81,7 +82,105 @@ pub fn detect_language(path: str) -> str {
 	if Str.ends_with(path, ".cpp") || Str.ends_with(path, ".cc") || Str.ends_with(path, ".hpp") {
 		return "cpp"
 	}
+	if Str.ends_with(path, ".lua") {
+		return "lua"
+	}
+	if Str.ends_with(path, ".zig") {
+		return "zig"
+	}
+	if Str.ends_with(path, ".sh") || Str.ends_with(path, ".bash") || Str.ends_with(path, ".zsh") {
+		return "sh"
+	}
+	if Str.ends_with(path, ".java") {
+		return "java"
+	}
+	if Str.ends_with(path, ".groovy") || Str.ends_with(path, ".gradle") {
+		return "groovy"
+	}
+	if Str.ends_with(path, ".clj") || Str.ends_with(path, ".cljs") || Str.ends_with(path, ".cljc") || Str.ends_with(path, ".edn") {
+		return "clojure"
+	}
+	if Str.ends_with(path, ".json") {
+		return "json"
+	}
+	if Str.ends_with(path, ".yaml") || Str.ends_with(path, ".yml") {
+		return "yaml"
+	}
+	if Str.ends_with(path, ".toml") {
+		return "toml"
+	}
 	return ""
+}
+
+fn _trim_slash(p: str) -> str {
+	var s = Str.trim(p)
+	while len(s) > 1 && Str.ends_with(s, "/") {
+		s = Str.substr(s, 0, len(s) - 1)
+	}
+	return s
+}
+
+fn _push_unique_dir(dirs: [str], cand: str) -> [str] {
+	let clean = _trim_slash(cand)
+	if clean == "" {
+		return dirs
+	}
+	for d in dirs {
+		if d == clean {
+			return dirs
+		}
+	}
+	return push(dirs, clean)
+}
+
+// Search order for managed & Neovim Mason LSP binaries (checked after system PATH).
+pub fn extra_lsp_bin_dirs!() -> [str] {
+	var dirs: [str] = []
+	let dew_env = _trim_slash(Os.env!("DEW_LSP_BIN"))
+	if dew_env != "" {
+		dirs = _push_unique_dir(dirs, dew_env)
+	}
+	let xdg = _trim_slash(Os.env!("XDG_DATA_HOME"))
+	if xdg != "" {
+		dirs = _push_unique_dir(dirs, "${xdg}/dew/lsp/bin")
+	}
+	match Os.home_dir!() {
+		Option.Some(home) => {
+			let h = _trim_slash(home)
+			dirs = _push_unique_dir(dirs, "${h}/.local/share/dew/lsp/bin")
+		},
+		Option.None => {},
+	}
+	let mason_env = _trim_slash(Os.env!("MASON"))
+	if mason_env != "" {
+		dirs = _push_unique_dir(dirs, "${mason_env}/bin")
+	}
+	if xdg != "" {
+		dirs = _push_unique_dir(dirs, "${xdg}/nvim/mason/bin")
+	}
+	match Os.home_dir!() {
+		Option.Some(home) => {
+			let h = _trim_slash(home)
+			dirs = _push_unique_dir(dirs, "${h}/.local/share/nvim/mason/bin")
+		},
+		Option.None => {},
+	}
+	return dirs
+}
+
+// Look up an LSP executable on system PATH first, then dew's managed dir and Neovim's Mason bin dir.
+pub fn find_lsp_bin!(bin_name: str) -> Option<str> {
+	match Os.which!(bin_name) {
+		Option.Some(p) => return Option.Some(p),
+		Option.None => {},
+	}
+	for dir in extra_lsp_bin_dirs!() {
+		let cand = "${dir}/${bin_name}"
+		if Fs.is_file!(cand) {
+			return Option.Some(cand)
+		}
+	}
+	return Option.None
 }
 
 fn _resolve_server_cmd!(lang_id: str) -> Option<(str, [str], str)> {
@@ -107,62 +206,129 @@ fn _resolve_server_cmd!(lang_id: str) -> Option<(str, [str], str)> {
 		if env_taza != "" {
 			return Option.Some((env_taza, ["lsp"], "taza lsp"))
 		}
-		match Os.which!("taza") {
+		match find_lsp_bin!("taza") {
 			Option.Some(p) => return Option.Some((p, ["lsp"], "taza lsp")),
 			Option.None => {},
 		}
 		return Option.None
 	}
 	if lang_id == "python" {
-		match Os.which!("pyright-langserver") {
-			Option.Some(p) => return Option.Some((p, ["--stdio"], "pyright")),
-			Option.None => {},
-		}
-		match Os.which!("basedpyright-langserver") {
+		match find_lsp_bin!("basedpyright-langserver") {
 			Option.Some(p) => return Option.Some((p, ["--stdio"], "basedpyright")),
 			Option.None => {},
 		}
-		match Os.which!("pylsp") {
+		match find_lsp_bin!("pyright-langserver") {
+			Option.Some(p) => return Option.Some((p, ["--stdio"], "pyright")),
+			Option.None => {},
+		}
+		match find_lsp_bin!("pylsp") {
 			Option.Some(p) => return Option.Some((p, [], "pylsp")),
 			Option.None => {},
 		}
-		match Os.which!("ruff") {
+		match find_lsp_bin!("ruff") {
 			Option.Some(p) => return Option.Some((p, ["server"], "ruff")),
 			Option.None => {},
 		}
 		return Option.None
 	}
 	if lang_id == "typescript" || lang_id == "javascript" {
-		match Os.which!("typescript-language-server") {
+		match find_lsp_bin!("typescript-language-server") {
 			Option.Some(p) => return Option.Some((p, ["--stdio"], "tsserver")),
+			Option.None => {},
+		}
+		match find_lsp_bin!("vtsls") {
+			Option.Some(p) => return Option.Some((p, ["--stdio"], "vtsls")),
 			Option.None => {},
 		}
 		return Option.None
 	}
 	if lang_id == "rust" {
-		match Os.which!("rust-analyzer") {
+		match find_lsp_bin!("rust-analyzer") {
 			Option.Some(p) => return Option.Some((p, [], "rust-analyzer")),
 			Option.None => {},
 		}
 		return Option.None
 	}
 	if lang_id == "go" {
-		match Os.which!("gopls") {
+		match find_lsp_bin!("gopls") {
 			Option.Some(p) => return Option.Some((p, [], "gopls")),
 			Option.None => {},
 		}
 		return Option.None
 	}
 	if lang_id == "odin" {
-		match Os.which!("ols") {
+		match find_lsp_bin!("ols") {
 			Option.Some(p) => return Option.Some((p, [], "ols")),
 			Option.None => {},
 		}
 		return Option.None
 	}
 	if lang_id == "c" || lang_id == "cpp" {
-		match Os.which!("clangd") {
+		match find_lsp_bin!("clangd") {
 			Option.Some(p) => return Option.Some((p, [], "clangd")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "lua" {
+		match find_lsp_bin!("lua-language-server") {
+			Option.Some(p) => return Option.Some((p, [], "lua_ls")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "zig" {
+		match find_lsp_bin!("zls") {
+			Option.Some(p) => return Option.Some((p, [], "zls")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "sh" {
+		match find_lsp_bin!("bash-language-server") {
+			Option.Some(p) => return Option.Some((p, ["start"], "bashls")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "java" {
+		match find_lsp_bin!("jdtls") {
+			Option.Some(p) => return Option.Some((p, [], "jdtls")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "groovy" {
+		match find_lsp_bin!("groovy-language-server") {
+			Option.Some(p) => return Option.Some((p, [], "groovyls")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "clojure" {
+		match find_lsp_bin!("clojure-lsp") {
+			Option.Some(p) => return Option.Some((p, [], "clojure-lsp")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "json" {
+		match find_lsp_bin!("vscode-json-language-server") {
+			Option.Some(p) => return Option.Some((p, ["--stdio"], "jsonls")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "yaml" {
+		match find_lsp_bin!("yaml-language-server") {
+			Option.Some(p) => return Option.Some((p, ["--stdio"], "yamlls")),
+			Option.None => {},
+		}
+		return Option.None
+	}
+	if lang_id == "toml" {
+		match find_lsp_bin!("taplo") {
+			Option.Some(p) => return Option.Some((p, ["lsp", "stdio"], "taplo")),
 			Option.None => {},
 		}
 		return Option.None
@@ -255,6 +421,94 @@ fn _parse_location(v: Json.Value) -> Option<(str, i64, i64)> {
 	return Option.Some((uri_to_path(uri), line0, col0))
 }
 
+fn _completion_kind_label(k: i64) -> str {
+	if k == 2 || k == 3 || k == 4 {
+		return "fn"
+	}
+	if k == 5 || k == 10 {
+		return "fld"
+	}
+	if k == 6 {
+		return "var"
+	}
+	if k == 7 || k == 8 || k == 22 || k == 23 {
+		return "type"
+	}
+	if k == 9 {
+		return "mod"
+	}
+	if k == 13 || k == 20 {
+		return "enum"
+	}
+	if k == 14 {
+		return "kw"
+	}
+	if k == 15 {
+		return "snip"
+	}
+	if k == 21 {
+		return "const"
+	}
+	return ""
+}
+
+fn _parse_text_edit(fpath: str, ev: Json.Value) -> Option<types.FileTextEdit> {
+	if Json.kind(ev) != "object" || !Json.has(ev, "range") {
+		return Option.None
+	}
+	let range = Json.get(ev, "range")
+	let st = Json.get(range, "start")
+	let en = Json.get(range, "end")
+	return Option.Some(types.FileTextEdit {
+		path: fpath,
+		start_row: Json.i64_or(st, "line", 0),
+		start_col: Json.i64_or(st, "character", 0),
+		end_row: Json.i64_or(en, "line", 0),
+		end_col: Json.i64_or(en, "character", 0),
+		new_text: Json.str_or(ev, "newText", ""),
+	})
+}
+
+fn _parse_workspace_edit(res: Json.Value) -> [types.FileTextEdit] {
+	var out: [types.FileTextEdit] = []
+	if Json.kind(res) != "object" {
+		return out
+	}
+	if Json.has(res, "changes") {
+		let ch = Json.get(res, "changes")
+		if Json.kind(ch) == "object" {
+			for uri in Json.keys(ch) {
+				let fpath = uri_to_path(uri)
+				for ev in Json.array_items(Json.get(ch, uri)) {
+					match _parse_text_edit(fpath, ev) {
+						Option.Some(e) => {
+							out = push(out, e)
+						},
+						Option.None => {},
+					}
+				}
+			}
+		}
+	}
+	if len(out) == 0 && Json.has(res, "documentChanges") {
+		for dc in Json.array_items(Json.get(res, "documentChanges")) {
+			if Json.has(dc, "textDocument") && Json.has(dc, "edits") {
+				let uri = Json.path_str_or(dc, "textDocument.uri", "")
+				let fpath = uri_to_path(uri)
+				for ev in Json.array_items(Json.get(dc, "edits")) {
+					match _parse_text_edit(fpath, ev) {
+						Option.Some(e) => {
+							out = push(out, e)
+						},
+						Option.None => {},
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> void {
 	let doc = match Json.parse(payload) {
 		Result.Ok(v) => v,
@@ -308,6 +562,10 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
 				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no hover info"))
 			} else if tag == "def" {
 				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: definition not found"))
+			} else if tag == "comp" {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspCompletions([]))
+			} else if Str.starts_with(tag, "rename:") {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: rename returned no edits"))
 			} else if Str.starts_with(tag, "refs:") {
 				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no references found"))
 			}
@@ -347,6 +605,47 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
 			match loc_opt {
 				Option.Some(loc) => async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinition(loc)),
 				Option.None => async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: definition not found")),
+			}
+			return
+		}
+
+		if tag == "comp" {
+			let raw_items = if Json.kind(res) == "array" {
+				Json.array_items(res)
+			} else if Json.kind(res) == "object" && Json.has(res, "items") {
+				Json.array_items(Json.get(res, "items"))
+			} else {
+				[]
+			}
+			var citems: [types.CompletionItem] = []
+			for ci in raw_items {
+				if len(citems) >= 32 {
+					break
+				}
+				let label = Json.str_or(ci, "label", "")
+				if label != "" {
+					let ins = Json.str_or(ci, "insertText", label)
+					let det = Json.str_or(ci, "detail", "")
+					let k = _completion_kind_label(Json.i64_or(ci, "kind", 0))
+					citems = push(citems, types.CompletionItem {
+						label: label,
+						insert_text: ins,
+						detail: det,
+						kind: k,
+					})
+				}
+			}
+			async_jobs.bus_push!(bus, async_jobs.BgEvent.LspCompletions(citems))
+			return
+		}
+
+		if Str.starts_with(tag, "rename:") {
+			let new_name = Str.substr(tag, 7, len(tag) - 7)
+			let edits = _parse_workspace_edit(res)
+			if len(edits) > 0 {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspRename((new_name, edits)))
+			} else {
+				async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: rename returned no edits"))
 			}
 			return
 		}
@@ -621,6 +920,53 @@ pub fn request_references!(mgr: LspManager, file_path: str, row0: i64, col0: i64
 	return true
 }
 
+pub fn request_completion!(mgr: LspManager, file_path: str, row0: i64, col0: i64) -> bool {
+	let lang_id = detect_language(file_path)
+	let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+		Option.Some(c) => c,
+		Option.None => return false,
+	}
+	let _ = _send_request!(client, "comp", "textDocument/completion", _pos_params(path_to_uri(abs_path!(file_path)), row0, col0))
+	return true
+}
+
+pub fn request_rename!(mgr: LspManager, file_path: str, row0: i64, col0: i64, new_name: str) -> bool {
+	let lang_id = detect_language(file_path)
+	let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+		Option.Some(c) => c,
+		Option.None => return false,
+	}
+	let params = Json.object([
+		Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(path_to_uri(abs_path!(file_path))))])),
+		Json.entry("position", Json.object([
+			Json.entry("line", Json.encode_i64(row0)),
+			Json.entry("character", Json.encode_i64(col0)),
+		])),
+		Json.entry("newName", Json.encode_str(new_name)),
+	])
+	let _ = _send_request!(client, "rename:${new_name}", "textDocument/rename", params)
+	return true
+}
+
+pub fn status_summary!(mgr: LspManager) -> str {
+	let cs = Sync.with_mutex!(mgr.mu, || Map.values(cell_get!(mgr.clients)))
+	var names: [str] = []
+	for c in cs {
+		if cell_get!(c.alive) {
+			names = push(names, "${c.lang_id}:${c.server_name}")
+		}
+	}
+	var existing_dirs: [str] = []
+	for d in extra_lsp_bin_dirs!() {
+		if Fs.is_dir!(d) {
+			existing_dirs = push(existing_dirs, d)
+		}
+	}
+	let active = if len(names) > 0 { Str.join(names, ", ") } else { "none" }
+	let mason_part = if len(existing_dirs) > 0 { " | search: ${Str.join(existing_dirs, ", ")}" } else { "" }
+	return "LSP active: ${active}${mason_part}"
+}
+
 pub fn shutdown_all!(mgr: LspManager) -> void {
 	let cs = Sync.with_mutex!(mgr.mu, || Map.values(cell_get!(mgr.clients)))
 	for c in cs {
@@ -629,5 +975,36 @@ pub fn shutdown_all!(mgr: LspManager) -> void {
 		_send_notification!(c, "exit", Json.null())
 		Os.proc_close_stdin!(c.proc)
 		Os.proc_kill!(c.proc)
+	}
+}
+
+fn test_mason_lsp_discovery!() -> void {
+	let tmp = match Fs.temp_dir!("dew-mason-test-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+	let prev_mason = Os.env!("MASON")
+	defer {
+		if prev_mason == "" {
+			let _ = Os.unset_env!("MASON")
+		} else {
+			let _ = Os.set_env!("MASON", prev_mason)
+		}
+	}
+	let bin_dir = "${tmp}/bin"
+	let _ = Fs.mkdir_all!(bin_dir)
+	let fake_lsp = "${bin_dir}/dew-fake-mason-lsp"
+	let _ = Fs.write_file!(fake_lsp, "#!/bin/sh\nexit 0\n")
+	let _ = Os.set_env!("MASON", tmp)
+
+	match find_lsp_bin!("dew-fake-mason-lsp") {
+		Option.Some(found) => Test.assert_eq_str!(found, fake_lsp, "find_lsp_bin! should locate binaries inside $MASON/bin"),
+		Option.None => Test.fail!("expected find_lsp_bin! to find fake binary in $MASON/bin"),
 	}
 }

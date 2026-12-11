@@ -36,6 +36,65 @@ pub enum PickerMode {
 	Diagnostics,
 	Buffers,
 	Marks,
+	Symbols,
+}
+
+// Single AST node range returned by dew-ts node_at (1-based lines, 0-based cols).
+pub struct AstRange {
+	kind: str,
+	name: str,
+	start_line: i64,
+	start_col: i64,
+	end_line: i64,
+	end_col: i64,
+}
+
+// Single autocomplete candidate (from LSP textDocument/completion or SQLite AST fallback).
+pub struct CompletionItem {
+	label: str,
+	insert_text: str,
+	detail: str,
+	kind: str,
+}
+
+// Single cross-file text replacement (0-based rows & cols, from LSP textDocument/rename or AST rename).
+pub struct FileTextEdit {
+	path: str,
+	start_row: i64,
+	start_col: i64,
+	end_row: i64,
+	end_col: i64,
+	new_text: str,
+}
+
+// Pure RFC 4648 Base64 encoder for OSC-52 system clipboard sequences.
+pub fn base64_encode(raw: str) -> str {
+	let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	let n = len(raw)
+	if n == 0 {
+		return ""
+	}
+	var out: [str] = []
+	var i = 0
+	while i < n {
+		let b0 = Str.byte_at(raw, i)
+		let has1 = i + 1 < n
+		let has2 = i + 2 < n
+		let b1 = if has1 { Str.byte_at(raw, i + 1) } else { 0 }
+		let b2 = if has2 { Str.byte_at(raw, i + 2) } else { 0 }
+
+		let c0 = b0 / 4
+		let c1 = ((b0 % 4) * 16) + (b1 / 16)
+		let c2 = ((b1 % 16) * 4) + (b2 / 64)
+		let c3 = b2 % 64
+
+		out = push(out, Str.substr(alphabet, c0, 1))
+		out = push(out, Str.substr(alphabet, c1, 1))
+		out = push(out, if has1 { Str.substr(alphabet, c2, 1) } else { "=" })
+		out = push(out, if has2 { Str.substr(alphabet, c3, 1) } else { "=" })
+		i += 3
+	}
+	return Str.join(out, "")
 }
 
 // One open buffer tab inside the multi-buffer workspace (each keeps its own COW branching undo tree!).
