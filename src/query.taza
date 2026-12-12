@@ -1,0 +1,542 @@
+import ast_db
+import core.apply_parse
+import core.ast_graph
+import core.types
+import std.Db
+import std.Fs
+import std.Json
+import std.Str
+import std.Test
+import taza_db
+import ts_client
+
+extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn taza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn taza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn taza_db_step!(stmt: Db.Stmt) -> i64
+extern fn taza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn taza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+pub struct QueryRow {
+	title: str,
+	detail: str,
+	rel_path: str,
+	full_path: str,
+	line: i64,
+	col: i64,
+	extra: str,
+}
+
+fn _open_ro_index!(root_dir: str) -> Option<Db.Db> {
+	let db_path = ast_db.index_db_path(root_dir)
+	if !Fs.is_file!(db_path) {
+		return Option.None
+	}
+	let db = match Db.open!(db_path) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return Option.None,
+	}
+	let _ = Db.exec!(db, "PRAGMA query_only = ON")
+	return Option.Some(db)
+}
+
+fn _taza_caller_name(name: str, qname: str) -> str {
+	if name != "" {
+		return name
+	}
+	let slash = Str.find(qname, "/")
+	if slash > 0 {
+		return Str.substr(qname, 0, slash)
+	}
+	return qname
+}
+
+fn _load_taza_call_edges!(root_dir: str) -> [ast_graph.CallEdgeRef] {
+	var out: [ast_graph.CallEdgeRef] = []
+	let found = match taza_db.find_project_db!(root_dir) {
+		Option.Some(p) => p,
+		Option.None => return out,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return out,
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT COALESCE(r.name, ''), COALESCE(r.qname, ''), m.path, c.name, COALESCE(r.start_line, 1) FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN nodes c ON c.id = e.dst_node_id JOIN modules m ON m.id = r.module_id WHERE e.kind = 'calls' AND r.tombstoned = 0 AND c.tombstoned = 0 AND m.path NOT LIKE 'std/%'"
+	)
+	while taza_db_step!(stmt) == 1 {
+		let caller = _taza_caller_name(taza_db_col_str(stmt, 0), taza_db_col_str(stmt, 1))
+		let mpath = taza_db_col_str(stmt, 2)
+		let callee = taza_db_col_str(stmt, 3)
+		let ln = taza_db_col_i64(stmt, 4)
+		let rel = ast_db.rel_to_root(mpath, found.1)
+		if caller != "" && callee != "" {
+			out = push(out, ast_graph.CallEdgeRef {
+				caller: caller,
+				caller_path: rel,
+				callee: callee,
+				line: ln,
+				dst_raw: callee,
+			})
+		}
+	}
+	return out
+}
+
+pub fn run_query!(root_dir: str, cmd: apply_parse.QueryCmd) -> Result<[QueryRow], str> {
+	var rows: [QueryRow] = []
+
+	match cmd.preset {
+		apply_parse.QueryPreset.Callers => {
+			match _open_ro_index!(root_dir) {
+				Option.Some(db) => {
+					let stmt = taza_db_prepare!(
+						db,
+						"SELECT DISTINCT e.src_name, f.path, e.line, e.col, e.dst_raw FROM ts_edges e JOIN ts_files f ON f.id = e.file_id WHERE e.kind = 'calls' AND e.dst_name = ?1 ORDER BY f.path, e.line LIMIT 200"
+					)
+					taza_db_bind_str!(stmt, 1, cmd.arg)
+					while taza_db_step!(stmt) == 1 {
+						let caller = taza_db_col_str(stmt, 0)
+						let rel = taza_db_col_str(stmt, 1)
+						let ln = taza_db_col_i64(stmt, 2)
+						let col = taza_db_col_i64(stmt, 3)
+						let raw = taza_db_col_str(stmt, 4)
+						let lbl = if caller != "" { caller } else { "<top-level>" }
+						rows = push(rows, QueryRow {
+							title: "← ${lbl}",
+							detail: "${rel}:${ln}",
+							rel_path: rel,
+							full_path: ast_db.full_path(rel, root_dir),
+							line: ln,
+							col: col,
+							extra: raw,
+						})
+					}
+				},
+				Option.None => {},
+			}
+			// Fallback to .taza/taza.db for Taza projects
+			if len(rows) == 0 {
+				let tedges = _load_taza_call_edges!(root_dir)
+				for e in tedges {
+					if e.callee == cmd.arg {
+						rows = push(rows, QueryRow {
+							title: "← ${e.caller}",
+							detail: "${e.caller_path}:${e.line}",
+							rel_path: e.caller_path,
+							full_path: ast_db.full_path(e.caller_path, root_dir),
+							line: e.line,
+							col: 0,
+							extra: e.dst_raw,
+						})
+					}
+				}
+			}
+			return Result.Ok(rows)
+		},
+		apply_parse.QueryPreset.Callees => {
+			match _open_ro_index!(root_dir) {
+				Option.Some(db) => {
+					let stmt = taza_db_prepare!(
+						db,
+						"SELECT DISTINCT e.dst_name, e.dst_raw, f.path, e.line, e.col, COALESCE((SELECT df.path FROM ts_nodes dn JOIN ts_files df ON df.id = dn.file_id WHERE dn.is_decl = 1 AND dn.name = e.dst_name ORDER BY CASE WHEN dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' THEN 0 ELSE 1 END, dn.id ASC LIMIT 1), ''), COALESCE((SELECT dn.start_line FROM ts_nodes dn WHERE dn.is_decl = 1 AND dn.name = e.dst_name ORDER BY CASE WHEN dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' THEN 0 ELSE 1 END, dn.id ASC LIMIT 1), 0) FROM ts_edges e JOIN ts_files f ON f.id = e.file_id WHERE e.kind = 'calls' AND e.src_name = ?1 ORDER BY e.line, e.dst_name LIMIT 200"
+					)
+					taza_db_bind_str!(stmt, 1, cmd.arg)
+					while taza_db_step!(stmt) == 1 {
+						let callee = taza_db_col_str(stmt, 0)
+						let raw = taza_db_col_str(stmt, 1)
+						let call_rel = taza_db_col_str(stmt, 2)
+						let call_ln = taza_db_col_i64(stmt, 3)
+						let call_col = taza_db_col_i64(stmt, 4)
+						let def_rel = taza_db_col_str(stmt, 5)
+						let def_ln = taza_db_col_i64(stmt, 6)
+						let jrel = if def_rel != "" && def_ln > 0 { def_rel } else { call_rel }
+						let jln = if def_rel != "" && def_ln > 0 { def_ln } else { call_ln }
+						let jcol = if def_rel != "" && def_ln > 0 { 0 } else { call_col }
+						let disp = if raw != "" && raw != callee { raw } else { callee }
+						rows = push(rows, QueryRow {
+							title: "→ ${disp}",
+							detail: "${jrel}:${jln}",
+							rel_path: jrel,
+							full_path: ast_db.full_path(jrel, root_dir),
+							line: jln,
+							col: jcol,
+							extra: "called at ${call_rel}:${call_ln}",
+						})
+					}
+				},
+				Option.None => {},
+			}
+			if len(rows) == 0 {
+				let found = taza_db.find_project_db!(root_dir)
+				match found {
+					Option.Some(pair) => {
+						match Db.open!(pair.0) {
+							Result.Ok(db) => {
+								let stmt = taza_db_prepare!(
+									db,
+									"SELECT DISTINCT c.name, m.path, COALESCE(c.start_line, 1) FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN nodes c ON c.id = e.dst_node_id JOIN modules m ON m.id = c.module_id WHERE e.kind = 'calls' AND r.tombstoned = 0 AND c.tombstoned = 0 AND r.name = ?1 AND m.path NOT LIKE 'std/%' ORDER BY m.path, c.start_line LIMIT 120"
+								)
+								taza_db_bind_str!(stmt, 1, cmd.arg)
+								while taza_db_step!(stmt) == 1 {
+									let callee = taza_db_col_str(stmt, 0)
+									let mpath = taza_db_col_str(stmt, 1)
+									let ln = taza_db_col_i64(stmt, 2)
+									let rel = ast_db.rel_to_root(mpath, pair.1)
+									rows = push(rows, QueryRow {
+										title: "→ ${callee}",
+										detail: "${rel}:${ln}",
+										rel_path: rel,
+										full_path: ast_db.full_path(rel, pair.1),
+										line: ln,
+										col: 0,
+										extra: "",
+									})
+								}
+							},
+							Result.Err(_) => {},
+						}
+					},
+					Option.None => {},
+				}
+			}
+			return Result.Ok(rows)
+		},
+		apply_parse.QueryPreset.Impact => {
+			let ts_edges = ast_db.load_all_call_edges!(root_dir)
+			let tz_edges = _load_taza_call_edges!(root_dir)
+			let edges = ts_edges + tz_edges
+			let hits = ast_graph.compute_impact(edges, cmd.arg, cmd.depth)
+			for h in hits {
+				rows = push(rows, QueryRow {
+					title: "[d${h.depth}] ${h.caller} (via ${h.via})",
+					detail: "${h.caller_path}:${h.line}",
+					rel_path: h.caller_path,
+					full_path: ast_db.full_path(h.caller_path, root_dir),
+					line: h.line,
+					col: 0,
+					extra: "depth=${h.depth}",
+				})
+			}
+			return Result.Ok(rows)
+		},
+		apply_parse.QueryPreset.Dupes => {
+			let db = match _open_ro_index!(root_dir) {
+				Option.Some(d) => d,
+				Option.None => return Result.Ok([]),
+			}
+			let stmt = taza_db_prepare!(
+				db,
+				"SELECT n.body_hash, f.path, n.name, n.kind, n.start_line, (SELECT COUNT(*) FROM ts_nodes n2 WHERE n2.is_decl = 1 AND n2.body_hash = n.body_hash AND (n2.end_line - n2.start_line) >= 1) AS copies FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.body_hash != '' AND (n.end_line - n.start_line) >= 1 AND (SELECT COUNT(*) FROM ts_nodes n2 WHERE n2.is_decl = 1 AND n2.body_hash = n.body_hash AND (n2.end_line - n2.start_line) >= 1) > 1 ORDER BY copies DESC, n.body_hash, f.path, n.start_line LIMIT 200"
+			)
+			while taza_db_step!(stmt) == 1 {
+				let bh = taza_db_col_str(stmt, 0)
+				let rel = taza_db_col_str(stmt, 1)
+				let name = taza_db_col_str(stmt, 2)
+				let kind = taza_db_col_str(stmt, 3)
+				let ln = taza_db_col_i64(stmt, 4)
+				let copies = taza_db_col_i64(stmt, 5)
+				let short_h = if len(bh) > 6 { Str.substr(bh, 0, 6) } else { bh }
+				rows = push(rows, QueryRow {
+					title: "[x${copies} #${short_h}] ${name} (${kind})",
+					detail: "${rel}:${ln}",
+					rel_path: rel,
+					full_path: ast_db.full_path(rel, root_dir),
+					line: ln,
+					col: 0,
+					extra: bh,
+				})
+			}
+			return Result.Ok(rows)
+		},
+		apply_parse.QueryPreset.Unused => {
+			let db = match _open_ro_index!(root_dir) {
+				Option.Some(d) => d,
+				Option.None => return Result.Ok([]),
+			}
+			let stmt = taza_db_prepare!(
+				db,
+				"SELECT path, kind, name, start_line FROM v_unreferenced_decls ORDER BY path, start_line LIMIT 250"
+			)
+			while taza_db_step!(stmt) == 1 {
+				let rel = taza_db_col_str(stmt, 0)
+				let kind = taza_db_col_str(stmt, 1)
+				let name = taza_db_col_str(stmt, 2)
+				let ln = taza_db_col_i64(stmt, 3)
+				if cmd.arg != "" && !Str.contains(name, cmd.arg) && !Str.contains(rel, cmd.arg) {
+					continue
+				}
+				rows = push(rows, QueryRow {
+					title: "${name} (${kind})",
+					detail: "${rel}:${ln}",
+					rel_path: rel,
+					full_path: ast_db.full_path(rel, root_dir),
+					line: ln,
+					col: 0,
+					extra: "unreferenced",
+				})
+			}
+			return Result.Ok(rows)
+		},
+		apply_parse.QueryPreset.Imports => {
+			let db = match _open_ro_index!(root_dir) {
+				Option.Some(d) => d,
+				Option.None => return Result.Ok([]),
+			}
+			let stmt = taza_db_prepare!(
+				db,
+				"SELECT path, module, start_line, lang FROM v_imports ORDER BY path, start_line LIMIT 300"
+			)
+			while taza_db_step!(stmt) == 1 {
+				let rel = taza_db_col_str(stmt, 0)
+				let mod_s = taza_db_col_str(stmt, 1)
+				let ln = taza_db_col_i64(stmt, 2)
+				let lang = taza_db_col_str(stmt, 3)
+				if cmd.arg != "" && !Str.contains(mod_s, cmd.arg) && !Str.contains(rel, cmd.arg) {
+					continue
+				}
+				rows = push(rows, QueryRow {
+					title: "${mod_s}",
+					detail: "${rel}:${ln}",
+					rel_path: rel,
+					full_path: ast_db.full_path(rel, root_dir),
+					line: ln,
+					col: 0,
+					extra: lang,
+				})
+			}
+			return Result.Ok(rows)
+		},
+		apply_parse.QueryPreset.Decls => {
+			match _open_ro_index!(root_dir) {
+				Option.Some(db) => {
+					let stmt = taza_db_prepare!(
+						db,
+						"SELECT path, kind, name, start_line, doc FROM v_decls WHERE kind NOT LIKE '%parameter%' ORDER BY path, start_line LIMIT 300"
+					)
+					while taza_db_step!(stmt) == 1 {
+						let rel = taza_db_col_str(stmt, 0)
+						let kind = taza_db_col_str(stmt, 1)
+						let name = taza_db_col_str(stmt, 2)
+						let ln = taza_db_col_i64(stmt, 3)
+						let doc = taza_db_col_str(stmt, 4)
+						if cmd.arg != "" && !Str.contains(name, cmd.arg) && !Str.contains(rel, cmd.arg) && !Str.contains(kind, cmd.arg) {
+							continue
+						}
+						let doc_s = if doc != "" { " — ${doc}" } else { "" }
+						rows = push(rows, QueryRow {
+							title: "${name} (${kind})${doc_s}",
+							detail: "${rel}:${ln}",
+							rel_path: rel,
+							full_path: ast_db.full_path(rel, root_dir),
+							line: ln,
+							col: 0,
+							extra: doc,
+						})
+					}
+				},
+				Option.None => {},
+			}
+			if len(rows) == 0 {
+				let syms = ast_db.lookup_taza_symbols!(root_dir)
+				for it in syms {
+					if cmd.arg != "" && !Str.contains(it.title, cmd.arg) && !Str.contains(it.subtitle, cmd.arg) {
+						continue
+					}
+					rows = push(rows, QueryRow {
+						title: it.title,
+						detail: it.subtitle,
+						rel_path: ast_db.rel_to_root(it.path, root_dir),
+						full_path: it.path,
+						line: it.line,
+						col: it.col,
+						extra: "",
+					})
+				}
+			}
+			return Result.Ok(rows)
+		},
+		apply_parse.QueryPreset.Mutations => {
+			let db = match _open_ro_index!(root_dir) {
+				Option.Some(d) => d,
+				Option.None => return Result.Ok([]),
+			}
+			if cmd.arg != "" {
+				let stmt = taza_db_prepare!(
+					db,
+					"SELECT path, name, event_kind, version, line, col FROM v_var_lifecycle WHERE name = ?1 ORDER BY path, scope_id, ordinal LIMIT 200"
+				)
+				taza_db_bind_str!(stmt, 1, cmd.arg)
+				while taza_db_step!(stmt) == 1 {
+					let rel = taza_db_col_str(stmt, 0)
+					let vname = taza_db_col_str(stmt, 1)
+					let kind = taza_db_col_str(stmt, 2)
+					let ver = taza_db_col_i64(stmt, 3)
+					let ln = taza_db_col_i64(stmt, 4)
+					let col = taza_db_col_i64(stmt, 5)
+					rows = push(rows, QueryRow {
+						title: "v${ver} ${vname} (${kind})",
+						detail: "${rel}:${ln}",
+						rel_path: rel,
+						full_path: ast_db.full_path(rel, root_dir),
+						line: ln,
+						col: col,
+						extra: kind,
+					})
+				}
+				return Result.Ok(rows)
+			}
+			let stmt = taza_db_prepare!(
+				db,
+				"SELECT path, name, writes, first_line FROM v_reassigned_symbols ORDER BY writes DESC, path, first_line LIMIT 200"
+			)
+			while taza_db_step!(stmt) == 1 {
+				let rel = taza_db_col_str(stmt, 0)
+				let vname = taza_db_col_str(stmt, 1)
+				let writes = taza_db_col_i64(stmt, 2)
+				let ln = taza_db_col_i64(stmt, 3)
+				rows = push(rows, QueryRow {
+					title: "${vname} (${writes} write(s))",
+					detail: "${rel}:${ln}",
+					rel_path: rel,
+					full_path: ast_db.full_path(rel, root_dir),
+					line: ln,
+					col: 0,
+					extra: "${writes} writes",
+				})
+			}
+			return Result.Ok(rows)
+		},
+	}
+}
+
+pub fn rows_to_picker(rows: [QueryRow]) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	for r in rows {
+		out = push(out, types.PickerItem {
+			title: r.title,
+			subtitle: r.detail,
+			path: r.full_path,
+			line: r.line,
+			col: r.col,
+		})
+	}
+	return out
+}
+
+pub fn format_rows_text(rows: [QueryRow]) -> str {
+	var lines: [str] = []
+	for r in rows {
+		let extra_s = if r.extra != "" && !Str.contains(r.title, r.extra) && !Str.contains(r.detail, r.extra) {
+			"  (${r.extra})"
+		} else {
+			""
+		}
+		lines = push(lines, "${r.detail}  ${r.title}${extra_s}")
+	}
+	return Str.join(lines, "\n")
+}
+
+pub fn format_rows_json(rows: [QueryRow]) -> str {
+	var items: [str] = []
+	for r in rows {
+		items = push(items, Json.object([
+			Json.entry("path", Json.encode_str(r.rel_path)),
+			Json.entry("line", Json.encode_i64(r.line)),
+			Json.entry("col", Json.encode_i64(r.col)),
+			Json.entry("title", Json.encode_str(r.title)),
+			Json.entry("detail", Json.encode_str(r.detail)),
+			Json.entry("extra", Json.encode_str(r.extra)),
+		]))
+	}
+	return "[" + Str.join(items, ",") + "]"
+}
+
+fn test_query_presets_e2e!() -> void {
+	match ts_client.find_sidecar_bin!() {
+		Option.None => return,
+		Option.Some(_) => {},
+	}
+	let tmp = match Fs.temp_dir!("dew-query-e2e-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+	let client = match ts_client.start!(tmp) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	defer {
+		ts_client.shutdown!(Option.Some(client))
+	}
+	if !ts_client.has_parser!(client, "c") {
+		return
+	}
+
+	let src_a = "// leaf helper\nint leaf(int x) {\n    return x + 1;\n}\nint mid(int x) {\n    return leaf(x) * 2;\n}\nint dup_one(int x) {\n    int y = x + 10;\n    return y * 3;\n}\n"
+	let src_b = "#include <stdint.h>\nint top_entry(int x) {\n    return mid(x);\n}\nint dup_two(int x) {\n    // formatting + comment differ, body_hash still matches!\n    int y =   x + 10;\n    return y * 3;\n}\nint orphan_fn(void) {\n    return 99;\n}\n"
+	let _ = Fs.write_file!("${tmp}/a.c", src_a)
+	let _ = Fs.write_file!("${tmp}/b.c", src_b)
+	let _ = ts_client.index_workspace_sync!(client, true)
+
+	// 1. callers of leaf -> mid
+	match run_query!(tmp, apply_parse.QueryCmd { preset: apply_parse.QueryPreset.Callers, arg: "leaf", depth: 6, json_out: false, reindex: false }) {
+		Result.Ok(rs) => {
+			Test.assert_eq_i64!(len(rs), 1, "leaf has 1 direct caller")
+			Test.assert_contains!(rs[0].title, "mid", "caller of leaf is mid")
+		},
+		Result.Err(e) => Test.fail!("callers failed: ${e}"),
+	}
+
+	// 2. impact of leaf -> mid (d1) and top_entry (d2)
+	match run_query!(tmp, apply_parse.QueryCmd { preset: apply_parse.QueryPreset.Impact, arg: "leaf", depth: 6, json_out: false, reindex: false }) {
+		Result.Ok(rs) => {
+			Test.assert_eq_i64!(len(rs), 2, "leaf transitive impact has 2 callers")
+			Test.assert_contains!(rs[0].title, "[d1] mid", "depth 1 is mid")
+			Test.assert_contains!(rs[1].title, "[d2] top_entry", "depth 2 is top_entry")
+		},
+		Result.Err(e) => Test.fail!("impact failed: ${e}"),
+	}
+
+	// 3. dupes -> dup_one and dup_two match despite whitespace/comment differences!
+	match run_query!(tmp, apply_parse.QueryCmd { preset: apply_parse.QueryPreset.Dupes, arg: "", depth: 6, json_out: false, reindex: false }) {
+		Result.Ok(rs) => {
+			Test.assert_eq_i64!(len(rs), 2, "expected dup_one and dup_two to share body_hash")
+		},
+		Result.Err(e) => Test.fail!("dupes failed: ${e}"),
+	}
+
+	// 4. unused -> includes orphan_fn, excludes leaf & mid
+	match run_query!(tmp, apply_parse.QueryCmd { preset: apply_parse.QueryPreset.Unused, arg: "", depth: 6, json_out: false, reindex: false }) {
+		Result.Ok(rs) => {
+			var saw_orphan = false
+			var saw_leaf = false
+			for r in rs {
+				if Str.contains(r.title, "orphan_fn") {
+					saw_orphan = true
+				}
+				if Str.contains(r.title, "leaf ") {
+					saw_leaf = true
+				}
+			}
+			Test.assert_true!(saw_orphan, "orphan_fn should be reported unused")
+			Test.assert_false!(saw_leaf, "leaf is called and must not be unused")
+		},
+		Result.Err(e) => Test.fail!("unused failed: ${e}"),
+	}
+
+	// 5. imports -> finds stdint.h
+	match run_query!(tmp, apply_parse.QueryCmd { preset: apply_parse.QueryPreset.Imports, arg: "stdint", depth: 6, json_out: false, reindex: false }) {
+		Result.Ok(rs) => {
+			Test.assert_eq_i64!(len(rs), 1, "expected 1 stdint import")
+			Test.assert_eq_str!(rs[0].title, "stdint.h", "import module name")
+		},
+		Result.Err(e) => Test.fail!("imports failed: ${e}"),
+	}
+}

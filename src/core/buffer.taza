@@ -1078,8 +1078,15 @@ pub fn apply_text_edits(buf: Buffer, edits: [(Span, str)]) -> Buffer {
 	})
 	var b = buf
 	for ed in sorted {
-		let (after_del, _) = delete_span(b, ed.0)
-		b = insert_str(after_del, ed.1)
+		let sp = normalize_span(ed.0.start, ed.0.end)
+		let s = clamp_pos(b, sp.start, true)
+		let e = clamp_pos(b, sp.end, true)
+		let at_pos = if pos_cmp(s, e) == 0 {
+			move_to(b, s.row, s.col, true)
+		} else {
+			delete_span(b, ed.0).0
+		}
+		b = insert_str(at_pos, ed.1)
 	}
 	return clamp_cursor(b, false)
 }

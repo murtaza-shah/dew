@@ -1,8 +1,10 @@
 import ast_db
 import async_jobs
+import core.ast_graph
 import core.highlight
 import core.oil
 import core.types
+import core.var_lifecycle
 import std.Fs
 import std.Json
 import std.Map
@@ -268,10 +270,10 @@ pub fn has_parser!(client: TsClient, lang: str) -> bool {
 	return false
 }
 
-fn _decode_ast(doc: Json.Value) -> [ast_db.AstNode] {
-	var nodes: [ast_db.AstNode] = []
+fn _decode_ast(doc: Json.Value) -> [ast_graph.AstNode] {
+	var nodes: [ast_graph.AstNode] = []
 	for it in Json.array_items(Json.get(doc, "ast")) {
-		nodes = push(nodes, ast_db.AstNode {
+		nodes = push(nodes, ast_graph.AstNode {
 			local_id: Json.i64_or(it, "id", 0),
 			parent_id: Json.i64_or(it, "parent", 0),
 			kind: Json.str_or(it, "kind", ""),
@@ -282,9 +284,27 @@ fn _decode_ast(doc: Json.Value) -> [ast_db.AstNode] {
 			end_col: Json.i64_or(it, "ec", 0),
 			is_decl: Json.i64_or(it, "decl", 0),
 			is_ref: Json.i64_or(it, "ref", 0),
+			sig_hash: Json.str_or(it, "sh", ""),
+			body_hash: Json.str_or(it, "bh", ""),
+			doc: Json.str_or(it, "doc", ""),
+			doc_start_line: Json.i64_or(it, "doc_sl", 0),
 		})
 	}
 	return nodes
+}
+
+fn _decode_var_events(doc: Json.Value) -> [var_lifecycle.RawVarEvent] {
+	var out: [var_lifecycle.RawVarEvent] = []
+	for it in Json.array_items(Json.get(doc, "var_events")) {
+		out = push(out, var_lifecycle.RawVarEvent {
+			scope_id: Json.i64_or(it, "scope", 0),
+			name: Json.str_or(it, "name", ""),
+			kind: Json.str_or(it, "kind", ""),
+			line: Json.i64_or(it, "sl", 1),
+			col: Json.i64_or(it, "sc", 0),
+		})
+	}
+	return out
 }
 
 fn _decode_highlights(doc: Json.Value) -> Map<i64, [highlight.TokenSpan]> {
@@ -308,6 +328,33 @@ fn _decode_highlights(doc: Json.Value) -> Map<i64, [highlight.TokenSpan]> {
 		}
 	}
 	return hl
+}
+
+// Parse in-memory text via dew-ts and return flat AST nodes WITHOUT writing to .dew/index.db
+// (used by `dew diff` to parse base git revisions in memory!).
+pub fn parse_ast_in_memory!(client: TsClient, file_path: str, text: str) -> [ast_graph.AstNode] {
+	let lang = detect_ts_language(file_path)
+	if lang == "" || !has_parser!(client, lang) {
+		return []
+	}
+	let doc = match _rpc!(client, |id| {
+		Json.object([
+			Json.entry("id", Json.encode_i64(id)),
+			Json.entry("op", Json.encode_str("parse")),
+			Json.entry("path", Json.encode_str(file_path)),
+			Json.entry("lang", Json.encode_str(lang)),
+			Json.entry("text", Json.encode_str(text)),
+			Json.entry("want_ast", Json.encode_bool(true)),
+			Json.entry("want_highlights", Json.encode_bool(false)),
+		])
+	}) {
+		Option.Some(v) => v,
+		Option.None => return [],
+	}
+	if !Json.bool_or(doc, "ok", false) {
+		return []
+	}
+	return _decode_ast(doc)
 }
 
 // Parse in-memory buffer via dew-ts, persist AST into .dew/index.db, and return per-line highlight spans + node count.
@@ -340,9 +387,10 @@ pub fn parse_and_index!(
 		return (empty_hl, 0)
 	}
 	let nodes = _decode_ast(doc)
+	let var_evs = _decode_var_events(doc)
 	let rel = ast_db.rel_to_root(file_path, client.root_dir)
 	let has_err = Json.bool_or(doc, "has_error", false)
-	let _ = ast_db.upsert_file_ast!(client.root_dir, rel, lang, 0, len(text), has_err, nodes)
+	let _ = ast_db.upsert_file_ast_with_vars!(client.root_dir, rel, lang, 0, len(text), has_err, nodes, var_evs)
 	let hl = if want_highlights { _decode_highlights(doc) } else { empty_hl }
 	return (hl, len(nodes))
 }
@@ -432,9 +480,10 @@ pub fn index_workspace_sync!(client: TsClient, force: bool) -> (i64, i64) {
 			continue
 		}
 		let nodes = _decode_ast(doc)
+		let var_evs = _decode_var_events(doc)
 		let mtime = Json.i64_or(doc, "mtime", 0)
 		let has_err = Json.bool_or(doc, "has_error", false)
-		match ast_db.upsert_file_ast!(root, rel, lang, mtime, sz, has_err, nodes) {
+		match ast_db.upsert_file_ast_with_vars!(root, rel, lang, mtime, sz, has_err, nodes, var_evs) {
 			Result.Ok(n) => {
 				indexed_files += 1
 				total_nodes += n
@@ -494,6 +543,43 @@ pub fn query_node_at!(client: TsClient, file_path: str, text: str, row0: i64, co
 		})
 	}
 	return out
+}
+
+// Verify syntax of candidate buffer text via dew-ts `verify` op (returns (has_error, errors)).
+// If no Tree-sitter parser is available for file_path's language, returns Ok((false, [])) so unsupported languages aren't blocked.
+pub fn verify!(client: TsClient, file_path: str, text: str) -> Result<(bool, [types.SyntaxErr]), str> {
+	let lang = detect_ts_language(file_path)
+	if lang == "" || !has_parser!(client, lang) {
+		return Result.Ok((false, []))
+	}
+	let doc = match _rpc!(client, |id| {
+		Json.object([
+			Json.entry("id", Json.encode_i64(id)),
+			Json.entry("op", Json.encode_str("verify")),
+			Json.entry("path", Json.encode_str(file_path)),
+			Json.entry("lang", Json.encode_str(lang)),
+			Json.entry("text", Json.encode_str(text)),
+		])
+	}) {
+		Option.Some(v) => v,
+		Option.None => return Result.Err("dew-ts sidecar did not respond to verify"),
+	}
+	if !Json.bool_or(doc, "ok", false) {
+		return Result.Err(Json.str_or(doc, "error", "verify failed"))
+	}
+	let has_err = Json.bool_or(doc, "has_error", false)
+	var errs: [types.SyntaxErr] = []
+	for it in Json.array_items(Json.get(doc, "errors")) {
+		errs = push(errs, types.SyntaxErr {
+			start_line: Json.i64_or(it, "sl", 1),
+			start_col: Json.i64_or(it, "sc", 0),
+			end_line: Json.i64_or(it, "el", 1),
+			end_col: Json.i64_or(it, "ec", 0),
+			kind: Json.str_or(it, "kind", "ERROR"),
+			missing: Json.bool_or(it, "missing", false),
+		})
+	}
+	return Result.Ok((has_err, errs))
 }
 
 pub fn status_summary!(client_opt: Option<TsClient>, root_dir: str) -> str {
@@ -583,5 +669,20 @@ fn test_ts_sidecar_end_to_end!() -> void {
 		Test.assert_true!(len(comps) >= 1 && comps[0].label == "dot", "AST completion finds 'dot'")
 		let ren_edits = ast_db.lookup_file_ident_edits!(tmp, c_path, "dot", "dot_prod")
 		Test.assert_true!(len(ren_edits) >= 2, "AST rename finds def + call occurrences of 'dot'")
+
+		// Verify Phase 3 polyglot variable lifecycle across two scopes in C (init, assign, ++, field_assign)
+		let var_c = "struct P { int x; };\nint f1(struct P p) {\n    int acc = 0;\n    acc = acc + 1;\n    acc++;\n    p.x += 5;\n    return acc + p.x;\n}\nint f2(void) {\n    int acc = 10;\n    acc += 2;\n    return acc;\n}\n"
+		let vc_path = "${tmp}/vars.c"
+		let _ = Fs.write_file!(vc_path, var_c)
+		let _ = parse_and_index!(client, vc_path, var_c, false)
+		let evs_f1 = ast_db.lookup_var_lifecycle!(tmp, vc_path, "acc", 4)
+		Test.assert_eq_i64!(len(evs_f1), 3, "acc in f1 has init + assign + ++ (3 events, isolated from f2)")
+		Test.assert_eq_str!(evs_f1[0].kind, "init", "v0 is init")
+		Test.assert_eq_i64!(evs_f1[2].version, 2, "third event is v2")
+		let evs_f2 = ast_db.lookup_var_lifecycle!(tmp, vc_path, "acc", 11)
+		Test.assert_eq_i64!(len(evs_f2), 2, "acc in f2 has init + assign (2 events, isolated from f1)")
+		let evs_p = ast_db.lookup_var_lifecycle!(tmp, vc_path, "p", 6)
+		Test.assert_eq_i64!(len(evs_p), 2, "p has param init + field_assign")
+		Test.assert_eq_str!(evs_p[1].kind, "field_assign", "p.x += 5 is field_assign")
 	}
 }

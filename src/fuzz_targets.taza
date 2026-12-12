@@ -1,3 +1,5 @@
+import core.apply_parse
+import core.ast_diff
 import core.buffer
 import core.config
 import core.highlight
@@ -224,12 +226,43 @@ pub fn fuzz_history_model(tape: Prop.Tape) -> Prop.Verdict {
 	return Prop.fuzz_model(_fuzz_hist_model(), tape, 30)
 }
 
+// ==================== 7. RAW BYTE FUZZ: APPLY/QUERY PARSER + PICKER TRUNCATION ====================
+
+pub fn fuzz_apply_query_and_picker(raw: str) -> bool {
+	let _ = apply_parse.parse_apply_cmd(raw, false, false)
+	let _ = apply_parse.parse_apply_cmd(raw, true, true)
+	let _ = apply_parse.parse_query_cmd(raw, false)
+	let _ = apply_parse.parse_query_cmd(raw, true)
+	let _ = apply_parse.parse_target(raw)
+	let _ = ast_diff.parse_diff_cmd(raw)
+	let _ = ast_diff.parse_slice_cmd(raw, false)
+	let _ = ast_diff.parse_slice_cmd(raw, true)
+	for mode in [types.PickerTruncMode.End, types.PickerTruncMode.Middle, types.PickerTruncMode.Start] {
+		let tr = types.truncate_for_picker(raw, 18, mode)
+		if types.utf8_char_count(tr) > 18 {
+			return false
+		}
+		let (t_out, s_out) = render.format_picker_row(raw, raw, 32, mode)
+		let tw = types.utf8_char_count(t_out)
+		let sw = types.utf8_char_count(s_out)
+		if s_out == "" {
+			if tw > 32 {
+				return false
+			}
+		} else if tw + 2 + sw > 32 {
+			return false
+		}
+	}
+	return true
+}
+
 // Smoke test so `taza test` always compiles and validates all fuzz targets against bitrot!
 fn test_fuzz_targets_smoke!() -> void {
 	Test.assert_true!(fuzz_dew_toml("[[rule]]\nname=\"a\"\nsql=\"\"\"SELECT 1\"\"\"\n"), "fuzz_dew_toml smoke")
 	Test.assert_true!(fuzz_highlight_spans("fn main!() { return \"hi\" } // ok"), "fuzz_highlight_spans smoke")
 	Test.assert_true!(fuzz_oil_diff("a/\nb.taza\na/\nc.taza\n"), "fuzz_oil_diff smoke")
 	Test.assert_true!(fuzz_editor_keys("ixyz\x1buj:set syntax!\r"), "fuzz_editor_keys smoke")
+	Test.assert_true!(fuzz_apply_query_and_picker("replace src/a.c::foo \"int foo() { return 1; }\" --force"), "fuzz_apply_query_and_picker smoke")
 	match fuzz_buffer_model(Prop.tape_from_bytes("abcdefghijkl")) {
 		Prop.Verdict.Fail(msg) => Test.fail!("fuzz_buffer_model failed: ${msg}"),
 		_ => {},

@@ -1,10 +1,12 @@
 import ast_db
 import async_jobs
+import core.ast_diff
 import core.oil
 import core.rules_parse
 import core.types
 import std.Db
 import std.Fs
+import std.Map
 import std.Str
 import std.Test
 import ts_client
@@ -100,6 +102,59 @@ fn _call_matches(actual: str, forbidden: str) -> bool {
 		return true
 	}
 	return false
+}
+
+fn _strip_ext(p: str) -> str {
+	let n = len(p)
+	var i = n - 1
+	while i >= 0 {
+		let b = Str.byte_at(p, i)
+		if b == 46 {
+			return Str.substr(p, 0, i)
+		}
+		if b == 47 {
+			break
+		}
+		i -= 1
+	}
+	return p
+}
+
+fn _basename_of(p: str) -> str {
+	let n = len(p)
+	var i = n - 1
+	while i >= 0 && Str.byte_at(p, i) != 47 {
+		i -= 1
+	}
+	return if i >= 0 { Str.substr(p, i + 1, n - i - 1) } else { p }
+}
+
+fn _resolve_import_target(src_path: str, raw_mod: str, indexed_files: [str]) -> str {
+	var clean = Str.trim(raw_mod)
+	if Str.starts_with(clean, "./") {
+		clean = Str.substr(clean, 2, len(clean) - 2)
+	}
+	if clean == "" {
+		return ""
+	}
+	let clean_slash = Str.replace(clean, ".", "/")
+	let clean_noext = _strip_ext(clean)
+	let src_dir = _parent_dir(src_path)
+	let rel_cand = if src_dir != "" { "${src_dir}/${clean}" } else { clean }
+	let rel_noext = _strip_ext(rel_cand)
+
+	for f in indexed_files {
+		if f == src_path {
+			continue
+		}
+		let f_noext = _strip_ext(f)
+		let f_base = _basename_of(f)
+		let f_base_noext = _strip_ext(f_base)
+		if f == clean || f == rel_cand || f_noext == rel_noext || f_noext == clean_noext || f_noext == clean_slash || f_base == clean || f_base_noext == clean_noext {
+			return f
+		}
+	}
+	return ""
 }
 
 fn _default_msg(rule: rules_parse.ArchRule, fallback: str) -> str {
@@ -243,6 +298,151 @@ pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], 
 					col: col,
 					severity: rule.severity,
 					message: "[${rule.name}] ${base} (${fname}: ${flines}L)",
+				})
+			}
+		}
+
+		// Tier 1e: forbid_cycles (circular module imports across indexed files)
+		if rule.forbid_cycles {
+			var all_files: [str] = []
+			{
+				let fs_stmt = taza_db_prepare!(db, "SELECT path FROM ts_files ORDER BY path")
+				while taza_db_step!(fs_stmt) == 1 {
+					all_files = push(all_files, taza_db_col_str(fs_stmt, 0))
+				}
+			}
+			var imp_edges: [(str, str)] = []
+			var edge_line: Map<str, i64> = Map.new()
+			{
+				let is_stmt = taza_db_prepare!(db, "SELECT path, module, start_line FROM v_imports ORDER BY path, start_line")
+				while taza_db_step!(is_stmt) == 1 {
+					let spath = taza_db_col_str(is_stmt, 0)
+					let mod_s = taza_db_col_str(is_stmt, 1)
+					let ln = taza_db_col_i64(is_stmt, 2)
+					if !rules_parse.rule_applies_to(rule, spath) {
+						continue
+					}
+					let dst = _resolve_import_target(spath, mod_s, all_files)
+					if dst != "" {
+						imp_edges = push(imp_edges, (spath, dst))
+						let ek = "${spath}->${dst}"
+						match Map.get(edge_line, ek) {
+							Option.Some(_) => {},
+							Option.None => {
+								edge_line = Map.set(edge_line, ek, ln)
+							},
+						}
+					}
+				}
+			}
+			let cycles = ast_diff.find_import_cycles(imp_edges)
+			for cyc in cycles {
+				if len(cyc) < 2 {
+					continue
+				}
+				let first_f = cyc[0]
+				if only_rel_path != "" && first_f != only_rel_path {
+					continue
+				}
+				let ln = Map.get_or(edge_line, "${cyc[0]}->${cyc[1]}", 1)
+				let chain = Str.join(cyc, " → ") + " → ${first_f}"
+				let msg = _default_msg(rule, "circular import: ${chain}")
+				out = push(out, RuleViolation {
+					rule_name: rule.name,
+					path: first_f,
+					line: ln,
+					col: 0,
+					severity: rule.severity,
+					message: "[${rule.name}] ${msg} (${chain})",
+				})
+			}
+		}
+
+		// Tier 1f: forbid_unused (unreferenced declarations from v_unreferenced_decls)
+		if rule.forbid_unused {
+			let stmt = taza_db_prepare!(
+				db,
+				"SELECT path, kind, name, start_line FROM v_unreferenced_decls ORDER BY path, start_line"
+			)
+			while taza_db_step!(stmt) == 1 {
+				let rel = taza_db_col_str(stmt, 0)
+				let kind = taza_db_col_str(stmt, 1)
+				let name = taza_db_col_str(stmt, 2)
+				let ln = taza_db_col_i64(stmt, 3)
+				if only_rel_path != "" && rel != only_rel_path {
+					continue
+				}
+				if !rules_parse.rule_applies_to(rule, rel) {
+					continue
+				}
+				let base = _default_msg(rule, "unused ${kind} '${name}'")
+				out = push(out, RuleViolation {
+					rule_name: rule.name,
+					path: rel,
+					line: ln,
+					col: 0,
+					severity: rule.severity,
+					message: "[${rule.name}] ${base} (${name})",
+				})
+			}
+		}
+
+		// Tier 1g: forbid_dupes (duplicate function/decl bodies sharing normalized body_hash)
+		if rule.forbid_dupes {
+			let stmt = taza_db_prepare!(
+				db,
+				"SELECT f.path, n.start_line, n.name, n.body_hash FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.body_hash != '' AND (n.end_line - n.start_line) >= 1 AND n.body_hash IN (SELECT body_hash FROM v_duplicates) ORDER BY n.body_hash, f.path, n.start_line"
+			)
+			while taza_db_step!(stmt) == 1 {
+				let rel = taza_db_col_str(stmt, 0)
+				let ln = taza_db_col_i64(stmt, 1)
+				let name = taza_db_col_str(stmt, 2)
+				let bh = taza_db_col_str(stmt, 3)
+				if only_rel_path != "" && rel != only_rel_path {
+					continue
+				}
+				if !rules_parse.rule_applies_to(rule, rel) {
+					continue
+				}
+				let sh = if len(bh) > 6 { Str.substr(bh, 0, 6) } else { bh }
+				let base = _default_msg(rule, "duplicate body for '${name}' (#${sh})")
+				out = push(out, RuleViolation {
+					rule_name: rule.name,
+					path: rel,
+					line: ln,
+					col: 0,
+					severity: rule.severity,
+					message: "[${rule.name}] ${base} (${name} #${sh})",
+				})
+			}
+		}
+
+		// Tier 1h: max_reassignments (variables mutated more than N times in a scope via v_reassigned_symbols)
+		if rule.max_reassignments >= 0 {
+			let stmt = taza_db_prepare!(
+				db,
+				"SELECT path, name, writes, first_line FROM v_reassigned_symbols WHERE writes > ?1 ORDER BY path, first_line"
+			)
+			taza_db_bind_i64!(stmt, 1, rule.max_reassignments)
+			while taza_db_step!(stmt) == 1 {
+				let rel = taza_db_col_str(stmt, 0)
+				let vname = taza_db_col_str(stmt, 1)
+				let writes = taza_db_col_i64(stmt, 2)
+				let ln = taza_db_col_i64(stmt, 3)
+				if only_rel_path != "" && rel != only_rel_path {
+					continue
+				}
+				if !rules_parse.rule_applies_to(rule, rel) {
+					continue
+				}
+				let base = _default_msg(rule, "variable '${vname}' reassigned ${writes} time(s) (max ${rule.max_reassignments})")
+				out = push(out, RuleViolation {
+					rule_name: rule.name,
+					path: rel,
+					line: ln,
+					col: 0,
+					severity: rule.severity,
+					message: "[${rule.name}] ${base} (${vname}: ${writes} writes)",
 				})
 			}
 		}
@@ -407,5 +607,66 @@ fn test_dew_rules_end_to_end!() -> void {
 			},
 			Result.Err(e) => Test.fail!("run_rules! failed: ${e}"),
 		}
+	}
+}
+
+fn test_dew_rules_v2_cycles_unused_dupes!() -> void {
+	match ts_client.find_sidecar_bin!() {
+		Option.None => return,
+		Option.Some(_) => {},
+	}
+	let tmp = match Fs.temp_dir!("dew-rules-v2-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+	let client = match ts_client.start!(tmp) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	defer {
+		ts_client.shutdown!(Option.Some(client))
+	}
+	if !ts_client.has_parser!(client, "c") {
+		return
+	}
+
+	let toml = "[[rule]]\nname = \"no-cycles\"\nforbid_cycles = true\n\n[[rule]]\nname = \"no-unused\"\nforbid_unused = true\nseverity = \"warning\"\n\n[[rule]]\nname = \"no-dupes\"\nforbid_dupes = true\nseverity = \"warning\"\n\n[[rule]]\nname = \"max-1-reassign\"\nmax_reassignments = 1\nseverity = \"warning\"\n"
+	let _ = Fs.write_file!("${tmp}/dew.toml", toml)
+
+	let a_c = "#include \"b.c\"\nint dup_a(int x) {\n    int r = x + 5;\n    return r * 2;\n}\nint main(void) {\n    int mut_v = 0;\n    mut_v = 1;\n    mut_v += 2;\n    return dup_a(mut_v);\n}\n"
+	let b_c = "#include \"a.c\"\nint dup_b(int x) {\n    int r = x + 5;\n    return r * 2;\n}\n"
+	let _ = Fs.write_file!("${tmp}/a.c", a_c)
+	let _ = Fs.write_file!("${tmp}/b.c", b_c)
+	let _ = ts_client.index_workspace_sync!(client, true)
+
+	match run_rules!(tmp, "") {
+		Result.Ok(vs) => {
+			var saw_cyc = false
+			var saw_unused = false
+			var saw_dupes = false
+			var saw_reassign = false
+			for v in vs {
+				if v.rule_name == "no-cycles" {
+					saw_cyc = true
+				} else if v.rule_name == "no-unused" {
+					saw_unused = true
+				} else if v.rule_name == "no-dupes" {
+					saw_dupes = true
+				} else if v.rule_name == "max-1-reassign" {
+					saw_reassign = true
+				}
+			}
+			Test.assert_true!(saw_cyc, "forbid_cycles detected a.c <-> b.c cycle")
+			Test.assert_true!(saw_unused, "forbid_unused detected unreferenced dup_b")
+			Test.assert_true!(saw_dupes, "forbid_dupes detected identical body_hash across dup_a/dup_b")
+			Test.assert_true!(saw_reassign, "max_reassignments detected mut_v with 2 writes (> 1)")
+		},
+		Result.Err(e) => Test.fail!("v2 run_rules! failed: ${e}"),
 	}
 }

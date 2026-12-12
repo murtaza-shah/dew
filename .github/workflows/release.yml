@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.14)'
+        description: 'Release tag (e.g. v0.0.15)'
         required: true
-        default: 'v0.0.14'
+        default: 'v0.0.15'
 
 permissions: {}
 
@@ -137,7 +137,7 @@ jobs:
           cat > /tmp/release_notes.md <<EOF
           ## dew ${RELEASE_TAG}
 
-          A fast, crisp modal terminal text editor written in Taza (${TAZA_RELEASE}) with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), oil.nvim-style directory editing (\`dew <dir>\` / \`-\`), async fuzzy finder & grep, native \`.taza/taza.db\` intelligence, multi-language LSP (auto-discovering Neovim Mason servers, completion, and workspace rename), and a zero-dependency Tree-sitter sidecar (\`dew-ts\`, auto-discovering Neovim grammars) backing \`.dew/index.db\` SQLite ASTs, \`dew.toml [[rule]]\` architecture checks (\`dew check\`), AST breadcrumbs/expand-selection, and OSC-52 clipboard sync.
+          A fast, crisp modal terminal text editor written in Taza (${TAZA_RELEASE}) with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), oil.nvim-style directory editing (\`dew <dir>\` / \`-\`), async fuzzy finder & grep with live context previews & \`Tab\` truncation cycling, native \`.taza/taza.db\` intelligence, multi-language LSP (auto-discovering Neovim Mason servers), and a zero-dependency Tree-sitter sidecar (\`dew-ts\`) powering \`.dew/index.db\` SQLite ASTs, call graphs, \`dew check\` rules (\`forbid_import\`, \`forbid_call\`, \`forbid_cycles\`, \`forbid_unused\`, \`forbid_dupes\`, \`max_reassignments\`, Tier 2 SQL), \`dew query\` / \`:query\`, syntax-verified \`dew apply\` / \`:apply\`, semantic \`dew diff\` / \`:diff\`, surgical \`dew slice\` / \`:slice\`, and polyglot \`gv\` variable lifecycles.
 
           ### Install \`dew\` + \`dew-ts\` (macOS Apple Silicon)
 

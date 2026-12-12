@@ -1,3 +1,6 @@
+import core.apply_parse
+import core.ast_diff
+import core.ast_graph
 import core.buffer
 import core.config
 import core.highlight
@@ -6,6 +9,7 @@ import core.oil
 import core.render
 import core.rules_parse
 import core.types
+import core.var_lifecycle
 import std.Array
 import std.Map
 import std.Prop
@@ -449,4 +453,494 @@ fn test_prop_completion_and_rename_edits!() -> void {
 	let renamed = buffer.apply_text_edits(ed0.ctx.buf, edits)
 	Test.assert_eq_str!(renamed.lines[0], "let omega = 1", "rename line 0")
 	Test.assert_eq_str!(renamed.lines[1], "let b = omega + omega", "rename both occurrences on line 1")
+}
+
+// ==================== PICKER TRUNCATION & PREVIEW PROPERTIES ====================
+
+fn test_prop_picker_truncation_invariants!() -> void {
+	let g_mode = Prop.one_of_vals([types.PickerTruncMode.End, types.PickerTruncMode.Middle, types.PickerTruncMode.Start])
+	let g_str = Prop.one_of([Prop.str_ascii(0, 64), Prop.str_utf8(0, 36)])
+	let g = Prop.zip3(g_str, Prop.int_range(-2, 48), g_mode)
+	Prop.for_all!("truncate_for_picker respects width bounds, identity, and edge/middle anchoring", g, |t| {
+		let s = t.0
+		let mw = t.1
+		let mode = t.2
+		let out = types.truncate_for_picker(s, mw, mode)
+		let in_w = types.utf8_char_count(s)
+		let out_w = types.utf8_char_count(out)
+		if mw <= 0 {
+			return out == ""
+		}
+		if out_w > mw {
+			return false
+		}
+		if in_w <= mw {
+			return out == s
+		}
+		if mw == 1 {
+			return out == "…"
+		}
+		match mode {
+			types.PickerTruncMode.End => Str.ends_with(out, "…") && out_w == mw,
+			types.PickerTruncMode.Start => Str.starts_with(out, "…") && out_w == mw,
+			types.PickerTruncMode.Middle => Str.contains(out, "…") && out_w == mw && !Str.starts_with(out, "…"),
+		}
+	})
+
+	// Period-3 cycle invariant for Tab toggle
+	let m0 = types.PickerTruncMode.End
+	let m1 = types.next_trunc_mode(m0)
+	let m2 = types.next_trunc_mode(m1)
+	let m3 = types.next_trunc_mode(m2)
+	Test.assert_true!(m1 == types.PickerTruncMode.Middle && m2 == types.PickerTruncMode.Start && m3 == m0, "Tab trunc cycle is End -> Middle -> Start -> End")
+}
+
+fn test_prop_format_picker_row_width_bounds!() -> void {
+	let g_mode = Prop.one_of_vals([types.PickerTruncMode.End, types.PickerTruncMode.Middle, types.PickerTruncMode.Start])
+	let g = Prop.zip2(Prop.zip2(Prop.str_ascii(0, 50), Prop.str_ascii(0, 50)), Prop.zip2(Prop.int_range(0, 72), g_mode))
+	Prop.for_all!("format_picker_row fits within avail_w across all truncation modes", g, |t| {
+		let pair_str = t.0
+		let pair_cfg = t.1
+		let title = pair_str.0
+		let sub = pair_str.1
+		let avail = pair_cfg.0
+		let mode = pair_cfg.1
+		let (to, so) = render.format_picker_row(title, sub, avail, mode)
+		let tw = types.utf8_char_count(to)
+		let sw = types.utf8_char_count(so)
+		if avail <= 0 {
+			return to == "" && so == ""
+		}
+		if so == "" {
+			return tw <= avail
+		}
+		tw + 2 + sw <= avail
+	})
+}
+
+fn _frame_plain_text(fr: Term.Frame) -> str {
+	var rows: [str] = []
+	for line in fr.lines {
+		var cs: [str] = []
+		for cell in line {
+			cs = push(cs, cell.ch)
+		}
+		rows = push(rows, Str.join(cs, ""))
+	}
+	return Str.join(rows, "\n")
+}
+
+fn test_prop_picker_preview_and_tab_toggle_render!() -> void {
+	let ed0 = modal.make_editor(buffer.from_text("src/main.taza", "fn main() {}\n"), 110, 24)
+	let items = [
+		types.PickerItem {
+			title: "→ callee: compute_very_long_function_name",
+			subtitle: "src/deep/nested/modules/math_kernel.c:4",
+			path: "/work/src/deep/nested/modules/math_kernel.c",
+			line: 4,
+			col: 0,
+		},
+	]
+	let ed1 = match modal.Editor.send(ed0, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees", items, false)) {
+		Result.Ok(e) => e,
+		Result.Err(_) => {
+			Test.fail!("OpenPicker failed")
+			return
+		},
+	}
+	let pv = types.PickerPreview {
+		path: "/work/src/deep/nested/modules/math_kernel.c",
+		display_path: "src/deep/nested/modules/math_kernel.c",
+		target_line: 4,
+		start_line: 1,
+		lines: [
+			"// vector dot product",
+			"int compute_very_long_function_name(int a, int b) {",
+			"    int acc = a * b;",
+			"    return acc + 42;",
+			"}",
+		],
+	}
+	let ed_pv = modal.set_picker_preview(ed1, Option.Some(pv))
+
+	// Render with wide screen (split preview active) -> must include preview target line, context & Tab:end badge
+	let fr_end = render.render_editor(ed_pv, 110, 24, Map.new())
+	let plain_end = _frame_plain_text(fr_end)
+	Test.assert_contains!(plain_end, "[Tab:end]", "picker header shows Tab:end mode")
+	Test.assert_contains!(plain_end, "4▸", "preview pane marks target line 4")
+	Test.assert_contains!(plain_end, "return acc + 42;", "preview pane renders hovered target line")
+	Test.assert_contains!(plain_end, "vector dot product", "preview pane renders surrounding context")
+
+	// Press Tab -> switches to Middle truncation without losing selection or preview
+	let ed_mid = match modal.Editor.send(ed_pv, modal.EditorEvent.Key(Term.KeyEvent { key: Term.Key.Tab, mods: Term.Mods { ctrl: false, alt: false, shift: false } })) {
+		Result.Ok(e) => e,
+		Result.Err(_) => {
+			Test.fail!("Tab in picker failed")
+			return
+		},
+	}
+	Test.assert_true!(ed_mid.ctx.picker_trunc == types.PickerTruncMode.Middle, "Tab cycled to Middle")
+	let plain_mid = _frame_plain_text(render.render_editor(ed_mid, 110, 24, Map.new()))
+	Test.assert_contains!(plain_mid, "[Tab:mid]", "picker header shows Tab:mid mode")
+	Test.assert_contains!(plain_mid, "return acc + 42;", "preview stays live across Tab toggle")
+
+	// Press Tab again -> switches to Start truncation (preserving tail of deep file paths!)
+	let ed_start = match modal.Editor.send(ed_mid, modal.EditorEvent.Key(Term.KeyEvent { key: Term.Key.Tab, mods: Term.Mods { ctrl: false, alt: false, shift: false } })) {
+		Result.Ok(e) => e,
+		Result.Err(_) => {
+			Test.fail!("second Tab in picker failed")
+			return
+		},
+	}
+	Test.assert_true!(ed_start.ctx.picker_trunc == types.PickerTruncMode.Start, "second Tab cycled to Start")
+	let plain_start = _frame_plain_text(render.render_editor(ed_start, 110, 24, Map.new()))
+	Test.assert_contains!(plain_start, "[Tab:start]", "picker header shows Tab:start mode")
+	Test.assert_contains!(plain_start, "math_kernel.c:4", "Start truncation keeps filename tail visible")
+
+	// Narrow screen renders cleanly without panicking (gracefully hides preview pane)
+	let fr_narrow = render.render_editor(ed_start, 44, 14, Map.new())
+	Test.assert_eq_i64!(fr_narrow.cols, 44, "narrow picker frame width")
+}
+
+// ==================== core.apply_parse & core.ast_graph PROPERTIES ====================
+
+fn test_prop_apply_parse_targets_and_reversibility!() -> void {
+	let g_tgt = Prop.zip2(Prop.str_lower(1, 10), Prop.str_lower(1, 10))
+	Prop.for_all!("parse_target splits path::sym and keeps bare sym cleanly", g_tgt, |p| {
+		let qualified = "src/${p.0}.c::${p.1}"
+		let t1 = apply_parse.parse_target(qualified)
+		let t2 = apply_parse.parse_target(p.1)
+		t1.file == "src/${p.0}.c" && t1.symbol == p.1 && t2.file == "" && t2.symbol == p.1
+	})
+
+	let g_body = Prop.zip2(Prop.str_lower(1, 12), Prop.str_lower(1, 12))
+	Prop.for_all!("plan_replace_edit is reversible and plan_delete_edit respects keep_doc", g_body, |p| {
+		let doc_line = "// doc for ${p.0}"
+		let orig_fn = "int ${p.0}(void) { return 1; }"
+		let new_fn = "int ${p.0}(void) { return ${len(p.1)}; }"
+		let src = "${doc_line}\n${orig_fn}\n\nint tail(void) { return 0; }\n"
+		let b0 = buffer.from_text("t.c", src)
+		let decl = apply_parse.DeclSpan {
+			path: "t.c",
+			name: p.0,
+			kind: "function_definition",
+			start_line: 2,
+			start_col: 0,
+			end_line: 2,
+			end_col: len(orig_fn),
+			doc_start_line: 1,
+		}
+		// Replace then replace back restores exact original buffer
+		let (sp1, r1) = apply_parse.plan_replace_edit(b0, decl, new_fn, false)
+		let b1 = buffer.apply_text_edits(b0, [(sp1, r1)])
+		let decl2 = apply_parse.DeclSpan { ..decl, end_col: len(new_fn) }
+		let (sp2, r2) = apply_parse.plan_replace_edit(b1, decl2, orig_fn, false)
+		let b2 = buffer.apply_text_edits(b1, [(sp2, r2)])
+		if b2.lines != b0.lines {
+			return false
+		}
+		// Delete with keep_doc=false removes doc + fn; keep_doc=true keeps doc!
+		let (sd1, rd1) = apply_parse.plan_delete_edit(b0, decl, false)
+		let bd_all = buffer.to_text(buffer.apply_text_edits(b0, [(sd1, rd1)]))
+		let (sd2, rd2) = apply_parse.plan_delete_edit(b0, decl, true)
+		let bd_keep = buffer.to_text(buffer.apply_text_edits(b0, [(sd2, rd2)]))
+		!Str.contains(bd_all, doc_line) && !Str.contains(bd_all, orig_fn) && Str.contains(bd_keep, doc_line) && !Str.contains(bd_keep, orig_fn) && Str.contains(bd_all, "tail") && Str.contains(bd_keep, "tail")
+	})
+}
+
+fn test_prop_ast_graph_impact_cycles_and_dupes!() -> void {
+	// Generate arbitrary directed graphs over 6 nodes (including cycles & self-loops)
+	let g_edge = Prop.zip2(Prop.int_range(0, 5), Prop.int_range(0, 5))
+	let g_graph = Prop.zip3(Prop.array_of(g_edge, 0, 14), Prop.int_range(0, 5), Prop.int_range(1, 6))
+	Prop.for_all!("compute_impact terminates on cyclic graphs, has unique callers, never returns target, respects max_depth", g_graph, |t| {
+		let names = ["f0", "f1", "f2", "f3", "f4", "f5"]
+		var edges: [ast_graph.CallEdgeRef] = []
+		var idx = 1
+		for e in t.0 {
+			edges = push(edges, ast_graph.CallEdgeRef {
+				caller: names[e.0],
+				caller_path: "g.c",
+				callee: names[e.1],
+				line: idx,
+				dst_raw: names[e.1],
+			})
+			idx += 1
+		}
+		let target = names[t.1]
+		let max_d = t.2
+		let hits = ast_graph.compute_impact(edges, target, max_d)
+		var seen: Map<str, i64> = Map.new()
+		for h in hits {
+			if h.caller == target || h.depth < 1 || h.depth > max_d {
+				return false
+			}
+			let key = "${h.caller_path}::${h.caller}"
+			match Map.get(seen, key) {
+				Option.Some(_) => return false,
+				Option.None => {
+					seen = Map.set(seen, key, 1)
+				},
+			}
+		}
+		true
+	})
+
+	// Duplicate groups property: adding a duplicate copy of non-empty body_hash appears in find_duplicate_groups
+	let g_hashes = Prop.array_of(Prop.one_of_vals(["", "h1", "h2", "h3"]), 0, 8)
+	Prop.for_all!("find_duplicate_groups only groups non-empty hashes with count >= 2", g_hashes, |hs| {
+		var decls: [ast_graph.DeclDigest] = []
+		var i = 0
+		for h in hs {
+			decls = push(decls, ast_graph.DeclDigest {
+				path: "f${i}.c",
+				kind: "function_definition",
+				name: "fn_${i}",
+				start_line: 1,
+				end_line: 3,
+				body_hash: h,
+			})
+			i += 1
+		}
+		let grps = ast_graph.find_duplicate_groups(decls)
+		for g0 in grps {
+			if g0.0 == "" || len(g0.1) < 2 {
+				return false
+			}
+		}
+		true
+	})
+}
+
+// ==================== core.ast_diff SEMANTIC DIFF, SLICE & CYCLES PROPERTIES ====================
+
+fn test_prop_semantic_diff_algebra!() -> void {
+	let g_decl = Prop.zip3(
+		Prop.one_of_vals(["a.c", "b.c"]),
+		Prop.one_of_vals(["f0", "f1", "f2", "f3"]),
+		Prop.zip2(Prop.one_of_vals(["s1", "s2"]), Prop.one_of_vals(["b1", "b2"])),
+	)
+	let g_pair = Prop.zip2(Prop.array_of(g_decl, 0, 6), Prop.array_of(g_decl, 0, 6))
+	Prop.for_all!("semantic diff is reflexive, line-shift invariant, symmetric on add/del, and sig_only omits BodyChanged", g_pair, |p| {
+		var before: [ast_diff.DeclSnap] = []
+		var shifted: [ast_diff.DeclSnap] = []
+		var i = 1
+		for d in p.0 {
+			let hh = d.2
+			before = push(before, ast_diff.DeclSnap {
+				path: d.0,
+				kind: "function_definition",
+				name: d.1,
+				start_line: i,
+				end_line: i + 2,
+				sig_hash: hh.0,
+				body_hash: hh.1,
+			})
+			shifted = push(shifted, ast_diff.DeclSnap {
+				path: d.0,
+				kind: "function_definition",
+				name: d.1,
+				start_line: i + 50,
+				end_line: i + 60,
+				sig_hash: hh.0,
+				body_hash: hh.1,
+			})
+			i += 4
+		}
+		var after: [ast_diff.DeclSnap] = []
+		var j = 1
+		for d in p.1 {
+			let hh = d.2
+			after = push(after, ast_diff.DeclSnap {
+				path: d.0,
+				kind: "function_definition",
+				name: d.1,
+				start_line: j,
+				end_line: j + 2,
+				sig_hash: hh.0,
+				body_hash: hh.1,
+			})
+			j += 4
+		}
+
+		// 1. Reflexivity & line-shift invariance
+		if len(ast_diff.compute_semantic_diff(before, before, false)) != 0 {
+			return false
+		}
+		if len(ast_diff.compute_semantic_diff(before, shifted, false)) != 0 {
+			return false
+		}
+
+		// 2. Symmetry: Added(A, B) == Deleted(B, A) and SigChanged(A, B) == SigChanged(B, A)
+		let fwd = ast_diff.compute_semantic_diff(before, after, false)
+		let rev = ast_diff.compute_semantic_diff(after, before, false)
+		var f_add = 0
+		var f_del = 0
+		var f_sig = 0
+		for it in fwd {
+			match it.kind {
+				ast_diff.DiffKind.Added => { f_add += 1 },
+				ast_diff.DiffKind.Deleted => { f_del += 1 },
+				ast_diff.DiffKind.SigChanged => { f_sig += 1 },
+				_ => {},
+			}
+		}
+		var r_add = 0
+		var r_del = 0
+		var r_sig = 0
+		for it in rev {
+			match it.kind {
+				ast_diff.DiffKind.Added => { r_add += 1 },
+				ast_diff.DiffKind.Deleted => { r_del += 1 },
+				ast_diff.DiffKind.SigChanged => { r_sig += 1 },
+				_ => {},
+			}
+		}
+		if f_add != r_del || f_del != r_add || f_sig != r_sig {
+			return false
+		}
+
+		// 3. sig_only never emits BodyChanged
+		let sig_only_items = ast_diff.compute_semantic_diff(before, after, true)
+		for it in sig_only_items {
+			if it.kind == ast_diff.DiffKind.BodyChanged {
+				return false
+			}
+		}
+		true
+	})
+}
+
+fn test_prop_slice_bfs_and_import_cycles!() -> void {
+	let g_edge = Prop.zip2(Prop.int_range(0, 5), Prop.int_range(0, 5))
+	let g = Prop.zip3(Prop.array_of(g_edge, 0, 14), Prop.int_range(0, 5), Prop.int_range(0, 5))
+	Prop.for_all!("compute_slice_order terminates on cycles, starts at root depth 0, unique & within max_depth", g, |t| {
+		let names = ["f0", "f1", "f2", "f3", "f4", "f5"]
+		var edges: [ast_graph.CallEdgeRef] = []
+		var ln = 1
+		for e in t.0 {
+			edges = push(edges, ast_graph.CallEdgeRef {
+				caller: names[e.0],
+				caller_path: "s.c",
+				callee: names[e.1],
+				line: ln,
+				dst_raw: names[e.1],
+			})
+			ln += 1
+		}
+		let root = names[t.1]
+		let max_d = t.2
+		let ord = ast_diff.compute_slice_order(edges, root, max_d)
+		if len(ord) == 0 || ord[0].0 != root || ord[0].1 != 0 {
+			return false
+		}
+		var seen: Map<str, i64> = Map.new()
+		for pair in ord {
+			if pair.1 < 0 || pair.1 > max_d {
+				return false
+			}
+			match Map.get(seen, pair.0) {
+				Option.Some(_) => return false,
+				Option.None => {
+					seen = Map.set(seen, pair.0, 1)
+				},
+			}
+		}
+		true
+	})
+
+	// Strict DAGs always have 0 cycles; injecting any back-edge always creates >= 1 cycle!
+	let g_dag = Prop.array_of(Prop.zip2(Prop.int_range(0, 5), Prop.int_range(0, 5)), 1, 10)
+	Prop.for_all!("find_import_cycles returns 0 on DAGs and >=1 after adding a back-edge", g_dag, |raw_edges| {
+		let mods = ["m0.c", "m1.c", "m2.c", "m3.c", "m4.c", "m5.c"]
+		var dag_edges: [(str, str)] = []
+		var back_pair: Option<(str, str)> = Option.None
+		for e in raw_edges {
+			if e.0 < e.1 {
+				dag_edges = push(dag_edges, (mods[e.0], mods[e.1]))
+				back_pair = Option.Some((mods[e.1], mods[e.0]))
+			}
+		}
+		if len(ast_diff.find_import_cycles(dag_edges)) != 0 {
+			return false
+		}
+		match back_pair {
+			Option.Some(bp) => {
+				let with_cyc = push(dag_edges, bp)
+				len(ast_diff.find_import_cycles(with_cyc)) >= 1
+			},
+			Option.None => true,
+		}
+	})
+}
+
+// ==================== core.var_lifecycle PROPERTIES ====================
+
+fn test_prop_var_lifecycle_versioning_and_scopes!() -> void {
+	let g_ev = Prop.zip2(
+		Prop.zip3(
+			Prop.int_range(0, 3),
+			Prop.one_of_vals(["x", "y", "acc"]),
+			Prop.one_of_vals(["init", "assign", "field_assign"]),
+		),
+		Prop.zip2(Prop.int_range(1, 80), Prop.int_range(0, 20)),
+	)
+	let g = Prop.zip2(Prop.array_of(g_ev, 0, 24), Prop.int_range(0, 5))
+	Prop.for_all!("var_lifecycle numbers versions 0..k-1 per (scope, name), isolates scopes, and counts reassignments accurately", g, |pair| {
+		var raw: [var_lifecycle.RawVarEvent] = []
+		for item in pair.0 {
+			let a = item.0
+			let b = item.1
+			raw = push(raw, var_lifecycle.RawVarEvent {
+				scope_id: a.0,
+				name: a.1,
+				kind: a.2,
+				line: b.0,
+				col: b.1,
+			})
+		}
+		let max_w = pair.1
+		let numbered = var_lifecycle.number_var_events(raw)
+		if len(numbered) != len(raw) {
+			return false
+		}
+		// Verify monotonic sorting and strict 0, 1, 2... versioning per (scope_id, name)
+		var expected_ver: Map<str, i64> = Map.new()
+		var expected_writes: Map<str, i64> = Map.new()
+		var prev_line = 0
+		for ev in numbered {
+			if ev.line < prev_line {
+				return false
+			}
+			prev_line = ev.line
+			let k = "${ev.scope_id}::${ev.name}"
+			let want = Map.get_or(expected_ver, k, 0)
+			if ev.version != want || ev.ordinal != want {
+				return false
+			}
+			// First plain assign in a scope must be promoted to init
+			if want == 0 && ev.kind == "assign" {
+				return false
+			}
+			expected_ver = Map.set(expected_ver, k, want + 1)
+			if ev.kind == "assign" || ev.kind == "field_assign" {
+				expected_writes = Map.set(expected_writes, k, Map.get_or(expected_writes, k, 0) + 1)
+			}
+		}
+
+		// Verify summarize_reassignments & find_excessive_reassignments match exact write counts
+		let sums = var_lifecycle.summarize_reassignments(numbered)
+		for s in sums {
+			let k = "${s.scope_id}::${s.name}"
+			if Map.get_or(expected_writes, k, 0) != s.writes {
+				return false
+			}
+		}
+		let excess = var_lifecycle.find_excessive_reassignments(numbered, max_w)
+		for ex in excess {
+			if ex.writes <= max_w {
+				return false
+			}
+		}
+		true
+	})
 }

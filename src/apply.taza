@@ -1,0 +1,507 @@
+import ast_db
+import core.apply_parse
+import core.buffer
+import core.types
+import std.Fs
+import std.Io
+import std.Map
+import std.Str
+import std.Test
+import ts_client
+
+pub struct ApplyContext {
+	root_dir: str,
+	cur_file: str,
+	cur_line1: i64,
+	cur_word: str,
+	open_buffers: Map<str, buffer.Buffer>,
+	in_editor: bool,
+}
+
+pub struct ApplyPlan {
+	edits: [types.FileTextEdit],
+	summary: str,
+	files_touched: i64,
+	verified: bool,
+}
+
+fn _load_buffer!(ctx: ApplyContext, full_path: str, allow_missing: bool) -> Result<buffer.Buffer, str> {
+	match Map.get(ctx.open_buffers, full_path) {
+		Option.Some(b) => return Result.Ok(b),
+		Option.None => {},
+	}
+	if !Fs.is_file!(full_path) {
+		if allow_missing {
+			return Result.Ok(buffer.empty(full_path))
+		}
+		return Result.Err("file not found: ${full_path}")
+	}
+	let raw = Fs.read_file!(full_path)?
+	return Result.Ok(buffer.from_text(full_path, raw))
+}
+
+fn _resolve_payload!(raw: str, in_editor: bool) -> Result<str, str> {
+	if raw == "-" {
+		if in_editor {
+			return Result.Err("stdin payload '-' is only supported from the CLI; use :apply edit or inline code")
+		}
+		var lines: [str] = []
+		while true {
+			match Io.read_line!() {
+				Option.Some(ln) => {
+					lines = push(lines, ln)
+				},
+				Option.None => break,
+			}
+		}
+		return Result.Ok(Str.join(lines, "\n"))
+	}
+	if Str.starts_with(raw, "@") && len(raw) > 1 {
+		let fpath = Str.substr(raw, 1, len(raw) - 1)
+		let content = Fs.read_file!(fpath)?
+		return Result.Ok(content)
+	}
+	return Result.Ok(raw)
+}
+
+// Ensure current file's in-memory buffer is freshly indexed before resolving spans in editor mode.
+fn _ensure_cur_indexed!(ctx: ApplyContext, ts_opt: Option<ts_client.TsClient>) -> void {
+	if !ctx.in_editor || ctx.cur_file == "" {
+		return
+	}
+	match ts_opt {
+		Option.Some(tc) => match Map.get(ctx.open_buffers, ctx.cur_file) {
+			Option.Some(b) => {
+				let _ = ts_client.parse_and_index!(tc, ctx.cur_file, buffer.to_text(b), false)
+			},
+			Option.None => {},
+		},
+		Option.None => {},
+	}
+}
+
+pub fn resolve_decl!(ctx: ApplyContext, ts_opt: Option<ts_client.TsClient>, target: apply_parse.ApplyTarget) -> Result<apply_parse.DeclSpan, str> {
+	_ensure_cur_indexed!(ctx, ts_opt)
+
+	// Case 1: cursor-default target inside editor
+	if target.file == "" && target.symbol == "" {
+		if !ctx.in_editor || ctx.cur_file == "" {
+			return Result.Err("missing target (expected <symbol> or <file>::<symbol>)")
+		}
+		return match ast_db.find_enclosing_decl!(ctx.root_dir, ctx.cur_file, ctx.cur_line1) {
+			Option.Some(d) => Result.Ok(d),
+			Option.None => Result.Err("no enclosing declaration found at ${ast_db.rel_to_root(ctx.cur_file, ctx.root_dir)}:${ctx.cur_line1}"),
+		}
+	}
+
+	// Case 2: explicit file::symbol
+	if target.file != "" {
+		let matches = ast_db.find_decl_spans!(ctx.root_dir, target.file, target.symbol)
+		if len(matches) == 0 {
+			return Result.Err("declaration '${target.symbol}' not found in '${target.file}'")
+		}
+		return Result.Ok(matches[0])
+	}
+
+	// Case 3: bare symbol — prefer current buffer in editor, then unique workspace match
+	if ctx.in_editor && ctx.cur_file != "" {
+		let local_m = ast_db.find_decl_spans!(ctx.root_dir, ctx.cur_file, target.symbol)
+		if len(local_m) >= 1 {
+			return Result.Ok(local_m[0])
+		}
+	}
+	let all_m = ast_db.find_decl_spans!(ctx.root_dir, "", target.symbol)
+	if len(all_m) == 0 {
+		return Result.Err("declaration '${target.symbol}' not found in .dew/index.db (try --reindex)")
+	}
+	if len(all_m) > 1 {
+		var cands: [str] = []
+		var k = 0
+		while k < len(all_m) && k < 5 {
+			cands = push(cands, "${all_m[k].path}::${all_m[k].name}")
+			k += 1
+		}
+		return Result.Err("ambiguous symbol '${target.symbol}'; qualify with one of: ${Str.join(cands, ", ")}")
+	}
+	return Result.Ok(all_m[0])
+}
+
+fn _group_edits_by_file(edits: [types.FileTextEdit]) -> Map<str, [(buffer.Span, str)]> {
+	var by_file: Map<str, [(buffer.Span, str)]> = Map.new()
+	for e in edits {
+		let sp = buffer.Span {
+			start: buffer.Pos { row: e.start_row, col: e.start_col },
+			end: buffer.Pos { row: e.end_row, col: e.end_col },
+		}
+		let cur = match Map.get(by_file, e.path) {
+			Option.Some(arr) => arr,
+			Option.None => [],
+		}
+		by_file = Map.set(by_file, e.path, push(cur, (sp, e.new_text)))
+	}
+	return by_file
+}
+
+fn _format_syntax_err(rel: str, errs: [types.SyntaxErr]) -> str {
+	if len(errs) == 0 {
+		return "syntax error introduced in ${rel}"
+	}
+	let e0 = errs[0]
+	let what = if e0.missing { "missing '${e0.kind}'" } else { "unexpected '${e0.kind}'" }
+	return "syntax gate rejected edit to ${rel}:${e0.start_line}:${e0.start_col + 1} (${what}) — use --force / :apply! to override"
+}
+
+fn _verify_edits!(ctx: ApplyContext, ts_opt: Option<ts_client.TsClient>, edits: [types.FileTextEdit], force: bool) -> Result<bool, str> {
+	if force {
+		return Result.Ok(false)
+	}
+	let tc = match ts_opt {
+		Option.Some(c) => c,
+		Option.None => return Result.Ok(false),
+	}
+	let grouped = _group_edits_by_file(edits)
+	for kv in Map.entries(grouped) {
+		let fpath = kv.0
+		let fedits = kv.1
+		let before_buf = _load_buffer!(ctx, fpath, true)?
+		let before_txt = buffer.to_text(before_buf)
+		let after_buf = buffer.apply_text_edits(before_buf, fedits)
+		let after_txt = buffer.to_text(after_buf)
+
+		let before_v = ts_client.verify!(tc, fpath, before_txt)?
+		let after_v = ts_client.verify!(tc, fpath, after_txt)?
+		if !before_v.0 && after_v.0 {
+			let rel = ast_db.rel_to_root(fpath, ctx.root_dir)
+			return Result.Err(_format_syntax_err(rel, after_v.1))
+		}
+	}
+	return Result.Ok(true)
+}
+
+// Compute a syntax-verified ApplyPlan (pure edits + summary) without mutating disk yet!
+pub fn plan_apply!(ctx: ApplyContext, ts_opt: Option<ts_client.TsClient>, cmd: apply_parse.ApplyCmd) -> Result<ApplyPlan, str> {
+	match cmd.op {
+		apply_parse.ApplyOp.Replace => {
+			let decl = resolve_decl!(ctx, ts_opt, cmd.target)?
+			let code = _resolve_payload!(cmd.payload, ctx.in_editor)?
+			let fpath = ast_db.full_path(decl.path, ctx.root_dir)
+			let buf = _load_buffer!(ctx, fpath, false)?
+			let (sp, repl) = apply_parse.plan_replace_edit(buf, decl, code, false)
+			let edits = [apply_parse.span_to_file_edit(fpath, sp, repl)]
+			let verified = _verify_edits!(ctx, ts_opt, edits, cmd.force)?
+			return Result.Ok(ApplyPlan {
+				edits: edits,
+				summary: "replaced ${decl.path}::${decl.name}",
+				files_touched: 1,
+				verified: verified,
+			})
+		},
+		apply_parse.ApplyOp.Delete => {
+			let decl = resolve_decl!(ctx, ts_opt, cmd.target)?
+			let fpath = ast_db.full_path(decl.path, ctx.root_dir)
+			let buf = _load_buffer!(ctx, fpath, false)?
+			let (sp, repl) = apply_parse.plan_delete_edit(buf, decl, cmd.keep_doc)
+			let edits = [apply_parse.span_to_file_edit(fpath, sp, repl)]
+			let verified = _verify_edits!(ctx, ts_opt, edits, cmd.force)?
+			let doc_note = if !cmd.keep_doc && decl.doc_start_line > 0 && decl.doc_start_line < decl.start_line {
+				" (+doc)"
+			} else {
+				""
+			}
+			return Result.Ok(ApplyPlan {
+				edits: edits,
+				summary: "deleted ${decl.path}::${decl.name}${doc_note}",
+				files_touched: 1,
+				verified: verified,
+			})
+		},
+		apply_parse.ApplyOp.Rename => {
+			_ensure_cur_indexed!(ctx, ts_opt)
+			let sym = if cmd.target.symbol != "" { cmd.target.symbol } else { ctx.cur_word }
+			if sym == "" {
+				return Result.Err("no symbol to rename (place cursor on identifier or pass <symbol> <new_name>)")
+			}
+			let new_name = Str.trim(cmd.payload)
+			if new_name == "" {
+				return Result.Err("missing new name for rename")
+			}
+			if new_name == sym {
+				return Result.Err("new name '${new_name}' is identical to '${sym}'")
+			}
+			let only_file = if cmd.target.file != "" {
+				ast_db.full_path(cmd.target.file, ctx.root_dir)
+			} else if cmd.file_only && ctx.cur_file != "" {
+				ctx.cur_file
+			} else {
+				""
+			}
+			let edits = ast_db.lookup_workspace_ident_edits!(ctx.root_dir, only_file, sym, new_name)
+			if len(edits) == 0 {
+				return Result.Err("no AST identifier occurrences found for '${sym}'")
+			}
+			let verified = _verify_edits!(ctx, ts_opt, edits, cmd.force)?
+			let grouped = _group_edits_by_file(edits)
+			let nfiles = len(Map.entries(grouped))
+			return Result.Ok(ApplyPlan {
+				edits: edits,
+				summary: "renamed '${sym}' → '${new_name}' (${len(edits)} edit(s), ${nfiles} file(s))",
+				files_touched: nfiles,
+				verified: verified,
+			})
+		},
+		apply_parse.ApplyOp.Add => {
+			let fpath = ast_db.full_path(cmd.target.file, ctx.root_dir)
+			let code = _resolve_payload!(cmd.payload, ctx.in_editor)?
+			let buf = _load_buffer!(ctx, fpath, true)?
+			var after_opt: Option<apply_parse.DeclSpan> = Option.None
+			if cmd.after_sym != "" {
+				let ms = ast_db.find_decl_spans!(ctx.root_dir, fpath, cmd.after_sym)
+				if len(ms) == 0 {
+					return Result.Err("--after symbol '${cmd.after_sym}' not found in '${cmd.target.file}'")
+				}
+				after_opt = Option.Some(ms[0])
+			}
+			let (sp, repl) = apply_parse.plan_add_edit(buf, code, after_opt)
+			let edits = [apply_parse.span_to_file_edit(fpath, sp, repl)]
+			let verified = _verify_edits!(ctx, ts_opt, edits, cmd.force)?
+			let rel = ast_db.rel_to_root(fpath, ctx.root_dir)
+			let loc_s = if cmd.after_sym != "" { " after ${cmd.after_sym}" } else { "" }
+			return Result.Ok(ApplyPlan {
+				edits: edits,
+				summary: "added declaration to ${rel}${loc_s}",
+				files_touched: 1,
+				verified: verified,
+			})
+		},
+		apply_parse.ApplyOp.Move => {
+			let decl = resolve_decl!(ctx, ts_opt, cmd.target)?
+			let src_path = ast_db.full_path(decl.path, ctx.root_dir)
+			let dst_path = ast_db.full_path(cmd.payload, ctx.root_dir)
+			if src_path == dst_path {
+				return Result.Err("move source and destination are the same file (${decl.path})")
+			}
+			let src_buf = _load_buffer!(ctx, src_path, false)?
+			let dst_buf = _load_buffer!(ctx, dst_path, true)?
+			let snippet = apply_parse.extract_decl_source(src_buf, decl, !cmd.keep_doc)
+			let (del_sp, del_txt) = apply_parse.plan_delete_edit(src_buf, decl, cmd.keep_doc)
+			var after_opt: Option<apply_parse.DeclSpan> = Option.None
+			if cmd.after_sym != "" {
+				let ms = ast_db.find_decl_spans!(ctx.root_dir, dst_path, cmd.after_sym)
+				if len(ms) == 0 {
+					return Result.Err("--after symbol '${cmd.after_sym}' not found in '${cmd.payload}'")
+				}
+				after_opt = Option.Some(ms[0])
+			}
+			let (add_sp, add_txt) = apply_parse.plan_add_edit(dst_buf, snippet, after_opt)
+			let edits = [
+				apply_parse.span_to_file_edit(src_path, del_sp, del_txt),
+				apply_parse.span_to_file_edit(dst_path, add_sp, add_txt),
+			]
+			let verified = _verify_edits!(ctx, ts_opt, edits, cmd.force)?
+			let dst_rel = ast_db.rel_to_root(dst_path, ctx.root_dir)
+			return Result.Ok(ApplyPlan {
+				edits: edits,
+				summary: "moved ${decl.path}::${decl.name} → ${dst_rel}",
+				files_touched: 2,
+				verified: verified,
+			})
+		},
+		apply_parse.ApplyOp.Edit => {
+			return Result.Err("apply edit is handled interactively via scratch buffer")
+		},
+	}
+}
+
+// Resolve a declaration and extract its source for the interactive `:apply edit [target]` scratch buffer.
+pub fn prepare_edit_scratch!(
+	ctx: ApplyContext,
+	ts_opt: Option<ts_client.TsClient>,
+	target: apply_parse.ApplyTarget,
+	include_doc: bool,
+) -> Result<(apply_parse.DeclSpan, str, str), str> {
+	let decl = resolve_decl!(ctx, ts_opt, target)?
+	let fpath = ast_db.full_path(decl.path, ctx.root_dir)
+	let buf = _load_buffer!(ctx, fpath, false)?
+	let snippet = apply_parse.extract_decl_source(buf, decl, include_doc)
+	return Result.Ok((decl, fpath, snippet))
+}
+
+// Apply an ApplyPlan to disk (CLI path) and re-index touched files into .dew/index.db.
+pub fn write_plan_to_disk!(root_dir: str, ts_opt: Option<ts_client.TsClient>, plan: ApplyPlan) -> Result<i64, str> {
+	let grouped = _group_edits_by_file(plan.edits)
+	var written = 0
+	for kv in Map.entries(grouped) {
+		let fpath = kv.0
+		let fedits = kv.1
+		let cur_buf = if Fs.is_file!(fpath) {
+			let raw = Fs.read_file!(fpath)?
+			buffer.from_text(fpath, raw)
+		} else {
+			buffer.empty(fpath)
+		}
+		let updated = buffer.apply_text_edits(cur_buf, fedits)
+		let txt = buffer.to_text(updated)
+		let _ = Fs.write_file!(fpath, txt)?
+		written += 1
+		match ts_opt {
+			Option.Some(tc) => {
+				let _ = ts_client.parse_and_index!(tc, fpath, txt, false)
+			},
+			Option.None => {},
+		}
+	}
+	return Result.Ok(written)
+}
+
+fn test_apply_e2e_and_syntax_gate!() -> void {
+	match ts_client.find_sidecar_bin!() {
+		Option.None => return,
+		Option.Some(_) => {},
+	}
+	let tmp = match Fs.temp_dir!("dew-apply-e2e-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+	let client = match ts_client.start!(tmp) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	defer {
+		ts_client.shutdown!(Option.Some(client))
+	}
+	if !ts_client.has_parser!(client, "c") {
+		return
+	}
+
+	let orig_a = "// adds two numbers\nint add(int a, int b) {\n    return a + b;\n}\n\n// multiplies\nint mul(int a, int b) {\n    return add(a, b) * 2;\n}\n"
+	let orig_b = "int use_add(void) {\n    // comment mentioning add should stay intact\n    return add(3, 4);\n}\n"
+	let _ = Fs.write_file!("${tmp}/a.c", orig_a)
+	let _ = Fs.write_file!("${tmp}/b.c", orig_b)
+	let _ = ts_client.index_workspace_sync!(client, true)
+
+	let ctx = ApplyContext {
+		root_dir: tmp,
+		cur_file: "",
+		cur_line1: 1,
+		cur_word: "",
+		open_buffers: Map.new(),
+		in_editor: false,
+	}
+
+	// 1. Syntax gate MUST reject broken replacement with zero disk writes
+	let bad_cmd = match apply_parse.parse_apply_cmd("replace a.c::add \"int add(int a { return ;\"", false, false) {
+		Result.Ok(c) => c,
+		Result.Err(e) => {
+			Test.fail!("parse bad_cmd failed: ${e}")
+			return
+		},
+	}
+	match plan_apply!(ctx, Option.Some(client), bad_cmd) {
+		Result.Ok(_) => Test.fail!("expected syntax gate to reject broken C replacement"),
+		Result.Err(e) => Test.assert_contains!(e, "syntax gate rejected", "syntax gate error message"),
+	}
+	let after_rej = match Fs.read_file!("${tmp}/a.c") {
+		Result.Ok(s) => s,
+		Result.Err(_) => "",
+	}
+	Test.assert_eq_str!(after_rej, orig_a, "rejected edit must leave disk untouched")
+
+	// 2. Valid replace succeeds and verifies cleanly
+	let ok_rep = match apply_parse.parse_apply_cmd("replace a.c::add \"int add(int a, int b) {\\n    return a + b + 1;\\n}\"", false, false) {
+		Result.Ok(c) => c,
+		Result.Err(e) => {
+			Test.fail!("parse ok_rep failed: ${e}")
+			return
+		},
+	}
+	match plan_apply!(ctx, Option.Some(client), ok_rep) {
+		Result.Ok(plan) => {
+			Test.assert_true!(plan.verified, "valid replace should be syntax-verified")
+			let _ = write_plan_to_disk!(tmp, Option.Some(client), plan)
+		},
+		Result.Err(e) => Test.fail!("valid replace failed: ${e}"),
+	}
+	let a_after_rep = match Fs.read_file!("${tmp}/a.c") {
+		Result.Ok(s) => s,
+		Result.Err(_) => "",
+	}
+	Test.assert_contains!(a_after_rep, "return a + b + 1;", "replaced body persisted")
+	Test.assert_contains!(a_after_rep, "// adds two numbers", "replace preserves leading doc")
+
+	// 3. Workspace rename updates identifiers across a.c and b.c while skipping comments!
+	let ren_cmd = match apply_parse.parse_apply_cmd("rename add sum_ints", false, false) {
+		Result.Ok(c) => c,
+		Result.Err(e) => {
+			Test.fail!("parse ren_cmd failed: ${e}")
+			return
+		},
+	}
+	match plan_apply!(ctx, Option.Some(client), ren_cmd) {
+		Result.Ok(plan) => {
+			Test.assert_eq_i64!(plan.files_touched, 2, "rename touches both a.c and b.c")
+			let _ = write_plan_to_disk!(tmp, Option.Some(client), plan)
+		},
+		Result.Err(e) => Test.fail!("rename failed: ${e}"),
+	}
+	let b_after_ren = match Fs.read_file!("${tmp}/b.c") {
+		Result.Ok(s) => s,
+		Result.Err(_) => "",
+	}
+	Test.assert_contains!(b_after_ren, "return sum_ints(3, 4);", "call site renamed in b.c")
+	Test.assert_contains!(b_after_ren, "// comment mentioning add should stay intact", "comment was NOT corrupted by AST rename")
+
+	// 4. Move mul (including its doc comment!) from a.c -> b.c
+	let mv_cmd = match apply_parse.parse_apply_cmd("move a.c::mul b.c", false, false) {
+		Result.Ok(c) => c,
+		Result.Err(e) => {
+			Test.fail!("parse mv_cmd failed: ${e}")
+			return
+		},
+	}
+	match plan_apply!(ctx, Option.Some(client), mv_cmd) {
+		Result.Ok(plan) => {
+			Test.assert_eq_i64!(plan.files_touched, 2, "move touches 2 files")
+			let _ = write_plan_to_disk!(tmp, Option.Some(client), plan)
+		},
+		Result.Err(e) => Test.fail!("move failed: ${e}"),
+	}
+	let a_after_mv = match Fs.read_file!("${tmp}/a.c") {
+		Result.Ok(s) => s,
+		Result.Err(_) => "",
+	}
+	let b_after_mv = match Fs.read_file!("${tmp}/b.c") {
+		Result.Ok(s) => s,
+		Result.Err(_) => "",
+	}
+	Test.assert_false!(Str.contains(a_after_mv, "int mul"), "mul removed from a.c")
+	Test.assert_false!(Str.contains(a_after_mv, "// multiplies"), "mul doc removed from a.c by default")
+	Test.assert_contains!(b_after_mv, "// multiplies", "mul doc moved into b.c")
+	Test.assert_contains!(b_after_mv, "int mul", "mul body moved into b.c")
+
+	// 5. Delete --keep-doc preserves doc comment while deleting function body
+	let del_keep = match apply_parse.parse_apply_cmd("delete a.c::sum_ints --keep-doc", false, false) {
+		Result.Ok(c) => c,
+		Result.Err(e) => {
+			Test.fail!("parse del_keep failed: ${e}")
+			return
+		},
+	}
+	match plan_apply!(ctx, Option.Some(client), del_keep) {
+		Result.Ok(plan) => {
+			let _ = write_plan_to_disk!(tmp, Option.Some(client), plan)
+		},
+		Result.Err(e) => Test.fail!("delete --keep-doc failed: ${e}"),
+	}
+	let a_after_del = match Fs.read_file!("${tmp}/a.c") {
+		Result.Ok(s) => s,
+		Result.Err(_) => "",
+	}
+	Test.assert_contains!(a_after_del, "// adds two numbers", "--keep-doc preserved leading doc comment")
+	Test.assert_false!(Str.contains(a_after_del, "int sum_ints"), "function body deleted")
+}

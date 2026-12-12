@@ -41,10 +41,12 @@ fn _parent_dir(p: str) -> str {
 // Walk up directories from file_path (or cwd) to locate a Taza project's .taza/taza.db.
 pub fn find_project_db!(file_path: str) -> Option<(str, str)> {
 	var dir = if file_path != "" && Str.starts_with(file_path, "/") {
-		_parent_dir(file_path)
+		if Fs.is_dir!(file_path) { file_path } else { _parent_dir(file_path) }
 	} else {
 		let cwd = Os.cwd!()
-		if file_path != "" && Str.contains(file_path, "/") {
+		if file_path != "" && Fs.is_dir!("${cwd}/${file_path}") {
+			"${cwd}/${file_path}"
+		} else if file_path != "" && Str.contains(file_path, "/") {
 			_parent_dir("${cwd}/${file_path}")
 		} else {
 			cwd

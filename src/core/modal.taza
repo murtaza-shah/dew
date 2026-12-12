@@ -1,3 +1,5 @@
+import core.apply_parse
+import core.ast_diff
 import core.buffer
 import core.config
 import core.history
@@ -392,6 +394,10 @@ pub enum ShellAction {
 	AstShrinkSelection,
 	RequestCompletion,
 	RenameSymbol(str),
+	RunQuery(apply_parse.QueryCmd),
+	RunApply(apply_parse.ApplyCmd),
+	RunDiff(ast_diff.DiffCmd),
+	RunSlice(ast_diff.SliceCmd),
 }
 
 // Parsed :s/pattern/replacement/[g] or :%s/pattern/replacement/[g] command (used for execution & live COW preview).
@@ -624,6 +630,8 @@ pub strict machine Editor {
 		var_events: [types.VarEventInfo],
 		picker_items: [types.PickerItem],
 		picker_loading: bool,
+		picker_trunc: types.PickerTruncMode,
+		picker_preview: Option<types.PickerPreview>,
 		pending_action: ShellAction,
 		edit_seq: i64,
 		durable: bool,
@@ -1734,6 +1742,7 @@ pub strict machine Editor {
 						Picker(mode, title, query, nxt)
 					} else if ch == "c" {
 						ctx.status = ""
+						ctx.picker_preview = Option.None
 						Normal
 					} else {
 						Picker(mode, title, query, cur_sel)
@@ -1746,7 +1755,12 @@ pub strict machine Editor {
 		return match ev.key {
 			Term.Key.Esc => {
 				ctx.status = ""
+				ctx.picker_preview = Option.None
 				Normal
+			},
+			Term.Key.Tab => {
+				ctx.picker_trunc = types.next_trunc_mode(ctx.picker_trunc)
+				Picker(mode, title, query, cur_sel)
 			},
 			Term.Key.Up => {
 				let nxt = if n == 0 { 0 } else if cur_sel > 0 { cur_sel - 1 } else { n - 1 }
@@ -1770,6 +1784,7 @@ pub strict machine Editor {
 				Picker(mode, title, nq, 0)
 			},
 			Term.Key.Enter => {
+				ctx.picker_preview = Option.None
 				if n == 0 {
 					return Normal
 				}
@@ -2969,6 +2984,110 @@ pub strict machine Editor {
 					ctx.pending_action = ShellAction.RunArchRules
 					return Normal
 				}
+				if cmd == "query" || Str.starts_with(cmd, "query ") {
+					let rest = if len(cmd) > 5 { Str.trim(Str.substr(cmd, 5, len(cmd) - 5)) } else { "" }
+					match apply_parse.parse_query_cmd(rest, true) {
+						Result.Ok(q0) => {
+							var q = q0
+							let needs_sym = match q.preset {
+								apply_parse.QueryPreset.Callers => true,
+								apply_parse.QueryPreset.Callees => true,
+								apply_parse.QueryPreset.Impact => true,
+								_ => false,
+							}
+							if needs_sym && q.arg == "" {
+								let w = buffer.word_under_cursor(ctx.buf)
+								if w == "" {
+									ctx.status = "usage: :query ${apply_parse.preset_name(q.preset)} <symbol>"
+									ctx.status_is_err = true
+									return Normal
+								}
+								q = apply_parse.QueryCmd { ..q, arg: w }
+							}
+							ctx.pending_action = ShellAction.RunQuery(q)
+						},
+						Result.Err(e) => {
+							ctx.status = e
+							ctx.status_is_err = true
+						},
+					}
+					return Normal
+				}
+				if cmd == "impact" || Str.starts_with(cmd, "impact ") {
+					let rest = if len(cmd) > 6 { Str.trim(Str.substr(cmd, 6, len(cmd) - 6)) } else { "" }
+					let full = if rest == "" { "impact" } else { "impact ${rest}" }
+					match apply_parse.parse_query_cmd(full, true) {
+						Result.Ok(q0) => {
+							var q = q0
+							if q.arg == "" {
+								let w = buffer.word_under_cursor(ctx.buf)
+								if w == "" {
+									ctx.status = "usage: :impact <symbol> [--depth N]"
+									ctx.status_is_err = true
+									return Normal
+								}
+								q = apply_parse.QueryCmd { ..q, arg: w }
+							}
+							ctx.pending_action = ShellAction.RunQuery(q)
+						},
+						Result.Err(e) => {
+							ctx.status = e
+							ctx.status_is_err = true
+						},
+					}
+					return Normal
+				}
+				if cmd == "apply" || cmd == "apply!" || Str.starts_with(cmd, "apply ") || Str.starts_with(cmd, "apply! ") {
+					let is_bang = Str.starts_with(cmd, "apply!")
+					let pfx_len = if is_bang { 6 } else { 5 }
+					let rest = if len(cmd) > pfx_len { Str.trim(Str.substr(cmd, pfx_len, len(cmd) - pfx_len)) } else { "" }
+					match apply_parse.parse_apply_cmd(rest, is_bang, true) {
+						Result.Ok(ac) => {
+							ctx.pending_action = ShellAction.RunApply(ac)
+						},
+						Result.Err(e) => {
+							ctx.status = e
+							ctx.status_is_err = true
+						},
+					}
+					return Normal
+				}
+				if cmd == "diff" || Str.starts_with(cmd, "diff ") {
+					let rest = if len(cmd) > 4 { Str.trim(Str.substr(cmd, 4, len(cmd) - 4)) } else { "" }
+					match ast_diff.parse_diff_cmd(rest) {
+						Result.Ok(dc) => {
+							ctx.pending_action = ShellAction.RunDiff(dc)
+						},
+						Result.Err(e) => {
+							ctx.status = e
+							ctx.status_is_err = true
+						},
+					}
+					return Normal
+				}
+				if cmd == "slice" || Str.starts_with(cmd, "slice ") {
+					let rest = if len(cmd) > 5 { Str.trim(Str.substr(cmd, 5, len(cmd) - 5)) } else { "" }
+					match ast_diff.parse_slice_cmd(rest, true) {
+						Result.Ok(sc0) => {
+							var sc = sc0
+							if sc.symbol == "" {
+								let w = buffer.word_under_cursor(ctx.buf)
+								if w == "" {
+									ctx.status = "usage: :slice <symbol> [--depth N] [--no-doc]"
+									ctx.status_is_err = true
+									return Normal
+								}
+								sc = ast_diff.SliceCmd { ..sc, symbol: w }
+							}
+							ctx.pending_action = ShellAction.RunSlice(sc)
+						},
+						Result.Err(e) => {
+							ctx.status = e
+							ctx.status_is_err = true
+						},
+					}
+					return Normal
+				}
 				if Str.starts_with(cmd, "rename ") {
 					let new_name = Str.trim(Str.substr(cmd, 7, len(cmd) - 7))
 					if new_name == "" {
@@ -3096,6 +3215,8 @@ pub fn make_editor(buf: buffer.Buffer, cols: i64, rows: i64) -> Editor {
 		var_events: [],
 		picker_items: [],
 		picker_loading: false,
+		picker_trunc: types.PickerTruncMode.End,
+		picker_preview: Option.None,
 		pending_action: ShellAction.None,
 		edit_seq: 0,
 		durable: false,
@@ -3121,6 +3242,49 @@ pub fn set_breadcrumb(ed: Editor, bc: str) -> Editor {
 		state: ed.state,
 		ctx: EditorCtx { ..ed.ctx, breadcrumb: bc },
 	}
+}
+
+// Return the currently highlighted PickerItem when the editor is in Picker state.
+pub fn selected_picker_item(ed: Editor) -> Option<types.PickerItem> {
+	return match ed.state {
+		EditorState.Picker(mode, _, query, selected) => {
+			let filtered = if mode == types.PickerMode.Grep {
+				Array.take(ed.ctx.picker_items, 200)
+			} else {
+				types.filter_picker_items(ed.ctx.picker_items, query, 200)
+			}
+			let n = len(filtered)
+			if n == 0 {
+				Option.None
+			} else {
+				let idx = if selected >= n { n - 1 } else if selected < 0 { 0 } else { selected }
+				Option.Some(filtered[idx])
+			}
+		},
+		_ => Option.None,
+	}
+}
+
+pub fn set_picker_preview(ed: Editor, pv: Option<types.PickerPreview>) -> Editor {
+	return Editor {
+		state: ed.state,
+		ctx: EditorCtx { ..ed.ctx, picker_preview: pv },
+	}
+}
+
+// Update an open non-active buffer tab in memory (pushing a COW undo node onto that tab's history).
+// Returns (updated_ed, found_tab).
+pub fn replace_tab_buffer(ed: Editor, target_path: str, updated_buf: buffer.Buffer, label: str) -> (Editor, bool) {
+	let idx = _find_tab_by_path(ed.ctx.tabs, target_path)
+	if idx < 0 || idx == ed.ctx.active_tab {
+		return (ed, false)
+	}
+	let tab = ed.ctx.tabs[idx]
+	let nb = buffer.Buffer { ..updated_buf, dirty: true } |> buffer.clamp_cursor(false)
+	let nh = history.commit(tab.hist, nb, label)
+	let nsr = _clamp_scroll(tab.scroll_row, nb.cursor.row, ed.ctx.view_rows, ed.ctx.cfg.scrolloff, buffer.line_count(nb))
+	let ntabs = Array.set(ed.ctx.tabs, idx, types.BufferTab { buf: nb, hist: nh, scroll_row: nsr })
+	return (Editor { state: ed.state, ctx: EditorCtx { ..ed.ctx, tabs: ntabs } }, true)
 }
 
 pub fn with_durable(ed: Editor, on: bool) -> Editor {
@@ -3205,6 +3369,7 @@ pub fn save_session(ed: Editor) -> str {
 			var_events: [],
 			picker_items: [],
 			picker_loading: false,
+			picker_preview: Option.None,
 			pending_action: ShellAction.None,
 			durable: true,
 			tape: [],

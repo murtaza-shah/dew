@@ -1,0 +1,703 @@
+import core.buffer
+import core.types
+import std.Conv
+import std.Str
+
+// ==================== QUERY KEYWORD PRESETS ====================
+
+pub enum QueryPreset {
+	Callers,
+	Callees,
+	Impact,
+	Dupes,
+	Unused,
+	Imports,
+	Decls,
+	Mutations,
+}
+
+pub struct QueryCmd {
+	preset: QueryPreset,
+	arg: str,
+	depth: i64,
+	json_out: bool,
+	reindex: bool,
+}
+
+pub fn preset_name(p: QueryPreset) -> str {
+	return match p {
+		QueryPreset.Callers => "callers",
+		QueryPreset.Callees => "callees",
+		QueryPreset.Impact => "impact",
+		QueryPreset.Dupes => "dupes",
+		QueryPreset.Unused => "unused",
+		QueryPreset.Imports => "imports",
+		QueryPreset.Decls => "decls",
+		QueryPreset.Mutations => "mutations",
+	}
+}
+
+pub fn parse_preset_keyword(raw: str) -> Option<QueryPreset> {
+	let kw = Str.lower(Str.trim(raw))
+	if kw == "callers" || kw == "caller" {
+		return Option.Some(QueryPreset.Callers)
+	}
+	if kw == "callees" || kw == "callee" {
+		return Option.Some(QueryPreset.Callees)
+	}
+	if kw == "impact" || kw == "blast" {
+		return Option.Some(QueryPreset.Impact)
+	}
+	if kw == "dupes" || kw == "duplicates" || kw == "clones" {
+		return Option.Some(QueryPreset.Dupes)
+	}
+	if kw == "unused" || kw == "dead" || kw == "unreferenced" {
+		return Option.Some(QueryPreset.Unused)
+	}
+	if kw == "imports" || kw == "import" || kw == "deps" {
+		return Option.Some(QueryPreset.Imports)
+	}
+	if kw == "decls" || kw == "symbols" || kw == "defs" {
+		return Option.Some(QueryPreset.Decls)
+	}
+	if kw == "mutations" || kw == "muts" || kw == "reassigned" || kw == "vars" {
+		return Option.Some(QueryPreset.Mutations)
+	}
+	return Option.None
+}
+
+// ==================== TOKENIZER (QUOTES + ESCAPES) ====================
+
+// Split an ex-command argument string into tokens, respecting '...' and "..." quotes and backslash escapes.
+pub fn split_cmd_tokens(raw: str) -> Result<[str], str> {
+	var out: [str] = []
+	let n = len(raw)
+	var i = 0
+	while i < n {
+		while i < n {
+			let b = Str.byte_at(raw, i)
+			if b == 32 || b == 9 || b == 13 || b == 10 {
+				i += 1
+			} else {
+				break
+			}
+		}
+		if i >= n {
+			break
+		}
+		var parts: [str] = []
+		var in_sq = false
+		var in_dq = false
+		var started = false
+		while i < n {
+			let b = Str.byte_at(raw, i)
+			if in_sq {
+				if b == 39 {
+					in_sq = false
+					i += 1
+				} else {
+					parts = push(parts, Str.substr(raw, i, 1))
+					i += 1
+				}
+			} else if in_dq {
+				if b == 92 && i + 1 < n {
+					let nxt = Str.byte_at(raw, i + 1)
+					if nxt == 110 {
+						parts = push(parts, "\n")
+					} else if nxt == 116 {
+						parts = push(parts, "\t")
+					} else if nxt == 114 {
+						parts = push(parts, "\r")
+					} else if nxt == 34 {
+						parts = push(parts, "\"")
+					} else if nxt == 92 {
+						parts = push(parts, "\\")
+					} else {
+						parts = push(parts, Str.substr(raw, i + 1, 1))
+					}
+					i += 2
+				} else if b == 34 {
+					in_dq = false
+					i += 1
+				} else {
+					parts = push(parts, Str.substr(raw, i, 1))
+					i += 1
+				}
+			} else {
+				if b == 32 || b == 9 || b == 13 || b == 10 {
+					break
+				} else if b == 39 {
+					in_sq = true
+					started = true
+					i += 1
+				} else if b == 34 {
+					in_dq = true
+					started = true
+					i += 1
+				} else if b == 92 && i + 1 < n {
+					started = true
+					let nxt = Str.byte_at(raw, i + 1)
+					if nxt == 110 {
+						parts = push(parts, "\n")
+					} else if nxt == 116 {
+						parts = push(parts, "\t")
+					} else {
+						parts = push(parts, Str.substr(raw, i + 1, 1))
+					}
+					i += 2
+				} else {
+					started = true
+					parts = push(parts, Str.substr(raw, i, 1))
+					i += 1
+				}
+			}
+		}
+		if in_sq || in_dq {
+			return Result.Err("unterminated quote in command")
+		}
+		if started || len(parts) > 0 {
+			out = push(out, Str.join(parts, ""))
+		}
+	}
+	return Result.Ok(out)
+}
+
+pub fn parse_query_tokens(tokens: [str], allow_empty_sym: bool) -> Result<QueryCmd, str> {
+	if len(tokens) == 0 {
+		return Result.Err("usage: query <callers|callees|impact|dupes|unused|imports|decls> [arg] [--depth N] [--json] [--reindex]")
+	}
+	var json_out = false
+	var reindex = false
+	var depth = 6
+	var pos: [str] = []
+	var i = 0
+	while i < len(tokens) {
+		let t = tokens[i]
+		if t == "--json" || t == "-j" {
+			json_out = true
+		} else if t == "--reindex" || t == "-r" {
+			reindex = true
+		} else if t == "--depth" || t == "-d" {
+			if i + 1 >= len(tokens) {
+				return Result.Err("--depth requires an integer")
+			}
+			i += 1
+			let d = match Conv.parse_i64(tokens[i]) {
+				Result.Ok(v) => v,
+				Result.Err(_) => return Result.Err("invalid --depth '${tokens[i]}'"),
+			}
+			if d < 1 || d > 16 {
+				return Result.Err("--depth must be between 1 and 16")
+			}
+			depth = d
+		} else if Str.starts_with(t, "--depth=") {
+			let raw_d = Str.substr(t, 8, len(t) - 8)
+			let d = match Conv.parse_i64(raw_d) {
+				Result.Ok(v) => v,
+				Result.Err(_) => return Result.Err("invalid --depth '${raw_d}'"),
+			}
+			if d < 1 || d > 16 {
+				return Result.Err("--depth must be between 1 and 16")
+			}
+			depth = d
+		} else if Str.starts_with(t, "-") {
+			return Result.Err("unknown query flag '${t}'")
+		} else {
+			pos = push(pos, t)
+		}
+		i += 1
+	}
+
+	if len(pos) == 0 {
+		return Result.Err("missing query keyword (callers, callees, impact, dupes, unused, imports, decls)")
+	}
+	let preset = match parse_preset_keyword(pos[0]) {
+		Option.Some(p) => p,
+		Option.None => return Result.Err("unknown query keyword '${pos[0]}' (expected: callers, callees, impact, dupes, unused, imports, decls)"),
+	}
+	let arg = if len(pos) >= 2 { pos[1] } else { "" }
+	let needs_sym = match preset {
+		QueryPreset.Callers => true,
+		QueryPreset.Callees => true,
+		QueryPreset.Impact => true,
+		_ => false,
+	}
+	if needs_sym && arg == "" && !allow_empty_sym {
+		return Result.Err("query '${preset_name(preset)}' requires a symbol name")
+	}
+	return Result.Ok(QueryCmd {
+		preset: preset,
+		arg: arg,
+		depth: depth,
+		json_out: json_out,
+		reindex: reindex,
+	})
+}
+
+pub fn parse_query_cmd(raw: str, allow_empty_sym: bool) -> Result<QueryCmd, str> {
+	let toks = split_cmd_tokens(raw)?
+	return parse_query_tokens(toks, allow_empty_sym)
+}
+
+// ==================== STRUCTURAL APPLY COMMANDS ====================
+
+pub enum ApplyOp {
+	Replace,
+	Delete,
+	Rename,
+	Add,
+	Move,
+	Edit,
+}
+
+// Resolved target specification:
+// - file != "" && symbol != ""  => exact path::symbol
+// - file == "" && symbol != ""  => symbol (current buffer or unique workspace match)
+// - file == "" && symbol == ""  => enclosing declaration under cursor (editor-only)
+pub struct ApplyTarget {
+	file: str,
+	symbol: str,
+}
+
+pub struct ApplyCmd {
+	op: ApplyOp,
+	target: ApplyTarget,
+	payload: str,
+	after_sym: str,
+	keep_doc: bool,
+	force: bool,
+	dry_run: bool,
+	file_only: bool,
+}
+
+pub fn apply_op_name(op: ApplyOp) -> str {
+	return match op {
+		ApplyOp.Replace => "replace",
+		ApplyOp.Delete => "delete",
+		ApplyOp.Rename => "rename",
+		ApplyOp.Add => "add",
+		ApplyOp.Move => "move",
+		ApplyOp.Edit => "edit",
+	}
+}
+
+pub fn parse_target(raw: str) -> ApplyTarget {
+	let s = Str.trim(raw)
+	if s == "" {
+		return ApplyTarget { file: "", symbol: "" }
+	}
+	let sep = Str.find(s, "::")
+	if sep >= 0 {
+		let f = Str.trim(Str.substr(s, 0, sep))
+		let sym = Str.trim(Str.substr(s, sep + 2, len(s) - sep - 2))
+		return ApplyTarget { file: f, symbol: sym }
+	}
+	return ApplyTarget { file: "", symbol: s }
+}
+
+pub fn parse_apply_tokens(tokens: [str], force_default: bool, in_editor: bool) -> Result<ApplyCmd, str> {
+	if len(tokens) == 0 {
+		return Result.Err("usage: apply <replace|delete|rename|add|move|edit> ...")
+	}
+	var force = force_default
+	var dry_run = false
+	var keep_doc = false
+	var file_only = false
+	var after_sym = ""
+	var pos: [str] = []
+
+	var i = 0
+	while i < len(tokens) {
+		let t = tokens[i]
+		if t == "--force" || t == "-f" {
+			force = true
+		} else if t == "--dry-run" || t == "-n" {
+			dry_run = true
+		} else if t == "--keep-doc" {
+			keep_doc = true
+		} else if t == "--file-only" {
+			file_only = true
+		} else if t == "--after" {
+			if i + 1 >= len(tokens) {
+				return Result.Err("--after requires a symbol name")
+			}
+			i += 1
+			after_sym = tokens[i]
+		} else if Str.starts_with(t, "--after=") {
+			after_sym = Str.substr(t, 8, len(t) - 8)
+		} else if t != "-" && Str.starts_with(t, "--") {
+			return Result.Err("unknown apply flag '${t}'")
+		} else {
+			pos = push(pos, t)
+		}
+		i += 1
+	}
+
+	if len(pos) == 0 {
+		return Result.Err("missing apply subcommand (replace, delete, rename, add, move, edit)")
+	}
+	let sub = Str.lower(pos[0])
+	if sub == "replace" {
+		if len(pos) == 2 && in_editor {
+			// :apply replace '<code>' -> replace enclosing decl under cursor
+			return Result.Ok(ApplyCmd {
+				op: ApplyOp.Replace,
+				target: ApplyTarget { file: "", symbol: "" },
+				payload: pos[1],
+				after_sym: "",
+				keep_doc: keep_doc,
+				force: force,
+				dry_run: dry_run,
+				file_only: file_only,
+			})
+		}
+		if len(pos) < 3 {
+			return Result.Err("usage: apply replace <target> <code|@file|->")
+		}
+		return Result.Ok(ApplyCmd {
+			op: ApplyOp.Replace,
+			target: parse_target(pos[1]),
+			payload: pos[2],
+			after_sym: "",
+			keep_doc: keep_doc,
+			force: force,
+			dry_run: dry_run,
+			file_only: file_only,
+		})
+	}
+	if sub == "delete" || sub == "del" || sub == "rm" {
+		if len(pos) == 1 {
+			if !in_editor {
+				return Result.Err("usage: apply delete <target> [--keep-doc]")
+			}
+			return Result.Ok(ApplyCmd {
+				op: ApplyOp.Delete,
+				target: ApplyTarget { file: "", symbol: "" },
+				payload: "",
+				after_sym: "",
+				keep_doc: keep_doc,
+				force: force,
+				dry_run: dry_run,
+				file_only: file_only,
+			})
+		}
+		return Result.Ok(ApplyCmd {
+			op: ApplyOp.Delete,
+			target: parse_target(pos[1]),
+			payload: "",
+			after_sym: "",
+			keep_doc: keep_doc,
+			force: force,
+			dry_run: dry_run,
+			file_only: file_only,
+		})
+	}
+	if sub == "rename" {
+		if len(pos) == 2 && in_editor {
+			// :apply rename <new_name> -> rename symbol under cursor
+			return Result.Ok(ApplyCmd {
+				op: ApplyOp.Rename,
+				target: ApplyTarget { file: "", symbol: "" },
+				payload: pos[1],
+				after_sym: "",
+				keep_doc: keep_doc,
+				force: force,
+				dry_run: dry_run,
+				file_only: file_only,
+			})
+		}
+		if len(pos) < 3 {
+			return Result.Err("usage: apply rename <target> <new_name> [--file-only]")
+		}
+		return Result.Ok(ApplyCmd {
+			op: ApplyOp.Rename,
+			target: parse_target(pos[1]),
+			payload: pos[2],
+			after_sym: "",
+			keep_doc: keep_doc,
+			force: force,
+			dry_run: dry_run,
+			file_only: file_only,
+		})
+	}
+	if sub == "add" {
+		if len(pos) < 3 {
+			return Result.Err("usage: apply add <file> <code|@file|-> [--after <sym>]")
+		}
+		return Result.Ok(ApplyCmd {
+			op: ApplyOp.Add,
+			target: ApplyTarget { file: pos[1], symbol: "" },
+			payload: pos[2],
+			after_sym: after_sym,
+			keep_doc: keep_doc,
+			force: force,
+			dry_run: dry_run,
+			file_only: file_only,
+		})
+	}
+	if sub == "move" || sub == "mv" {
+		if len(pos) == 2 && in_editor {
+			// :apply move <dest_file> -> move enclosing decl under cursor
+			return Result.Ok(ApplyCmd {
+				op: ApplyOp.Move,
+				target: ApplyTarget { file: "", symbol: "" },
+				payload: pos[1],
+				after_sym: after_sym,
+				keep_doc: keep_doc,
+				force: force,
+				dry_run: dry_run,
+				file_only: file_only,
+			})
+		}
+		if len(pos) < 3 {
+			return Result.Err("usage: apply move <target> <dest_file> [--keep-doc]")
+		}
+		return Result.Ok(ApplyCmd {
+			op: ApplyOp.Move,
+			target: parse_target(pos[1]),
+			payload: pos[2],
+			after_sym: after_sym,
+			keep_doc: keep_doc,
+			force: force,
+			dry_run: dry_run,
+			file_only: file_only,
+		})
+	}
+	if sub == "edit" {
+		if !in_editor {
+			return Result.Err("'apply edit' is an interactive editor command (use inside dew as :apply edit [target])")
+		}
+		let tgt = if len(pos) >= 2 { parse_target(pos[1]) } else { ApplyTarget { file: "", symbol: "" } }
+		return Result.Ok(ApplyCmd {
+			op: ApplyOp.Edit,
+			target: tgt,
+			payload: "",
+			after_sym: "",
+			keep_doc: keep_doc,
+			force: force,
+			dry_run: dry_run,
+			file_only: file_only,
+		})
+	}
+	return Result.Err("unknown apply subcommand '${pos[0]}' (expected: replace, delete, rename, add, move, edit)")
+}
+
+pub fn parse_apply_cmd(raw: str, force_default: bool, in_editor: bool) -> Result<ApplyCmd, str> {
+	let toks = split_cmd_tokens(raw)?
+	return parse_apply_tokens(toks, force_default, in_editor)
+}
+
+// ==================== PURE STRUCTURAL SPAN PLANNERS ====================
+
+// 1-based line/0-based col span of a declaration (plus optional contiguous leading doc comment start line).
+pub struct DeclSpan {
+	path: str,
+	name: str,
+	kind: str,
+	start_line: i64,
+	start_col: i64,
+	end_line: i64,
+	end_col: i64,
+	doc_start_line: i64,
+}
+
+fn _clamp_row(buf: buffer.Buffer, row0: i64) -> i64 {
+	let n = buffer.line_count(buf)
+	if n <= 0 {
+		return 0
+	}
+	if row0 < 0 {
+		return 0
+	}
+	if row0 >= n {
+		return n - 1
+	}
+	return row0
+}
+
+fn _clamp_col(line: str, col: i64) -> i64 {
+	let n = len(line)
+	if col < 0 {
+		return 0
+	}
+	if col > n {
+		return n
+	}
+	return col
+}
+
+// Trim a single trailing '\n' from code snippets so line-oriented replacement stays clean.
+pub fn strip_single_trailing_nl(s: str) -> str {
+	let n = len(s)
+	if n > 0 && Str.byte_at(s, n - 1) == 10 {
+		return Str.substr(s, 0, n - 1)
+	}
+	return s
+}
+
+// Compute the exact (Span, replacement) for replacing a declaration's AST range.
+// When `include_doc` is true and `doc_start_line > 0`, replaces from the doc comment start line through end_line.
+pub fn plan_replace_edit(buf: buffer.Buffer, decl: DeclSpan, new_code_raw: str, include_doc: bool) -> (buffer.Span, str) {
+	let new_code = strip_single_trailing_nl(new_code_raw)
+	let start_ln1 = if include_doc && decl.doc_start_line > 0 && decl.doc_start_line < decl.start_line {
+		decl.doc_start_line
+	} else {
+		decl.start_line
+	}
+	let r0 = _clamp_row(buf, start_ln1 - 1)
+	let c0 = if start_ln1 < decl.start_line { 0 } else { _clamp_col(buffer.line_at(buf, r0), decl.start_col) }
+	let r1 = _clamp_row(buf, decl.end_line - 1)
+	let c1 = _clamp_col(buffer.line_at(buf, r1), decl.end_col)
+	let sp = buffer.normalize_span(buffer.Pos { row: r0, col: c0 }, buffer.Pos { row: r1, col: c1 })
+	return (sp, new_code)
+}
+
+// Extract the declaration's source text (with optional contiguous leading doc comment lines).
+pub fn extract_decl_source(buf: buffer.Buffer, decl: DeclSpan, include_doc: bool) -> str {
+	let start_ln1 = if include_doc && decl.doc_start_line > 0 && decl.doc_start_line < decl.start_line {
+		decl.doc_start_line
+	} else {
+		decl.start_line
+	}
+	let r0 = _clamp_row(buf, start_ln1 - 1)
+	let c0 = if start_ln1 < decl.start_line { 0 } else { _clamp_col(buffer.line_at(buf, r0), decl.start_col) }
+	let r1 = _clamp_row(buf, decl.end_line - 1)
+	let c1 = _clamp_col(buffer.line_at(buf, r1), decl.end_col)
+	let sp = buffer.normalize_span(buffer.Pos { row: r0, col: c0 }, buffer.Pos { row: r1, col: c1 })
+	return buffer.extract_span(buf, sp)
+}
+
+// Compute a clean line-aware deletion edit for a declaration.
+// By default (`keep_doc == false`), removes attached leading doc comment lines as well!
+// Cleans up adjacent blank separator line so repeated deletes stay tidy.
+pub fn plan_delete_edit(buf: buffer.Buffer, decl: DeclSpan, keep_doc: bool) -> (buffer.Span, str) {
+	let n = buffer.line_count(buf)
+	let start_ln1 = if !keep_doc && decl.doc_start_line > 0 && decl.doc_start_line < decl.start_line {
+		decl.doc_start_line
+	} else {
+		decl.start_line
+	}
+	let r0 = _clamp_row(buf, start_ln1 - 1)
+	var r1 = _clamp_row(buf, decl.end_line - 1)
+	if r1 < r0 {
+		r1 = r0
+	}
+
+	// If deleting full lines (typical for top-level declarations)
+	let line_start_ok = start_ln1 < decl.start_line || decl.start_col == 0
+	let line_end_ok = decl.end_col >= len(buffer.line_at(buf, r1))
+	if line_start_ok && line_end_ok {
+		// Consume one trailing blank line if present so we don't leave double blank lines
+		var del_end = r1
+		if del_end + 1 < n && Str.trim(buffer.line_at(buf, del_end + 1)) == "" {
+			del_end += 1
+		}
+		if del_end + 1 < n {
+			// Delete from (r0, 0) to (del_end + 1, 0)
+			return (
+				buffer.Span {
+					start: buffer.Pos { row: r0, col: 0 },
+					end: buffer.Pos { row: del_end + 1, col: 0 },
+				},
+				"",
+			)
+		}
+		if r0 > 0 {
+			// Deleting through EOF: also consume preceding blank line if present
+			var prev_r = r0 - 1
+			if prev_r > 0 && Str.trim(buffer.line_at(buf, prev_r)) == "" {
+				prev_r -= 1
+			}
+			let prev_len = len(buffer.line_at(buf, prev_r))
+			let last_len = len(buffer.line_at(buf, n - 1))
+			return (
+				buffer.Span {
+					start: buffer.Pos { row: prev_r, col: prev_len },
+					end: buffer.Pos { row: n - 1, col: last_len },
+				},
+				"",
+			)
+		}
+		// Deleting the entire file's only declaration -> leave empty buffer line
+		let last_len = len(buffer.line_at(buf, n - 1))
+		return (
+			buffer.Span {
+				start: buffer.Pos { row: 0, col: 0 },
+				end: buffer.Pos { row: n - 1, col: last_len },
+			},
+			"",
+		)
+	}
+
+	// Inline/partial-line declaration fallback: delete exact span
+	let c0 = _clamp_col(buffer.line_at(buf, r0), decl.start_col)
+	let c1 = _clamp_col(buffer.line_at(buf, r1), decl.end_col)
+	return (buffer.normalize_span(buffer.Pos { row: r0, col: c0 }, buffer.Pos { row: r1, col: c1 }), "")
+}
+
+// Compute insertion edit for `apply add` (either after `after_decl` or cleanly at EOF).
+pub fn plan_add_edit(buf: buffer.Buffer, new_code_raw: str, after_opt: Option<DeclSpan>) -> (buffer.Span, str) {
+	let code = strip_single_trailing_nl(new_code_raw)
+	match after_opt {
+		Option.Some(after_d) => {
+			let r1 = _clamp_row(buf, after_d.end_line - 1)
+			let line_len = len(buffer.line_at(buf, r1))
+			let pos = buffer.Pos { row: r1, col: line_len }
+			return (buffer.Span { start: pos, end: pos }, "\n\n" + code)
+		},
+		Option.None => {
+			let n = buffer.line_count(buf)
+			if n == 1 && Str.trim(buffer.line_at(buf, 0)) == "" {
+				let pos = buffer.Pos { row: 0, col: 0 }
+				return (buffer.Span { start: pos, end: buffer.Pos { row: 0, col: len(buffer.line_at(buf, 0)) } }, code)
+			}
+			let last_r = n - 1
+			let last_line = buffer.line_at(buf, last_r)
+			let pos = buffer.Pos { row: last_r, col: len(last_line) }
+			let prefix = if Str.trim(last_line) == "" { "\n" } else { "\n\n" }
+			return (buffer.Span { start: pos, end: pos }, prefix + code)
+		},
+	}
+}
+
+pub fn span_to_file_edit(path: str, sp: buffer.Span, new_text: str) -> types.FileTextEdit {
+	return types.FileTextEdit {
+		path: path,
+		start_row: sp.start.row,
+		start_col: sp.start.col,
+		end_row: sp.end.row,
+		end_col: sp.end.col,
+		new_text: new_text,
+	}
+}
+
+expect {
+	let t = parse_target("src/math.c::dot")
+	t.file == "src/math.c" && t.symbol == "dot"
+}
+
+expect {
+	let t = parse_target("dot")
+	t.file == "" && t.symbol == "dot"
+}
+
+expect {
+	match parse_query_cmd("impact parse_config --depth 4 --json", false) {
+		Result.Ok(q) => q.preset == QueryPreset.Impact && q.arg == "parse_config" && q.depth == 4 && q.json_out,
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	match parse_apply_cmd("replace src/a.c::foo \"int foo() {\\n  return 1;\\n}\" --force", false, false) {
+		Result.Ok(c) => c.op == ApplyOp.Replace && c.target.file == "src/a.c" && c.target.symbol == "foo" && c.force && Str.contains(c.payload, "\n"),
+		Result.Err(_) => false,
+	}
+}
+
+expect {
+	match parse_apply_cmd("delete foo --keep-doc", false, false) {
+		Result.Ok(c) => c.op == ApplyOp.Delete && c.target.symbol == "foo" && c.keep_doc,
+		Result.Err(_) => false,
+	}
+}

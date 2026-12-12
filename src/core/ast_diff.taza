@@ -1,0 +1,600 @@
+import core.apply_parse
+import core.ast_graph
+import std.Array
+import std.Conv
+import std.Map
+import std.Set
+import std.Str
+
+// ==================== SEMANTIC AST DIFF ====================
+
+// Snapshot of a single declaration's semantic identity & normalized hashes (from dew-ts).
+pub struct DeclSnap {
+	path: str,
+	kind: str,
+	name: str,
+	start_line: i64,
+	end_line: i64,
+	sig_hash: str,
+	body_hash: str,
+}
+
+pub enum DiffKind {
+	SigAndBodyChanged,
+	SigChanged,
+	BodyChanged,
+	Moved,
+	Added,
+	Deleted,
+}
+
+pub struct DiffItem {
+	kind: DiffKind,
+	name: str,
+	decl_kind: str,
+	old_path: str,
+	new_path: str,
+	old_line: i64,
+	new_line: i64,
+	detail: str,
+}
+
+pub struct DiffCmd {
+	git_ref: str,
+	staged: bool,
+	sig_only: bool,
+	json_out: bool,
+}
+
+pub struct SliceCmd {
+	symbol: str,
+	depth: i64,
+	include_doc: bool,
+	json_out: bool,
+	reindex: bool,
+}
+
+pub fn diff_kind_tag(k: DiffKind) -> str {
+	return match k {
+		DiffKind.SigAndBodyChanged => "SIG+BODY",
+		DiffKind.SigChanged => "SIG",
+		DiffKind.BodyChanged => "BODY",
+		DiffKind.Moved => "MOVED",
+		DiffKind.Added => "ADD",
+		DiffKind.Deleted => "DEL",
+	}
+}
+
+fn _diff_rank(k: DiffKind) -> i64 {
+	return match k {
+		DiffKind.SigAndBodyChanged => 0,
+		DiffKind.SigChanged => 1,
+		DiffKind.BodyChanged => 2,
+		DiffKind.Moved => 3,
+		DiffKind.Added => 4,
+		DiffKind.Deleted => 5,
+	}
+}
+
+fn _cmp_str(a: str, b: str) -> i64 {
+	let na = len(a)
+	let nb = len(b)
+	let lim = if na < nb { na } else { nb }
+	var i = 0
+	while i < lim {
+		let ba = Str.byte_at(a, i)
+		let bb = Str.byte_at(b, i)
+		if ba < bb {
+			return -1
+		}
+		if ba > bb {
+			return 1
+		}
+		i += 1
+	}
+	return if na < nb { -1 } else if na > nb { 1 } else { 0 }
+}
+
+fn _is_local_var_decl_kind(kind: str) -> bool {
+	return kind == "declaration" || kind == "variable_declaration" || kind == "lexical_declaration" || kind == "short_var_declaration" || kind == "let_declaration"
+}
+
+// Convert flat AstNode list (from dew-ts parse) into DeclSnap list.
+// Skips parameter/field decls and function-local variable declarations so semantic diffs stay clean & high-signal!
+pub fn nodes_to_decl_snaps(rel_path: str, nodes: [ast_graph.AstNode]) -> [DeclSnap] {
+	var out: [DeclSnap] = []
+	for n in nodes {
+		if n.is_decl != 1 || n.name == "" {
+			continue
+		}
+		if Str.contains(n.kind, "parameter") || Str.contains(n.kind, "field_declaration") {
+			continue
+		}
+		// Keep top-level globals (parent_id <= 1), skip function-local variable declarations
+		if _is_local_var_decl_kind(n.kind) && n.parent_id > 1 {
+			continue
+		}
+		out = push(out, DeclSnap {
+			path: rel_path,
+			kind: n.kind,
+			name: n.name,
+			start_line: n.start_line,
+			end_line: n.end_line,
+			sig_hash: n.sig_hash,
+			body_hash: n.body_hash,
+		})
+	}
+	return out
+}
+
+fn _decl_key(d: DeclSnap) -> str {
+	return "${d.path}::${d.kind}::${d.name}"
+}
+
+// Pure semantic AST diff comparing two declaration snapshots.
+// - Ignores formatting-only & comment-only edits where sig_hash & body_hash are identical.
+// - Classifies in-place changes as SIG, BODY, or SIG+BODY.
+// - Detects cross-file MOVED declarations when a removed & added decl share (name, body_hash) or (name, sig_hash).
+pub fn compute_semantic_diff(before: [DeclSnap], after: [DeclSnap], sig_only: bool) -> [DiffItem] {
+	var b_map: Map<str, DeclSnap> = Map.new()
+	for d in before {
+		let k = _decl_key(d)
+		match Map.get(b_map, k) {
+			Option.Some(_) => {},
+			Option.None => {
+				b_map = Map.set(b_map, k, d)
+			},
+		}
+	}
+	var a_map: Map<str, DeclSnap> = Map.new()
+	for d in after {
+		let k = _decl_key(d)
+		match Map.get(a_map, k) {
+			Option.Some(_) => {},
+			Option.None => {
+				a_map = Map.set(a_map, k, d)
+			},
+		}
+	}
+
+	var out: [DiffItem] = []
+	var unmatched_del: [DeclSnap] = []
+	var unmatched_add: [DeclSnap] = []
+
+	// 1. Compare declarations present in both before & after at the same (path, kind, name)
+	for kv in Map.entries(b_map) {
+		let k = kv.0
+		let bd = kv.1
+		match Map.get(a_map, k) {
+			Option.Some(ad) => {
+				let sig_diff = bd.sig_hash != ad.sig_hash
+				let body_diff = bd.body_hash != ad.body_hash
+				if sig_diff && body_diff {
+					out = push(out, DiffItem {
+						kind: DiffKind.SigAndBodyChanged,
+						name: ad.name,
+						decl_kind: ad.kind,
+						old_path: bd.path,
+						new_path: ad.path,
+						old_line: bd.start_line,
+						new_line: ad.start_line,
+						detail: "signature & body changed",
+					})
+				} else if sig_diff {
+					out = push(out, DiffItem {
+						kind: DiffKind.SigChanged,
+						name: ad.name,
+						decl_kind: ad.kind,
+						old_path: bd.path,
+						new_path: ad.path,
+						old_line: bd.start_line,
+						new_line: ad.start_line,
+						detail: "signature changed",
+					})
+				} else if body_diff && !sig_only {
+					out = push(out, DiffItem {
+						kind: DiffKind.BodyChanged,
+						name: ad.name,
+						decl_kind: ad.kind,
+						old_path: bd.path,
+						new_path: ad.path,
+						old_line: bd.start_line,
+						new_line: ad.start_line,
+						detail: "body changed",
+					})
+				}
+			},
+			Option.None => {
+				unmatched_del = push(unmatched_del, bd)
+			},
+		}
+	}
+
+	for kv in Map.entries(a_map) {
+		let k = kv.0
+		let ad = kv.1
+		match Map.get(b_map, k) {
+			Option.Some(_) => {},
+			Option.None => {
+				unmatched_add = push(unmatched_add, ad)
+			},
+		}
+	}
+
+	// 2. Pair cross-file moves: same name + matching non-empty body_hash (or matching sig_hash when body_hash == "")
+	var paired_add: Set<i64> = Set.new()
+	for bd in unmatched_del {
+		var matched_idx = -1
+		var ai = 0
+		while ai < len(unmatched_add) {
+			if !Set.has(paired_add, ai) {
+				let ad = unmatched_add[ai]
+				let same_name = ad.name == bd.name && ad.path != bd.path
+				let hash_match = if bd.body_hash != "" && ad.body_hash != "" {
+					bd.body_hash == ad.body_hash
+				} else {
+					bd.sig_hash != "" && bd.sig_hash == ad.sig_hash
+				}
+				if same_name && hash_match {
+					matched_idx = ai
+					break
+				}
+			}
+			ai += 1
+		}
+		if matched_idx >= 0 {
+			paired_add = Set.add(paired_add, matched_idx)
+			let ad = unmatched_add[matched_idx]
+			if !sig_only || bd.sig_hash != ad.sig_hash {
+				let extra = if bd.sig_hash != ad.sig_hash { " (sig also changed)" } else { "" }
+				out = push(out, DiffItem {
+					kind: DiffKind.Moved,
+					name: ad.name,
+					decl_kind: ad.kind,
+					old_path: bd.path,
+					new_path: ad.path,
+					old_line: bd.start_line,
+					new_line: ad.start_line,
+					detail: "moved from ${bd.path}:${bd.start_line}${extra}",
+				})
+			}
+		} else {
+			out = push(out, DiffItem {
+				kind: DiffKind.Deleted,
+				name: bd.name,
+				decl_kind: bd.kind,
+				old_path: bd.path,
+				new_path: "",
+				old_line: bd.start_line,
+				new_line: 0,
+				detail: "deleted (${bd.kind})",
+			})
+		}
+	}
+
+	var aj = 0
+	while aj < len(unmatched_add) {
+		if !Set.has(paired_add, aj) {
+			let ad = unmatched_add[aj]
+			out = push(out, DiffItem {
+				kind: DiffKind.Added,
+				name: ad.name,
+				decl_kind: ad.kind,
+				old_path: "",
+				new_path: ad.path,
+				old_line: 0,
+				new_line: ad.start_line,
+				detail: "added (${ad.kind})",
+			})
+		}
+		aj += 1
+	}
+
+	return Array.sort_by(out, |a, b| {
+		let ra = _diff_rank(a.kind)
+		let rb = _diff_rank(b.kind)
+		if ra != rb {
+			if ra < rb { -1 } else { 1 }
+		} else {
+			let pa = if a.new_path != "" { a.new_path } else { a.old_path }
+			let pb = if b.new_path != "" { b.new_path } else { b.old_path }
+			let pc = _cmp_str(pa, pb)
+			if pc != 0 {
+				pc
+			} else {
+				let la = if a.new_line > 0 { a.new_line } else { a.old_line }
+				let lb = if b.new_line > 0 { b.new_line } else { b.old_line }
+				if la < lb { -1 } else if la > lb { 1 } else { _cmp_str(a.name, b.name) }
+			}
+		}
+	})
+}
+
+// ==================== SURGICAL CALLEE SLICE BFS ====================
+
+// Cycle-safe forward BFS from `root_sym` following callees (`caller -> callee`) up to `max_depth`.
+// Always includes `(root_sym, 0)` first, emits each reachable symbol at most once, and terminates on cycles.
+pub fn compute_slice_order(edges: [ast_graph.CallEdgeRef], root_sym: str, max_depth: i64) -> [(str, i64)] {
+	if root_sym == "" {
+		return []
+	}
+	let dlim = if max_depth < 0 { 0 } else { max_depth }
+
+	var by_caller: Map<str, [str]> = Map.new()
+	for e in edges {
+		if e.caller == "" || e.callee == "" {
+			continue
+		}
+		let cur = match Map.get(by_caller, e.caller) {
+			Option.Some(arr) => arr,
+			Option.None => [],
+		}
+		by_caller = Map.set(by_caller, e.caller, push(cur, e.callee))
+	}
+
+	var visited: Set<str> = Set.new()
+	visited = Set.add(visited, root_sym)
+	var out: [(str, i64)] = [(root_sym, 0)]
+	var head = 0
+	while head < len(out) {
+		let cur = out[head]
+		head += 1
+		if cur.1 >= dlim {
+			continue
+		}
+		let callees = match Map.get(by_caller, cur.0) {
+			Option.Some(arr) => arr,
+			Option.None => [],
+		}
+		for c in callees {
+			if !Set.has(visited, c) {
+				visited = Set.add(visited, c)
+				out = push(out, (c, cur.1 + 1))
+			}
+		}
+	}
+	return out
+}
+
+// ==================== IMPORT CYCLE DETECTOR (for dew check forbid_cycles) ====================
+
+fn _normalize_cycle(raw_cycle: [str]) -> [str] {
+	let n = len(raw_cycle)
+	if n <= 1 {
+		return raw_cycle
+	}
+	var min_i = 0
+	var i = 1
+	while i < n {
+		if _cmp_str(raw_cycle[i], raw_cycle[min_i]) < 0 {
+			min_i = i
+		}
+		i += 1
+	}
+	var out: [str] = []
+	var k = 0
+	while k < n {
+		out = push(out, raw_cycle[(min_i + k) % n])
+		k += 1
+	}
+	return out
+}
+
+// Pure deterministic directed-graph cycle detector over (src_module, dst_module) import edges.
+// Returns unique normalized cycles (each as [m0, m1, ...], closed implicitly back to m0). Always terminates!
+pub fn find_import_cycles(edges: [(str, str)]) -> [[str]] {
+	var adj: Map<str, [str]> = Map.new()
+	var nodes_set: Set<str> = Set.new()
+	for e in edges {
+		if e.0 == "" || e.1 == "" {
+			continue
+		}
+		nodes_set = Set.add(nodes_set, e.0)
+		nodes_set = Set.add(nodes_set, e.1)
+		let cur = match Map.get(adj, e.0) {
+			Option.Some(arr) => arr,
+			Option.None => [],
+		}
+		adj = Map.set(adj, e.0, push(cur, e.1))
+	}
+
+	var all_nodes: [str] = []
+	for n in nodes_set {
+		all_nodes = push(all_nodes, n)
+	}
+	all_nodes = Array.sort_str(all_nodes)
+
+	var seen_keys: Set<str> = Set.new()
+	var cycles: [[str]] = []
+	var done: Set<str> = Set.new()
+
+	// Iterative DFS from each unvisited node (avoids stack overflow on deep graphs)
+	for start in all_nodes {
+		if Set.has(done, start) {
+			continue
+		}
+		// Explicit stack frames: (node, next_child_idx)
+		var stack: [(str, i64)] = [(start, 0)]
+		var on_stack: Map<str, i64> = Map.new()
+		on_stack = Map.set(on_stack, start, 0)
+
+		while len(stack) > 0 {
+			let top_i = len(stack) - 1
+			let frame = stack[top_i]
+			let u = frame.0
+			let ci = frame.1
+			let nbrs = match Map.get(adj, u) {
+				Option.Some(arr) => arr,
+				Option.None => [],
+			}
+			if ci >= len(nbrs) {
+				stack = Array.take(stack, top_i)
+				on_stack = Map.remove(on_stack, u)
+				done = Set.add(done, u)
+				continue
+			}
+			stack = Array.set(stack, top_i, (u, ci + 1))
+			let v = nbrs[ci]
+			match Map.get(on_stack, v) {
+				Option.Some(start_idx) => {
+					var cyc: [str] = []
+					var k = start_idx
+					while k < len(stack) {
+						cyc = push(cyc, stack[k].0)
+						k += 1
+					}
+					let norm = _normalize_cycle(cyc)
+					let key = Str.join(norm, "->")
+					if !Set.has(seen_keys, key) {
+						seen_keys = Set.add(seen_keys, key)
+						cycles = push(cycles, norm)
+					}
+				},
+				Option.None => {
+					if !Set.has(done, v) {
+						on_stack = Map.set(on_stack, v, len(stack))
+						stack = push(stack, (v, 0))
+					}
+				},
+			}
+		}
+	}
+
+	return cycles
+}
+
+// ==================== COMMAND PARSERS (dew diff / :diff, dew slice / :slice) ====================
+
+pub fn parse_diff_tokens(tokens: [str]) -> Result<DiffCmd, str> {
+	var git_ref = "HEAD"
+	var staged = false
+	var sig_only = false
+	var json_out = false
+	var saw_ref = false
+
+	for t in tokens {
+		if t == "--staged" || t == "--cached" {
+			staged = true
+		} else if t == "--sig-only" || t == "--api" {
+			sig_only = true
+		} else if t == "--json" || t == "-j" {
+			json_out = true
+		} else if Str.starts_with(t, "-") {
+			return Result.Err("unknown diff flag '${t}' (expected: --staged, --sig-only, --json)")
+		} else if !saw_ref {
+			git_ref = t
+			saw_ref = true
+		} else {
+			return Result.Err("unexpected extra diff argument '${t}'")
+		}
+	}
+	return Result.Ok(DiffCmd {
+		git_ref: git_ref,
+		staged: staged,
+		sig_only: sig_only,
+		json_out: json_out,
+	})
+}
+
+pub fn parse_diff_cmd(raw: str) -> Result<DiffCmd, str> {
+	let toks = apply_parse.split_cmd_tokens(raw)?
+	return parse_diff_tokens(toks)
+}
+
+pub fn parse_slice_tokens(tokens: [str], allow_empty_sym: bool) -> Result<SliceCmd, str> {
+	var sym = ""
+	var depth = 2
+	var include_doc = true
+	var json_out = false
+	var reindex = false
+
+	var i = 0
+	while i < len(tokens) {
+		let t = tokens[i]
+		if t == "--depth" || t == "-d" {
+			if i + 1 >= len(tokens) {
+				return Result.Err("--depth requires an integer")
+			}
+			i += 1
+			let d = match Conv.parse_i64(tokens[i]) {
+				Result.Ok(v) => v,
+				Result.Err(_) => return Result.Err("invalid --depth '${tokens[i]}'"),
+			}
+			if d < 0 || d > 10 {
+				return Result.Err("--depth must be between 0 and 10")
+			}
+			depth = d
+		} else if Str.starts_with(t, "--depth=") {
+			let raw_d = Str.substr(t, 8, len(t) - 8)
+			let d = match Conv.parse_i64(raw_d) {
+				Result.Ok(v) => v,
+				Result.Err(_) => return Result.Err("invalid --depth '${raw_d}'"),
+			}
+			if d < 0 || d > 10 {
+				return Result.Err("--depth must be between 0 and 10")
+			}
+			depth = d
+		} else if t == "--no-doc" {
+			include_doc = false
+		} else if t == "--json" || t == "-j" {
+			json_out = true
+		} else if t == "--reindex" || t == "-r" {
+			reindex = true
+		} else if Str.starts_with(t, "-") {
+			return Result.Err("unknown slice flag '${t}'")
+		} else if sym == "" {
+			sym = t
+		} else {
+			return Result.Err("unexpected extra slice argument '${t}'")
+		}
+		i += 1
+	}
+
+	if sym == "" && !allow_empty_sym {
+		return Result.Err("usage: slice <symbol> [--depth N] [--no-doc] [--json] [--reindex]")
+	}
+	return Result.Ok(SliceCmd {
+		symbol: sym,
+		depth: depth,
+		include_doc: include_doc,
+		json_out: json_out,
+		reindex: reindex,
+	})
+}
+
+pub fn parse_slice_cmd(raw: str, allow_empty_sym: bool) -> Result<SliceCmd, str> {
+	let toks = apply_parse.split_cmd_tokens(raw)?
+	return parse_slice_tokens(toks, allow_empty_sym)
+}
+
+expect {
+	// Formatting-only change (same sig_hash & body_hash) -> empty semantic diff
+	let a = [DeclSnap { path: "a.c", kind: "function_definition", name: "f", start_line: 1, end_line: 3, sig_hash: "s1", body_hash: "b1" }]
+	let b = [DeclSnap { path: "a.c", kind: "function_definition", name: "f", start_line: 4, end_line: 8, sig_hash: "s1", body_hash: "b1" }]
+	len(compute_semantic_diff(a, b, false)) == 0
+}
+
+expect {
+	// Cross-file move detection
+	let a = [DeclSnap { path: "a.c", kind: "function_definition", name: "helper", start_line: 2, end_line: 5, sig_hash: "s1", body_hash: "b1" }]
+	let b = [DeclSnap { path: "b.c", kind: "function_definition", name: "helper", start_line: 10, end_line: 13, sig_hash: "s1", body_hash: "b1" }]
+	let ds = compute_semantic_diff(a, b, false)
+	len(ds) == 1 && ds[0].kind == DiffKind.Moved && ds[0].old_path == "a.c" && ds[0].new_path == "b.c"
+}
+
+expect {
+	// Cycle detection finds A -> B -> A and ignores DAG C -> D
+	let cs = find_import_cycles([("a.c", "b.c"), ("b.c", "a.c"), ("c.c", "d.c")])
+	len(cs) == 1 && len(cs[0]) == 2 && cs[0][0] == "a.c" && cs[0][1] == "b.c"
+}
+
+expect {
+	// Forward slice BFS handles cycles without looping
+	let es = [
+		ast_graph.CallEdgeRef { caller: "entry", caller_path: "a.c", callee: "mid", line: 1, dst_raw: "mid" },
+		ast_graph.CallEdgeRef { caller: "mid", caller_path: "a.c", callee: "leaf", line: 2, dst_raw: "leaf" },
+		ast_graph.CallEdgeRef { caller: "leaf", caller_path: "a.c", callee: "entry", line: 3, dst_raw: "entry" },
+	]
+	let ord = compute_slice_order(es, "entry", 4)
+	len(ord) == 3 && ord[0].0 == "entry" && ord[0].1 == 0 && ord[1].0 == "mid" && ord[1].1 == 1 && ord[2].0 == "leaf" && ord[2].1 == 2
+}

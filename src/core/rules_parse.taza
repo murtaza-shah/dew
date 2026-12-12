@@ -11,6 +11,10 @@ pub struct ArchRule {
 	forbid_call: str,
 	forbid_kind: str,
 	max_fn_lines: i64,
+	max_reassignments: i64,
+	forbid_cycles: bool,
+	forbid_unused: bool,
+	forbid_dupes: bool,
 	sql_query: str,
 	message: str,
 }
@@ -25,6 +29,10 @@ pub fn empty_rule() -> ArchRule {
 		forbid_call: "",
 		forbid_kind: "",
 		max_fn_lines: 0,
+		max_reassignments: -1,
+		forbid_cycles: false,
+		forbid_unused: false,
+		forbid_dupes: false,
 		sql_query: "",
 		message: "",
 	}
@@ -106,6 +114,18 @@ fn _apply_field(r_in: ArchRule, key: str, val: str) -> Result<ArchRule, str> {
 	} else if key == "max_fn_lines" {
 		let n = Conv.parse_i64(Str.trim(val))?
 		r.max_fn_lines = n
+	} else if key == "max_reassignments" {
+		let n = Conv.parse_i64(Str.trim(val))?
+		r.max_reassignments = n
+	} else if key == "forbid_cycles" {
+		let lv = Str.lower(Str.trim(val))
+		r.forbid_cycles = lv == "true" || lv == "1" || lv == "yes"
+	} else if key == "forbid_unused" {
+		let lv = Str.lower(Str.trim(val))
+		r.forbid_unused = lv == "true" || lv == "1" || lv == "yes"
+	} else if key == "forbid_dupes" {
+		let lv = Str.lower(Str.trim(val))
+		r.forbid_dupes = lv == "true" || lv == "1" || lv == "yes"
 	} else if key == "sql" {
 		r.sql_query = val
 	} else if key == "message" {

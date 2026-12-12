@@ -93,6 +93,8 @@ typedef struct {
     bool (*node_is_named)(TSNode);
     bool (*node_is_null)(TSNode);
     bool (*node_has_error)(TSNode);
+    bool (*node_is_error)(TSNode);
+    bool (*node_is_missing)(TSNode);
     uint32_t (*node_start_byte)(TSNode);
     uint32_t (*node_end_byte)(TSNode);
     TSPoint (*node_start_point)(TSNode);
@@ -103,6 +105,7 @@ typedef struct {
     TSNode (*node_named_child)(TSNode, uint32_t);
     TSNode (*node_child_by_field_name)(TSNode, const char *, uint32_t);
     TSNode (*node_parent)(TSNode);
+    TSNode (*node_prev_sibling)(TSNode);
     TSNode (*node_named_descendant_for_point_range)(TSNode, TSPoint, TSPoint);
     TSQuery *(*query_new)(const TSLanguage *, const char *, uint32_t, uint32_t *, uint32_t *);
     void (*query_delete)(TSQuery *);
@@ -141,6 +144,8 @@ static bool try_load_ts_lib(const char *path) {
     LOAD_SYM(node_is_named, "ts_node_is_named");
     LOAD_SYM(node_is_null, "ts_node_is_null");
     LOAD_SYM(node_has_error, "ts_node_has_error");
+    *(void **)(&g_ts.node_is_error) = dlsym(h, "ts_node_is_error"); /* optional in TS 0.20 */
+    LOAD_SYM(node_is_missing, "ts_node_is_missing");
     LOAD_SYM(node_start_byte, "ts_node_start_byte");
     LOAD_SYM(node_end_byte, "ts_node_end_byte");
     LOAD_SYM(node_start_point, "ts_node_start_point");
@@ -151,6 +156,7 @@ static bool try_load_ts_lib(const char *path) {
     LOAD_SYM(node_named_child, "ts_node_named_child");
     LOAD_SYM(node_child_by_field_name, "ts_node_child_by_field_name");
     LOAD_SYM(node_parent, "ts_node_parent");
+    LOAD_SYM(node_prev_sibling, "ts_node_prev_sibling");
     LOAD_SYM(node_named_descendant_for_point_range, "ts_node_named_descendant_for_point_range");
     LOAD_SYM(query_new, "ts_query_new");
     LOAD_SYM(query_delete, "ts_query_delete");
@@ -1020,6 +1026,191 @@ static void extract_node_name(TSNode node, const char *kind, const char *src, si
     }
 }
 
+/* =========================================================================
+ * Semantic Hashing (sig_hash / body_hash) & Leading Doc Comment Extraction
+ * ========================================================================= */
+
+static uint64_t fnv1a_byte(uint64_t h, unsigned char c) {
+    h ^= (uint64_t)c;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static void fnv1a_norm_slice(const char *src, size_t start, size_t end,
+                             uint64_t *h, bool *prev_ws, bool *has_tok) {
+    for (size_t i = start; i < end; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (*has_tok) *prev_ws = true;
+            continue;
+        }
+        if (*prev_ws) {
+            *h = fnv1a_byte(*h, ' ');
+            *prev_ws = false;
+        }
+        *h = fnv1a_byte(*h, c);
+        *has_tok = true;
+    }
+}
+
+/* Recursively hash leaf tokens in [range_s, range_e), skipping comments and normalizing whitespace. */
+static void hash_node_rec(TSNode node, const char *src, size_t src_len,
+                          uint32_t range_s, uint32_t range_e,
+                          uint64_t *h, bool *prev_ws, bool *has_tok, int depth) {
+    if (g_ts.node_is_null(node) || depth > 96) return;
+    uint32_t ns = g_ts.node_start_byte(node);
+    uint32_t ne = g_ts.node_end_byte(node);
+    if (ne <= range_s || ns >= range_e) return;
+
+    const char *k = g_ts.node_type(node);
+    if (str_contains(k, "comment")) return;
+
+    uint32_t cc = g_ts.node_child_count(node);
+    if (cc == 0) {
+        size_t s = ns < range_s ? range_s : ns;
+        size_t e = ne > range_e ? range_e : ne;
+        if (e > src_len) e = src_len;
+        if (e > s) fnv1a_norm_slice(src, s, e, h, prev_ws, has_tok);
+        return;
+    }
+    for (uint32_t i = 0; i < cc; i++) {
+        hash_node_rec(g_ts.node_child(node, i), src, src_len, range_s, range_e, h, prev_ws, has_tok, depth + 1);
+    }
+}
+
+static void format_hash_hex(uint64_t h, bool has_tok, char out[20]) {
+    if (!has_tok) {
+        out[0] = '\0';
+        return;
+    }
+    snprintf(out, 20, "%016llx", (unsigned long long)h);
+}
+
+static bool is_body_kind(const char *kind) {
+    return strcmp(kind, "compound_statement") == 0 ||
+           strcmp(kind, "block") == 0 ||
+           strcmp(kind, "statement_block") == 0 ||
+           strcmp(kind, "field_declaration_list") == 0 ||
+           strcmp(kind, "declaration_list") == 0 ||
+           strcmp(kind, "enum_variant_list") == 0 ||
+           strcmp(kind, "enumerator_list") == 0 ||
+           strcmp(kind, "class_body") == 0 ||
+           strcmp(kind, "interface_body") == 0 ||
+           strcmp(kind, "object_type") == 0;
+}
+
+static TSNode find_decl_body_node(TSNode node) {
+    TSNode body = g_ts.node_child_by_field_name(node, "body", 4);
+    if (!g_ts.node_is_null(body)) return body;
+    uint32_t nc = g_ts.node_named_child_count(node);
+    for (uint32_t i = nc; i > 0; i--) {
+        TSNode ch = g_ts.node_named_child(node, i - 1);
+        if (is_body_kind(g_ts.node_type(ch))) return ch;
+    }
+    TSNode null_node;
+    memset(&null_node, 0, sizeof(null_node));
+    return null_node;
+}
+
+static void compute_decl_hashes(TSNode node, const char *src, size_t src_len,
+                                char sig_out[20], char body_out[20]) {
+    sig_out[0] = '\0';
+    body_out[0] = '\0';
+    uint32_t ns = g_ts.node_start_byte(node);
+    uint32_t ne = g_ts.node_end_byte(node);
+    if (ne > src_len) ne = (uint32_t)src_len;
+    if (ne <= ns) return;
+
+    TSNode body = find_decl_body_node(node);
+    if (!g_ts.node_is_null(body)) {
+        uint32_t bs = g_ts.node_start_byte(body);
+        uint32_t be = g_ts.node_end_byte(body);
+        if (bs > ns && bs < ne) {
+            uint64_t sh = 14695981039346656037ULL;
+            bool sws = false, stok = false;
+            hash_node_rec(node, src, src_len, ns, bs, &sh, &sws, &stok, 0);
+            format_hash_hex(sh, stok, sig_out);
+        }
+        if (be > bs && be <= ne) {
+            uint64_t bh = 14695981039346656037ULL;
+            bool bws = false, btok = false;
+            hash_node_rec(body, src, src_len, bs, be, &bh, &bws, &btok, 0);
+            format_hash_hex(bh, btok, body_out);
+        }
+        return;
+    }
+    uint64_t sh = 14695981039346656037ULL;
+    bool sws = false, stok = false;
+    hash_node_rec(node, src, src_len, ns, ne, &sh, &sws, &stok, 0);
+    format_hash_hex(sh, stok, sig_out);
+}
+
+static void clean_comment_append(const char *raw, size_t len, char *out, size_t *out_len, size_t out_cap) {
+    size_t i = 0;
+    while (i < len) {
+        size_t line_start = i;
+        while (i < len && raw[i] != '\n') i++;
+        size_t line_end = i;
+        if (i < len && raw[i] == '\n') i++;
+        while (line_start < line_end && (raw[line_start] == ' ' || raw[line_start] == '\t' || raw[line_start] == '\r')) line_start++;
+        while (line_end > line_start && (raw[line_end - 1] == ' ' || raw[line_end - 1] == '\t' || raw[line_end - 1] == '\r')) line_end--;
+        if (line_start + 2 <= line_end && raw[line_start] == '/' && raw[line_start + 1] == '/') {
+            line_start += 2;
+            while (line_start < line_end && raw[line_start] == '/') line_start++;
+        } else if (line_start + 2 <= line_end && raw[line_start] == '/' && raw[line_start + 1] == '*') {
+            line_start += 2;
+            while (line_start < line_end && raw[line_start] == '*') line_start++;
+        } else if (line_start < line_end && (raw[line_start] == '#' || raw[line_start] == '*')) {
+            line_start += 1;
+        } else if (line_start + 2 <= line_end && raw[line_start] == '-' && raw[line_start + 1] == '-') {
+            line_start += 2;
+        }
+        if (line_end >= line_start + 2 && raw[line_end - 2] == '*' && raw[line_end - 1] == '/') {
+            line_end -= 2;
+        }
+        while (line_start < line_end && (raw[line_start] == ' ' || raw[line_start] == '\t')) line_start++;
+        while (line_end > line_start && (raw[line_end - 1] == ' ' || raw[line_end - 1] == '\t')) line_end--;
+        if (line_end <= line_start) continue;
+        if (*out_len > 0 && *out_len + 1 < out_cap) out[(*out_len)++] = ' ';
+        size_t copy_n = line_end - line_start;
+        if (*out_len + copy_n >= out_cap) copy_n = out_cap - 1 - *out_len;
+        if (copy_n > 0) {
+            memcpy(out + *out_len, raw + line_start, copy_n);
+            *out_len += copy_n;
+            out[*out_len] = '\0';
+        }
+        if (*out_len + 1 >= out_cap) break;
+    }
+}
+
+static void extract_leading_doc(TSNode node, const char *src, size_t src_len,
+                                char *doc_out, size_t doc_cap, int64_t *doc_sl_out) {
+    doc_out[0] = '\0';
+    *doc_sl_out = 0;
+    TSNode comments[16];
+    int ccount = 0;
+    uint32_t expected_row = g_ts.node_start_point(node).row;
+    TSNode prev = g_ts.node_prev_sibling(node);
+    while (!g_ts.node_is_null(prev) && ccount < 16) {
+        const char *pk = g_ts.node_type(prev);
+        if (!str_contains(pk, "comment")) break;
+        TSPoint ep = g_ts.node_end_point(prev);
+        if (ep.row + 1 < expected_row) break;
+        comments[ccount++] = prev;
+        expected_row = g_ts.node_start_point(prev).row;
+        prev = g_ts.node_prev_sibling(prev);
+    }
+    if (ccount == 0) return;
+    *doc_sl_out = (int64_t)g_ts.node_start_point(comments[ccount - 1]).row + 1;
+    size_t out_len = 0;
+    for (int i = ccount - 1; i >= 0; i--) {
+        uint32_t s = g_ts.node_start_byte(comments[i]);
+        uint32_t e = g_ts.node_end_byte(comments[i]);
+        if (e > src_len) e = (uint32_t)src_len;
+        if (e > s) clean_comment_append(src + s, (size_t)(e - s), doc_out, &out_len, doc_cap);
+    }
+}
+
 typedef struct {
     StrBuf *sb;
     const char *src;
@@ -1050,6 +1241,18 @@ static void emit_ast_rec(AstEmitCtx *ctx, TSNode node, int parent_id, int depth)
         }
         int is_ref = (!is_decl && is_ref_kind(kind) && name[0] != '\0') ? 1 : 0;
 
+        char sig_hash[20];
+        char body_hash[20];
+        char doc_buf[400];
+        int64_t doc_sl = 0;
+        sig_hash[0] = '\0';
+        body_hash[0] = '\0';
+        doc_buf[0] = '\0';
+        if (is_decl) {
+            compute_decl_hashes(node, ctx->src, ctx->src_len, sig_hash, body_hash);
+            extract_leading_doc(node, ctx->src, ctx->src_len, doc_buf, sizeof(doc_buf), &doc_sl);
+        }
+
         if (ctx->emitted > 0) sb_append_char(ctx->sb, ',');
         sb_append(ctx->sb, "{\"id\":");
         sb_append_i64(ctx->sb, my_id);
@@ -1071,6 +1274,22 @@ static void emit_ast_rec(AstEmitCtx *ctx, TSNode node, int parent_id, int depth)
         sb_append_i64(ctx->sb, is_decl);
         sb_append(ctx->sb, ",\"ref\":");
         sb_append_i64(ctx->sb, is_ref);
+        if (sig_hash[0]) {
+            sb_append(ctx->sb, ",\"sh\":");
+            sb_append_json_cstr(ctx->sb, sig_hash);
+        }
+        if (body_hash[0]) {
+            sb_append(ctx->sb, ",\"bh\":");
+            sb_append_json_cstr(ctx->sb, body_hash);
+        }
+        if (doc_buf[0]) {
+            sb_append(ctx->sb, ",\"doc\":");
+            sb_append_json_cstr(ctx->sb, doc_buf);
+        }
+        if (doc_sl > 0) {
+            sb_append(ctx->sb, ",\"doc_sl\":");
+            sb_append_i64(ctx->sb, doc_sl);
+        }
         sb_append_char(ctx->sb, '}');
         ctx->emitted++;
     }
@@ -1078,6 +1297,223 @@ static void emit_ast_rec(AstEmitCtx *ctx, TSNode node, int parent_id, int depth)
     uint32_t nc = g_ts.node_named_child_count(node);
     for (uint32_t i = 0; i < nc && ctx->emitted < ctx->max_nodes; i++) {
         emit_ast_rec(ctx, g_ts.node_named_child(node, i), my_id, depth + 1);
+    }
+}
+
+/* =========================================================================
+ * Polyglot Variable Lifecycle Extraction (init / assign / field_assign)
+ * ========================================================================= */
+
+static bool is_scope_boundary_kind(const char *kind) {
+    return strcmp(kind, "function_definition") == 0 ||
+           strcmp(kind, "function_item") == 0 ||
+           strcmp(kind, "function_declaration") == 0 ||
+           strcmp(kind, "method_declaration") == 0 ||
+           strcmp(kind, "method_definition") == 0 ||
+           strcmp(kind, "arrow_function") == 0 ||
+           strcmp(kind, "function_expression") == 0 ||
+           strcmp(kind, "closure_expression") == 0 ||
+           strcmp(kind, "lambda") == 0 ||
+           strcmp(kind, "func_literal") == 0;
+}
+
+static bool is_member_lhs_kind(const char *kind) {
+    return strcmp(kind, "field_expression") == 0 ||
+           strcmp(kind, "member_expression") == 0 ||
+           strcmp(kind, "attribute") == 0 ||
+           strcmp(kind, "subscript_expression") == 0 ||
+           strcmp(kind, "index_expression") == 0 ||
+           strcmp(kind, "selector_expression") == 0 ||
+           strcmp(kind, "dot_index_expression") == 0 ||
+           strcmp(kind, "bracket_index_expression") == 0 ||
+           strcmp(kind, "field_access") == 0 ||
+           strcmp(kind, "array_access") == 0;
+}
+
+static bool is_assign_node_kind(const char *kind) {
+    return strcmp(kind, "assignment_expression") == 0 ||
+           strcmp(kind, "augmented_assignment") == 0 ||
+           strcmp(kind, "augmented_assignment_expression") == 0 ||
+           strcmp(kind, "compound_assignment_expr") == 0 ||
+           strcmp(kind, "assignment") == 0 ||
+           strcmp(kind, "assignment_statement") == 0 ||
+           strcmp(kind, "update_expression") == 0 ||
+           strcmp(kind, "inc_statement") == 0 ||
+           strcmp(kind, "dec_statement") == 0;
+}
+
+static bool is_init_node_kind(const char *kind) {
+    return strcmp(kind, "init_declarator") == 0 ||
+           strcmp(kind, "let_declaration") == 0 ||
+           strcmp(kind, "variable_declarator") == 0 ||
+           strcmp(kind, "short_var_declaration") == 0 ||
+           strcmp(kind, "var_spec") == 0 ||
+           strcmp(kind, "parameter_declaration") == 0 ||
+           strcmp(kind, "formal_parameter") == 0 ||
+           strcmp(kind, "typed_parameter") == 0 ||
+           strcmp(kind, "default_parameter") == 0 ||
+           strcmp(kind, "parameter") == 0;
+}
+
+static bool contains_function_declarator(TSNode node, int depth) {
+    if (g_ts.node_is_null(node) || depth > 5) return false;
+    if (strcmp(g_ts.node_type(node), "function_declarator") == 0) return true;
+    uint32_t nc = g_ts.node_named_child_count(node);
+    for (uint32_t i = 0; i < nc && i < 4; i++) {
+        if (contains_function_declarator(g_ts.node_named_child(node, i), depth + 1)) return true;
+    }
+    return false;
+}
+
+/* Extract the root variable identifier from an assignment LHS, flagging whether it is a field/index mutation. */
+static bool extract_lhs_target(TSNode lhs, const char *src, size_t src_len,
+                               char *out, size_t out_cap, bool *is_field_out, int depth) {
+    out[0] = '\0';
+    if (g_ts.node_is_null(lhs) || depth > 8) return false;
+    const char *k = g_ts.node_type(lhs);
+    if (strcmp(k, "identifier") == 0 || strcmp(k, "variable_name") == 0) {
+        slice_node_text(lhs, src, src_len, out, out_cap);
+        return out[0] != '\0';
+    }
+    if (is_member_lhs_kind(k)) {
+        *is_field_out = true;
+        const char *base_fields[] = { "argument", "object", "operand", "value", "table", "array", NULL };
+        for (int i = 0; base_fields[i]; i++) {
+            TSNode b = g_ts.node_child_by_field_name(lhs, base_fields[i], (uint32_t)strlen(base_fields[i]));
+            if (!g_ts.node_is_null(b)) {
+                return extract_lhs_target(b, src, src_len, out, out_cap, is_field_out, depth + 1);
+            }
+        }
+        if (g_ts.node_named_child_count(lhs) > 0) {
+            return extract_lhs_target(g_ts.node_named_child(lhs, 0), src, src_len, out, out_cap, is_field_out, depth + 1);
+        }
+        return false;
+    }
+    /* Pointer dereference (*p = 1) or parenthesized expr ((x) = 1) or expression_list (a, b = ...) */
+    if (strcmp(k, "pointer_expression") == 0 || strcmp(k, "unary_expression") == 0 ||
+        strcmp(k, "parenthesized_expression") == 0 || strcmp(k, "dereference_expression") == 0) {
+        TSNode arg = g_ts.node_child_by_field_name(lhs, "argument", 8);
+        if (!g_ts.node_is_null(arg)) {
+            return extract_lhs_target(arg, src, src_len, out, out_cap, is_field_out, depth + 1);
+        }
+        if (g_ts.node_named_child_count(lhs) > 0) {
+            return extract_lhs_target(g_ts.node_named_child(lhs, 0), src, src_len, out, out_cap, is_field_out, depth + 1);
+        }
+    }
+    if (strcmp(k, "expression_list") == 0 || strcmp(k, "variable_list") == 0) {
+        if (g_ts.node_named_child_count(lhs) > 0) {
+            return extract_lhs_target(g_ts.node_named_child(lhs, 0), src, src_len, out, out_cap, is_field_out, depth + 1);
+        }
+    }
+    return false;
+}
+
+static bool extract_init_var_name(TSNode node, const char *kind, const char *src, size_t src_len,
+                                  char *out, size_t out_cap) {
+    out[0] = '\0';
+    const char *fields[] = { "declarator", "pattern", "name", "left", NULL };
+    for (int i = 0; fields[i]; i++) {
+        TSNode ch = g_ts.node_child_by_field_name(node, fields[i], (uint32_t)strlen(fields[i]));
+        if (!g_ts.node_is_null(ch)) {
+            if (contains_function_declarator(ch, 0)) return false;
+            TSNode leaf = unwrap_name_node(ch, 0);
+            if (!g_ts.node_is_null(leaf) && strcmp(g_ts.node_type(leaf), "identifier") == 0) {
+                slice_node_text(leaf, src, src_len, out, out_cap);
+                return out[0] != '\0';
+            }
+        }
+    }
+    if (strcmp(kind, "parameter") == 0 || strcmp(kind, "typed_parameter") == 0) {
+        uint32_t nc = g_ts.node_named_child_count(node);
+        for (uint32_t i = 0; i < nc && i < 3; i++) {
+            TSNode ch = g_ts.node_named_child(node, i);
+            if (strcmp(g_ts.node_type(ch), "identifier") == 0) {
+                slice_node_text(ch, src, src_len, out, out_cap);
+                return out[0] != '\0';
+            }
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    StrBuf *sb;
+    const char *src;
+    size_t src_len;
+    int next_scope;
+    int emitted;
+    int max_events;
+} VarEmitCtx;
+
+static void emit_var_event_json(VarEmitCtx *ctx, int scope_id, const char *name,
+                                const char *ev_kind, TSPoint sp) {
+    if (!name || !name[0] || ctx->emitted >= ctx->max_events) return;
+    if (ctx->emitted > 0) sb_append_char(ctx->sb, ',');
+    sb_append(ctx->sb, "{\"scope\":");
+    sb_append_i64(ctx->sb, scope_id);
+    sb_append(ctx->sb, ",\"name\":");
+    sb_append_json_cstr(ctx->sb, name);
+    sb_append(ctx->sb, ",\"kind\":");
+    sb_append_json_cstr(ctx->sb, ev_kind);
+    sb_append(ctx->sb, ",\"sl\":");
+    sb_append_i64(ctx->sb, (int64_t)sp.row + 1);
+    sb_append(ctx->sb, ",\"sc\":");
+    sb_append_i64(ctx->sb, (int64_t)sp.column);
+    sb_append_char(ctx->sb, '}');
+    ctx->emitted++;
+}
+
+static void emit_var_events_rec(VarEmitCtx *ctx, TSNode node, int scope_id, int depth) {
+    if (g_ts.node_is_null(node) || ctx->emitted >= ctx->max_events || depth > 96) return;
+
+    int cur_scope = scope_id;
+    if (g_ts.node_is_named(node)) {
+        const char *kind = g_ts.node_type(node);
+        if (is_scope_boundary_kind(kind)) {
+            cur_scope = ++ctx->next_scope;
+        }
+
+        if (is_init_node_kind(kind)) {
+            char vname[128];
+            if (extract_init_var_name(node, kind, ctx->src, ctx->src_len, vname, sizeof(vname))) {
+                emit_var_event_json(ctx, cur_scope, vname, "init", g_ts.node_start_point(node));
+            }
+        } else if (strcmp(kind, "declaration") == 0) {
+            /* C/C++ uninitialized local declaration (e.g. `int x;`): only emit if declarator is NOT init_declarator or function_declarator */
+            TSNode decl = g_ts.node_child_by_field_name(node, "declarator", 10);
+            if (!g_ts.node_is_null(decl) &&
+                strcmp(g_ts.node_type(decl), "init_declarator") != 0 &&
+                !contains_function_declarator(decl, 0)) {
+                TSNode leaf = unwrap_name_node(decl, 0);
+                if (!g_ts.node_is_null(leaf) && strcmp(g_ts.node_type(leaf), "identifier") == 0) {
+                    char vname[128];
+                    slice_node_text(leaf, ctx->src, ctx->src_len, vname, sizeof(vname));
+                    emit_var_event_json(ctx, cur_scope, vname, "init", g_ts.node_start_point(node));
+                }
+            }
+        } else if (is_assign_node_kind(kind)) {
+            TSNode lhs = g_ts.node_child_by_field_name(node, "left", 4);
+            if (g_ts.node_is_null(lhs)) {
+                lhs = g_ts.node_child_by_field_name(node, "argument", 8);
+            }
+            if (g_ts.node_is_null(lhs) && g_ts.node_named_child_count(node) > 0) {
+                lhs = g_ts.node_named_child(node, 0);
+            }
+            if (!g_ts.node_is_null(lhs)) {
+                char vname[128];
+                bool is_field = false;
+                if (extract_lhs_target(lhs, ctx->src, ctx->src_len, vname, sizeof(vname), &is_field, 0)) {
+                    emit_var_event_json(ctx, cur_scope, vname,
+                                        is_field ? "field_assign" : "assign",
+                                        g_ts.node_start_point(node));
+                }
+            }
+        }
+    }
+
+    uint32_t nc = g_ts.node_named_child_count(node);
+    for (uint32_t i = 0; i < nc && ctx->emitted < ctx->max_events; i++) {
+        emit_var_events_rec(ctx, g_ts.node_named_child(node, i), cur_scope, depth + 1);
     }
 }
 
@@ -1448,8 +1884,13 @@ static void handle_parse(StrBuf *out, TSParser *parser, const Request *req) {
 
     if (req->want_ast) {
         sb_append(out, ",\"ast\":[");
-        AstEmitCtx actx = { out, src, src_len, 0, 0, 8000 };
+        AstEmitCtx actx = { out, src, src_len, 0, 0, 32000 };
         emit_ast_rec(&actx, root, 0, 0);
+        sb_append_char(out, ']');
+
+        sb_append(out, ",\"var_events\":[");
+        VarEmitCtx vctx = { out, src, src_len, 0, 0, 4000 };
+        emit_var_events_rec(&vctx, root, 0, 0);
         sb_append_char(out, ']');
     }
 
@@ -1576,13 +2017,107 @@ static void handle_node_at(StrBuf *out, TSParser *parser, const Request *req) {
     free(disk_buf);
 }
 
+static void collect_syntax_errors_rec(StrBuf *out, TSNode node, int *emitted, int max_errors, int depth) {
+    if (g_ts.node_is_null(node) || *emitted >= max_errors || depth > 96) return;
+    if (!g_ts.node_has_error(node)) return;
+
+    const char *kind = g_ts.node_type(node);
+    bool is_err = g_ts.node_is_error ? g_ts.node_is_error(node) : (kind && strcmp(kind, "ERROR") == 0);
+    bool is_miss = g_ts.node_is_missing(node);
+    if (is_err || is_miss) {
+        TSPoint sp = g_ts.node_start_point(node);
+        TSPoint ep = g_ts.node_end_point(node);
+        if (*emitted > 0) sb_append_char(out, ',');
+        sb_append(out, "{\"sl\":");
+        sb_append_i64(out, (int64_t)sp.row + 1);
+        sb_append(out, ",\"sc\":");
+        sb_append_i64(out, (int64_t)sp.column);
+        sb_append(out, ",\"el\":");
+        sb_append_i64(out, (int64_t)ep.row + 1);
+        sb_append(out, ",\"ec\":");
+        sb_append_i64(out, (int64_t)ep.column);
+        sb_append(out, ",\"kind\":");
+        sb_append_json_cstr(out, kind ? kind : "ERROR");
+        sb_append(out, ",\"missing\":");
+        sb_append(out, is_miss ? "true" : "false");
+        sb_append_char(out, '}');
+        (*emitted)++;
+        return;
+    }
+
+    uint32_t cc = g_ts.node_child_count(node);
+    for (uint32_t i = 0; i < cc && *emitted < max_errors; i++) {
+        collect_syntax_errors_rec(out, g_ts.node_child(node, i), emitted, max_errors, depth + 1);
+    }
+}
+
+static void handle_verify(StrBuf *out, TSParser *parser, const Request *req) {
+    if (!g_ts.loaded) {
+        handle_error(out, req->id, "libtree-sitter not found");
+        return;
+    }
+    if (!req->lang || !req->lang[0]) {
+        handle_error(out, req->id, "missing lang");
+        return;
+    }
+    LoadedLang *ll = get_language(req->lang);
+    if (!ll) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "no tree-sitter parser found for '%s'", req->lang);
+        handle_error(out, req->id, msg);
+        return;
+    }
+    const char *src = req->text;
+    size_t src_len = req->text_len;
+    char *disk_buf = NULL;
+    if (!req->has_text) {
+        if (!req->path || !req->path[0]) {
+            handle_error(out, req->id, "missing text and path");
+            return;
+        }
+        disk_buf = read_entire_file(req->path, &src_len, NULL);
+        if (!disk_buf) {
+            handle_error(out, req->id, "failed to read file");
+            return;
+        }
+        src = disk_buf;
+    }
+    if (!g_ts.parser_set_language(parser, ll->lang)) {
+        free(disk_buf);
+        handle_error(out, req->id, "parser ABI mismatch");
+        return;
+    }
+    TSTree *tree = g_ts.parser_parse_string(parser, NULL, src, (uint32_t)src_len);
+    if (!tree) {
+        free(disk_buf);
+        handle_error(out, req->id, "parse failed");
+        return;
+    }
+    TSNode root = g_ts.tree_root_node(tree);
+    bool has_err = g_ts.node_has_error(root);
+
+    sb_append(out, "{\"id\":");
+    sb_append_i64(out, req->id);
+    sb_append(out, ",\"ok\":true,\"has_error\":");
+    sb_append(out, has_err ? "true" : "false");
+    sb_append(out, ",\"errors\":[");
+    if (has_err) {
+        int emitted = 0;
+        collect_syntax_errors_rec(out, root, &emitted, 16, 0);
+    }
+    sb_append(out, "]}");
+
+    g_ts.tree_delete(tree);
+    free(disk_buf);
+}
+
 /* =========================================================================
  * Main NDJSON Loop
  * ========================================================================= */
 
 int main(int argc, char **argv) {
     if (argc > 1 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
-        printf("dew-ts 0.1.0\n");
+        printf("dew-ts 0.2.0\n");
         return 0;
     }
 
@@ -1631,6 +2166,8 @@ int main(int argc, char **argv) {
             handle_parse(&out, parser, &req);
         } else if (strcmp(req.op, "node_at") == 0) {
             handle_node_at(&out, parser, &req);
+        } else if (strcmp(req.op, "verify") == 0) {
+            handle_verify(&out, parser, &req);
         } else {
             handle_error(&out, req.id, "unknown op");
         }

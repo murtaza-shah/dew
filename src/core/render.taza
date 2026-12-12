@@ -25,6 +25,80 @@ fn _basename(p: str) -> str {
 	return Array.last_or(parts, p)
 }
 
+// Pure layout for a picker row's (title, subtitle) within `avail_w` characters using `trunc_mode` (End/Middle/Start).
+// Guarantees utf8_char_count(title_out) + (subtitle_out != "" ? 2 + utf8_char_count(subtitle_out) : 0) <= avail_w when avail_w >= 4.
+pub fn format_picker_row(title: str, subtitle: str, avail_w: i64, trunc_mode: types.PickerTruncMode) -> (str, str) {
+	if avail_w <= 0 {
+		return ("", "")
+	}
+	if subtitle == "" || avail_w < 12 {
+		return (types.truncate_for_picker(title, avail_w, trunc_mode), "")
+	}
+	let tw = types.utf8_char_count(title)
+	let sw = types.utf8_char_count(subtitle)
+	if tw + 2 + sw <= avail_w {
+		return (title, subtitle)
+	}
+	// Allocate up to 44% (min 10) for subtitle so deep paths stay legible, and the remainder for title.
+	let sub_cap0 = (avail_w * 44) / 100
+	let sub_cap = if sub_cap0 < 10 { 10 } else { sub_cap0 }
+	let sub_w = if sw < sub_cap { sw } else { sub_cap }
+	let title_w = avail_w - 2 - sub_w
+	if title_w < 4 {
+		return (types.truncate_for_picker(title, avail_w, trunc_mode), "")
+	}
+	let t_out = types.truncate_for_picker(title, title_w, trunc_mode)
+	let s_out = types.truncate_for_picker(subtitle, sub_w, trunc_mode)
+	return (t_out, s_out)
+}
+
+// Build syntax-highlighted spans for a single line inside the picker preview pane, clipped to `max_cols`.
+fn _preview_line_spans(
+	line: str,
+	max_cols: i64,
+	syntax_on: bool,
+	tabstop: i64,
+	bg_color: Term.Color,
+	base_fg: Term.Color,
+) -> [Term.Span] {
+	if max_cols <= 0 {
+		return []
+	}
+	let expanded = Str.replace(line, "\t", Str.repeat(" ", if tabstop > 0 { tabstop } else { 4 }))
+	let clipped = if len(expanded) > max_cols {
+		types.truncate_for_picker(expanded, max_cols, types.PickerTruncMode.End)
+	} else {
+		expanded
+	}
+	let st_base = Term.style() |> Term.bg(bg_color) |> Term.fg(base_fg)
+	if !syntax_on || clipped == "" {
+		return [Term.span(clipped, st_base)]
+	}
+	let toks = highlight.highlight_line(clipped, true)
+	if len(toks) == 0 {
+		return [Term.span(clipped, st_base)]
+	}
+	var spans: [Term.Span] = []
+	var pos = 0
+	let n = len(clipped)
+	for tk in toks {
+		let s = if tk.start < pos { pos } else if tk.start > n { n } else { tk.start }
+		let e = if tk.end < s { s } else if tk.end > n { n } else { tk.end }
+		if s > pos {
+			spans = push(spans, Term.span(Str.substr(clipped, pos, s - pos), st_base))
+		}
+		if e > s {
+			let st_tk = Term.Style { ..tk.style, bg: bg_color }
+			spans = push(spans, Term.span(Str.substr(clipped, s, e - s), st_tk))
+		}
+		pos = e
+	}
+	if pos < n {
+		spans = push(spans, Term.span(Str.substr(clipped, pos, n - pos), st_base))
+	}
+	return spans
+}
+
 fn _mode_badge(st: modal.EditorState) -> (str, Term.Style, Term.CursorShape) {
 	return match st {
 		modal.EditorState.Normal => (
@@ -326,7 +400,7 @@ fn _help_lines() -> [(str, str)] {
 		("  <Space> e", "AST expand selection (Enter/Backspace in Visual to expand/shrink node)"),
 		("  <Space> r", "Rename symbol across workspace (LSP or AST, also :rename <new>)"),
 		("  <Space> d", "Diagnostics picker for current file (also :diag, ]d/[d jump)"),
-		("  <Space> v", "Highlight variable lifecycle in .taza/taza.db (also gv)"),
+		("  <Space> v", "Highlight variable lifecycle (.taza/taza.db or .dew/index.db, also gv)"),
 		("", ""),
 		("#", "TAZA DB & MULTI-LANGUAGE LSP / TREE-SITTER AST"),
 		("  K / gd / gr", "Hover / Go to definition / Callers & References (.taza/taza.db, LSP, or TS)"),
@@ -334,6 +408,10 @@ fn _help_lines() -> [(str, str)] {
 		("  ]f / [f", "Jump to next / previous function or declaration in file (AST)"),
 		("  :ts / :reindex", "Inspect Tree-sitter sidecar & Neovim parsers / re-index .dew/index.db"),
 		("  :check / :rules", "Run dew.toml [[rule]] architecture checks across .dew/index.db"),
+		("  :query / :impact", "AST queries (callers, callees, impact, dupes, unused, imports, decls, mutations)"),
+		("  :apply / :apply!", "Structural AST edit (replace, delete, rename, add, move, edit)"),
+		("  :diff [ref]", "Semantic AST diff vs git ref (--staged, --sig-only; ignores formatting)"),
+		("  :slice [sym]", "Open surgical N-hop callee context slice (--depth N, --no-doc)"),
 		("  :lsp", "Inspect active language servers & Mason bin discovery"),
 		("  gv / n / N", "Variable lifecycle overlay / jump next or prev match"),
 		("  Gutter", "│ human  ◆ agent  · tool   |   ● error  ▲ warning"),
@@ -365,7 +443,7 @@ fn _help_lines() -> [(str, str)] {
 		("#", "MULTI-BUFFER TABS & PICKERS"),
 		("  Ctrl+P", "Async fuzzy file finder (opens in a new tab or switches)"),
 		("  gt / gT", "Next / previous open buffer tab (also :bn / :bp)"),
-		("  Picker keys", "Type to fuzzy filter, Up/Down or Ctrl+J/K move, Enter open, Esc close"),
+		("  Picker keys", "Type to filter, Up/Down or Ctrl+J/K move, Tab trunc (end/mid/start), Enter open"),
 		("", ""),
 		("#", "OIL DIRECTORY MODE  (dew <dir> / '-')"),
 		("  dew <dir>", "Open directory as an editable buffer (trailing '/' = folder)"),
@@ -771,24 +849,52 @@ pub fn render_editor_with_highlights(
 		}
 	}
 
-	// Interactive Floating Picker Overlay (Files / Grep / Callers / Refs / Buffers / Diagnostics)
+	// Interactive Floating Picker Overlay (Files / Grep / Callers / Refs / Buffers / Diagnostics / Symbols / Query)
+	// Supports Tab truncation mode cycling (end/mid/start) + live syntax-highlighted file/line context preview pane!
 	var picker_cursor_pos = Option.None
 	match ed.state {
 		modal.EditorState.Picker(pmode, ptitle, pquery, psel) => {
 			if text_rows >= 5 && w >= 28 {
-				let pw = if w - 8 > 84 { 84 } else { w - 8 }
-				let ph = if text_rows - 2 > 16 { 16 } else { text_rows - 2 }
+				let has_preview = match ed.ctx.picker_preview {
+					Option.Some(pv) => len(pv.lines) > 0 && w >= 64,
+					Option.None => false,
+				}
+				let max_box_w = if has_preview { 132 } else { 92 }
+				let margin_x = if has_preview { 4 } else { 8 }
+				let pw = if w - margin_x > max_box_w { max_box_w } else if w > margin_x + 20 { w - margin_x } else { w - 2 }
+				let max_box_h = if has_preview { 22 } else { 16 }
+				let ph = if text_rows - 2 > max_box_h { max_box_h } else { text_rows - 2 }
 				let px = (w - pw) / 2
 				let py = top_off + 1
-				let st_bg = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.White)
+
+				let left_w = if has_preview {
+					let half = (pw * 50) / 100
+					if half < 28 { 28 } else { half }
+				} else {
+					pw
+				}
+				let prev_x = px + left_w + 1
+				let prev_w = if has_preview { pw - left_w - 1 } else { 0 }
+
+				let bg_main = Term.Color.Ansi256(236)
+				let bg_prev = Term.Color.Ansi256(234)
+				let bg_prev_hl = Term.Color.Ansi256(238)
+				let st_bg = Term.style() |> Term.bg(bg_main) |> Term.fg(Term.Color.White)
 				let st_hdr = Term.style() |> Term.bg(Term.Color.Ansi256(238)) |> Term.fg(Term.Color.BrightCyan) |> Term.bold
+				let st_hdr_hint = Term.style() |> Term.bg(Term.Color.Ansi256(238)) |> Term.fg(Term.Color.Yellow)
 				let st_prompt = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.White)
 				let st_sel = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.White) |> Term.bold
-				let st_sub = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.BrightBlack)
+				let st_sub = Term.style() |> Term.bg(bg_main) |> Term.fg(Term.Color.BrightBlack)
 				let st_sub_sel = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.Cyan)
+				let st_div = Term.style() |> Term.bg(bg_main) |> Term.fg(Term.Color.Ansi256(240))
+				let st_pbg = Term.style() |> Term.bg(bg_prev) |> Term.fg(Term.Color.White)
+				let st_phdr = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.BrightGreen) |> Term.bold
+				let st_plnum = Term.style() |> Term.bg(bg_prev) |> Term.fg(Term.Color.BrightBlack)
+				let st_plnum_hl = Term.style() |> Term.bg(bg_prev_hl) |> Term.fg(Term.Color.Yellow) |> Term.bold
+				let st_phl_bg = Term.style() |> Term.bg(bg_prev_hl) |> Term.fg(Term.Color.White)
 
-				ops = push(ops, Term.op_fill(px, py, pw, ph, " ", st_bg))
-				ops = push(ops, Term.op_fill(px, py, pw, 1, " ", st_hdr))
+				ops = push(ops, Term.op_fill(px, py, left_w, ph, " ", st_bg))
+				ops = push(ops, Term.op_fill(px, py, left_w, 1, " ", st_hdr))
 
 				let filtered = if pmode == types.PickerMode.Grep {
 					Array.take(ed.ctx.picker_items, 200)
@@ -796,13 +902,24 @@ pub fn render_editor_with_highlights(
 					types.filter_picker_items(ed.ctx.picker_items, pquery, 200)
 				}
 				let load_s = if ed.ctx.picker_loading { " (searching...)" } else { " (${len(filtered)})" }
-				ops = push(ops, Term.op_text(px + 1, py, " ${ptitle}${load_s}", st_hdr))
+				let trunc_tag = " [Tab:${types.trunc_mode_label(ed.ctx.picker_trunc)}] "
+				let hdr_avail = left_w - len(trunc_tag) - 2
+				let hdr_txt = if hdr_avail > 6 {
+					types.truncate_for_picker(" ${ptitle}${load_s}", hdr_avail, types.PickerTruncMode.End)
+				} else {
+					" ${ptitle}"
+				}
+				ops = push(ops, Term.op_text(px + 1, py, hdr_txt, st_hdr))
+				if left_w > len(trunc_tag) + 6 {
+					ops = push(ops, Term.op_text(px + left_w - len(trunc_tag), py, trunc_tag, st_hdr_hint))
+				}
 
 				// Query prompt row
-				ops = push(ops, Term.op_fill(px, py + 1, pw, 1, " ", st_prompt))
+				ops = push(ops, Term.op_fill(px, py + 1, left_w, 1, " ", st_prompt))
 				let ptxt = " > ${pquery}"
-				ops = push(ops, Term.op_text(px, py + 1, ptxt, st_prompt))
-				picker_cursor_pos = Option.Some((px + len(ptxt), py + 1))
+				let ptxt_clip = types.truncate_for_picker(ptxt, left_w - 1, types.PickerTruncMode.Start)
+				ops = push(ops, Term.op_text(px, py + 1, ptxt_clip, st_prompt))
+				picker_cursor_pos = Option.Some((px + types.utf8_char_count(ptxt_clip), py + 1))
 
 				let list_h = if ph > 2 { ph - 2 } else { 0 }
 				let cur_sel = if len(filtered) == 0 { 0 } else if psel >= len(filtered) { len(filtered) - 1 } else if psel < 0 { 0 } else { psel }
@@ -816,20 +933,82 @@ pub fn render_editor_with_highlights(
 						let it = filtered[item_i]
 						let is_sel = item_i == cur_sel
 						if is_sel {
-							ops = push(ops, Term.op_fill(px, sr, pw, 1, " ", st_sel))
+							ops = push(ops, Term.op_fill(px, sr, left_w, 1, " ", st_sel))
 						}
-						let max_t = pw - 4
-						let t_show = if len(it.title) > max_t { Str.substr(it.title, 0, max_t - 1) + "…" } else { it.title }
 						let lead = if is_sel { "▸ " } else { "  " }
+						let avail_row = left_w - 4
+						let (t_show, s_show) = format_picker_row(it.title, it.subtitle, avail_row, ed.ctx.picker_trunc)
 						ops = push(ops, Term.op_text(px + 1, sr, lead + t_show, if is_sel { st_sel } else { st_bg }))
-						if it.subtitle != "" {
-							let sx = px + pw - len(it.subtitle) - 2
-							if sx > px + len(lead) + len(t_show) + 2 {
-								ops = push(ops, Term.op_text(sx, sr, it.subtitle, if is_sel { st_sub_sel } else { st_sub }))
+						if s_show != "" {
+							let sw = types.utf8_char_count(s_show)
+							let sx = px + left_w - sw - 1
+							let t_end = px + 1 + 2 + types.utf8_char_count(t_show)
+							if sx > t_end {
+								ops = push(ops, Term.op_text(sx, sr, s_show, if is_sel { st_sub_sel } else { st_sub }))
 							}
 						}
 					}
 					row_i += 1
+				}
+
+				// Right-hand live context preview pane (file + target line + syntax highlighting)
+				if has_preview && prev_w >= 16 {
+					var dr = 0
+					while dr < ph {
+						ops = push(ops, Term.op_cell(px + left_w, py + dr, "│", st_div))
+						dr += 1
+					}
+					ops = push(ops, Term.op_fill(prev_x, py, prev_w, ph, " ", st_pbg))
+					ops = push(ops, Term.op_fill(prev_x, py, prev_w, 1, " ", st_phdr))
+
+					match ed.ctx.picker_preview {
+						Option.Some(pv) => {
+							let pv_label = if pv.target_line > 0 {
+								"${pv.display_path}:${pv.target_line}"
+							} else {
+								pv.display_path
+							}
+							let pv_hdr = " " + types.truncate_for_picker(pv_label, prev_w - 2, ed.ctx.picker_trunc)
+							ops = push(ops, Term.op_text(prev_x, py, pv_hdr, st_phdr))
+
+							let body_rows = if ph > 1 { ph - 1 } else { 0 }
+							let total_pv = len(pv.lines)
+							let target_idx = if pv.target_line >= pv.start_line { pv.target_line - pv.start_line } else { 0 }
+							var pv_scroll = target_idx - (body_rows / 2)
+							if pv_scroll + body_rows > total_pv {
+								pv_scroll = total_pv - body_rows
+							}
+							if pv_scroll < 0 {
+								pv_scroll = 0
+							}
+
+							var pr = 0
+							while pr < body_rows {
+								let li = pv_scroll + pr
+								let sy = py + 1 + pr
+								if li >= 0 && li < total_pv {
+									let line_no = pv.start_line + li
+									let is_target = pv.target_line > 0 && line_no == pv.target_line
+									let row_bg = if is_target { bg_prev_hl } else { bg_prev }
+									if is_target {
+										ops = push(ops, Term.op_fill(prev_x, sy, prev_w, 1, " ", st_phl_bg))
+									}
+									let ln_s = _pad_left("${line_no}", 4)
+									let marker = if is_target { "▸" } else { " " }
+									ops = push(ops, Term.op_text(prev_x, sy, "${ln_s}${marker}", if is_target { st_plnum_hl } else { st_plnum }))
+									let code_w = prev_w - 6
+									if code_w > 0 {
+										let code_spans = _preview_line_spans(pv.lines[li], code_w, ed.ctx.cfg.syntax, ed.ctx.cfg.tabstop, row_bg, Term.Color.White)
+										if len(code_spans) > 0 {
+											ops = push(ops, Term.op_spans(prev_x + 6, sy, code_spans))
+										}
+									}
+								}
+								pr += 1
+							}
+						},
+						Option.None => {},
+					}
 				}
 			}
 		},
@@ -1028,7 +1207,7 @@ pub fn render_editor_with_highlights(
 			final_cursor = Term.Cursor { col: len(line_txt), row: cmd_row, shape: Term.CursorShape.Bar }
 		},
 		modal.EditorState.Picker(_, _, _, _) => {
-			ops = push(ops, Term.op_text(0, cmd_row, "Enter: open  Up/Down/Ctrl+J/K: move  Esc: cancel", Term.style() |> Term.fg(Term.Color.BrightBlack)))
+			ops = push(ops, Term.op_text(0, cmd_row, "Enter: open  Up/Down/Ctrl+J/K: move  Tab: trunc (end/mid/start)  Esc: cancel", Term.style() |> Term.fg(Term.Color.BrightBlack)))
 			match picker_cursor_pos {
 				Option.Some(pos) => {
 					final_cursor = Term.Cursor { col: pos.0, row: pos.1, shape: Term.CursorShape.Bar }

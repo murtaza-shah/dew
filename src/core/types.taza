@@ -37,6 +37,129 @@ pub enum PickerMode {
 	Buffers,
 	Marks,
 	Symbols,
+	Query,
+}
+
+// How long picker rows (paths, titles, subtitles) are truncated; toggled with Tab inside any picker.
+pub enum PickerTruncMode {
+	End,
+	Middle,
+	Start,
+}
+
+pub fn next_trunc_mode(m: PickerTruncMode) -> PickerTruncMode {
+	return match m {
+		PickerTruncMode.End => PickerTruncMode.Middle,
+		PickerTruncMode.Middle => PickerTruncMode.Start,
+		PickerTruncMode.Start => PickerTruncMode.End,
+	}
+}
+
+pub fn trunc_mode_label(m: PickerTruncMode) -> str {
+	return match m {
+		PickerTruncMode.End => "end",
+		PickerTruncMode.Middle => "mid",
+		PickerTruncMode.Start => "start",
+	}
+}
+
+// Context slice loaded by the shell for the currently hovered picker item (pure data for render.taza).
+pub struct PickerPreview {
+	path: str,
+	display_path: str,
+	target_line: i64,
+	start_line: i64,
+	lines: [str],
+}
+
+// Syntax error span reported by dew-ts `verify` op (1-based lines, 0-based cols).
+pub struct SyntaxErr {
+	start_line: i64,
+	start_col: i64,
+	end_line: i64,
+	end_col: i64,
+	kind: str,
+	missing: bool,
+}
+
+// Split a UTF-8 string into individual scalar codepoint strings without ever splitting a multibyte sequence.
+fn _utf8_chars(s: str) -> [str] {
+	var out: [str] = []
+	let n = len(s)
+	var i = 0
+	while i < n {
+		var j = i + 1
+		while j < n {
+			let b = Str.byte_at(s, j)
+			if b >= 128 && b < 192 {
+				j += 1
+			} else {
+				break
+			}
+		}
+		out = push(out, Str.substr(s, i, j - i))
+		i = j
+	}
+	return out
+}
+
+pub fn utf8_char_count(s: str) -> i64 {
+	return len(_utf8_chars(s))
+}
+
+// Pure UTF-8-safe truncation for picker rows supporting End (abc…), Middle (ab…yz), and Start (…xyz).
+pub fn truncate_for_picker(s: str, max_w: i64, mode: PickerTruncMode) -> str {
+	if max_w <= 0 {
+		return ""
+	}
+	let chars = _utf8_chars(s)
+	let n = len(chars)
+	if n <= max_w {
+		return s
+	}
+	if max_w == 1 {
+		return "…"
+	}
+	return match mode {
+		PickerTruncMode.End => {
+			var parts: [str] = []
+			var i = 0
+			while i < max_w - 1 {
+				parts = push(parts, chars[i])
+				i += 1
+			}
+			Str.join(parts, "") + "…"
+		},
+		PickerTruncMode.Start => {
+			let keep = max_w - 1
+			let start_i = n - keep
+			var parts: [str] = []
+			var i = start_i
+			while i < n {
+				parts = push(parts, chars[i])
+				i += 1
+			}
+			"…" + Str.join(parts, "")
+		},
+		PickerTruncMode.Middle => {
+			let avail = max_w - 1
+			let left_n = (avail + 1) / 2
+			let right_n = avail - left_n
+			var left_p: [str] = []
+			var i = 0
+			while i < left_n {
+				left_p = push(left_p, chars[i])
+				i += 1
+			}
+			var right_p: [str] = []
+			var j = n - right_n
+			while j < n {
+				right_p = push(right_p, chars[j])
+				j += 1
+			}
+			Str.join(left_p, "") + "…" + Str.join(right_p, "")
+		},
+	}
 }
 
 // Single AST node range returned by dew-ts node_at (1-based lines, 0-based cols).

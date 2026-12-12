@@ -1,0 +1,259 @@
+import ast_db
+import core.apply_parse
+import core.ast_diff
+import core.ast_graph
+import core.buffer
+import std.Db
+import std.Fs
+import std.Json
+import std.Map
+import std.Str
+import std.Test
+import taza_db
+import ts_client
+
+extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn taza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn taza_db_step!(stmt: Db.Stmt) -> i64
+extern fn taza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn taza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+pub struct SliceChunk {
+	name: str,
+	kind: str,
+	rel_path: str,
+	start_line: i64,
+	end_line: i64,
+	depth: i64,
+	source: str,
+}
+
+fn _taza_caller_name(name: str, qname: str) -> str {
+	if name != "" {
+		return name
+	}
+	let slash = Str.find(qname, "/")
+	if slash > 0 {
+		return Str.substr(qname, 0, slash)
+	}
+	return qname
+}
+
+fn _load_taza_edges!(root_dir: str) -> [ast_graph.CallEdgeRef] {
+	var out: [ast_graph.CallEdgeRef] = []
+	let found = match taza_db.find_project_db!(root_dir) {
+		Option.Some(p) => p,
+		Option.None => return out,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return out,
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT COALESCE(r.name, ''), COALESCE(r.qname, ''), m.path, c.name, COALESCE(r.start_line, 1) FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN nodes c ON c.id = e.dst_node_id JOIN modules m ON m.id = r.module_id WHERE e.kind = 'calls' AND r.tombstoned = 0 AND c.tombstoned = 0 AND m.path NOT LIKE 'std/%'"
+	)
+	while taza_db_step!(stmt) == 1 {
+		let caller = _taza_caller_name(taza_db_col_str(stmt, 0), taza_db_col_str(stmt, 1))
+		let mpath = taza_db_col_str(stmt, 2)
+		let callee = taza_db_col_str(stmt, 3)
+		let ln = taza_db_col_i64(stmt, 4)
+		let rel = ast_db.rel_to_root(mpath, found.1)
+		if caller != "" && callee != "" {
+			out = push(out, ast_graph.CallEdgeRef {
+				caller: caller,
+				caller_path: rel,
+				callee: callee,
+				line: ln,
+				dst_raw: callee,
+			})
+		}
+	}
+	return out
+}
+
+fn _find_taza_decl!(root_dir: str, sym: str) -> Option<apply_parse.DeclSpan> {
+	let found = match taza_db.find_project_db!(root_dir) {
+		Option.Some(p) => p,
+		Option.None => return Option.None,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return Option.None,
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT m.path, n.name, n.kind, COALESCE(n.start_line, 1), COALESCE(n.end_line, COALESCE(n.start_line, 1)) FROM nodes n JOIN modules m ON m.id = n.module_id WHERE n.tombstoned = 0 AND n.name = ?1 AND n.kind IN ('fn','struct','enum','table','const','machine') AND m.path NOT LIKE 'std/%' ORDER BY n.id ASC LIMIT 1"
+	)
+	taza_db_bind_str!(stmt, 1, sym)
+	if taza_db_step!(stmt) == 1 {
+		let mpath = taza_db_col_str(stmt, 0)
+		let rel = ast_db.rel_to_root(mpath, found.1)
+		return Option.Some(apply_parse.DeclSpan {
+			path: rel,
+			name: taza_db_col_str(stmt, 1),
+			kind: taza_db_col_str(stmt, 2),
+			start_line: taza_db_col_i64(stmt, 3),
+			start_col: 0,
+			end_line: taza_db_col_i64(stmt, 4),
+			end_col: 99999,
+			doc_start_line: 0,
+		})
+	}
+	return Option.None
+}
+
+fn _load_source_buf!(root_dir: str, rel_path: str, open_buffers: Map<str, buffer.Buffer>) -> Option<buffer.Buffer> {
+	let full = ast_db.full_path(rel_path, root_dir)
+	match Map.get(open_buffers, full) {
+		Option.Some(b) => return Option.Some(b),
+		Option.None => {},
+	}
+	if !Fs.is_file!(full) {
+		return Option.None
+	}
+	return match Fs.read_file!(full) {
+		Result.Ok(raw) => Option.Some(buffer.from_text(full, raw)),
+		Result.Err(_) => Option.None,
+	}
+}
+
+// Compute a surgical N-hop dependency slice rooted at `cmd.symbol`, returning ordered source chunks.
+pub fn run_slice!(
+	root_dir: str,
+	cmd: ast_diff.SliceCmd,
+	open_buffers: Map<str, buffer.Buffer>,
+) -> Result<[SliceChunk], str> {
+	if cmd.symbol == "" {
+		return Result.Err("missing symbol name for slice")
+	}
+	let ts_edges = ast_db.load_all_call_edges!(root_dir)
+	let tz_edges = _load_taza_edges!(root_dir)
+	let all_edges = ts_edges + tz_edges
+
+	let ordered = ast_diff.compute_slice_order(all_edges, cmd.symbol, cmd.depth)
+	var chunks: [SliceChunk] = []
+
+	for pair in ordered {
+		let sym = pair.0
+		let depth = pair.1
+		let ts_decls = ast_db.find_decl_spans!(root_dir, "", sym)
+		let decl_opt = if len(ts_decls) > 0 {
+			Option.Some(ts_decls[0])
+		} else {
+			_find_taza_decl!(root_dir, sym)
+		}
+		match decl_opt {
+			Option.Some(decl) => {
+				match _load_source_buf!(root_dir, decl.path, open_buffers) {
+					Option.Some(buf) => {
+						let src = apply_parse.extract_decl_source(buf, decl, cmd.include_doc)
+						let eff_start = if cmd.include_doc && decl.doc_start_line > 0 && decl.doc_start_line < decl.start_line {
+							decl.doc_start_line
+						} else {
+							decl.start_line
+						}
+						chunks = push(chunks, SliceChunk {
+							name: decl.name,
+							kind: decl.kind,
+							rel_path: decl.path,
+							start_line: eff_start,
+							end_line: decl.end_line,
+							depth: depth,
+							source: src,
+						})
+					},
+					Option.None => {},
+				}
+			},
+			Option.None => {},
+		}
+	}
+
+	if len(chunks) == 0 {
+		return Result.Err("symbol '${cmd.symbol}' not found in .dew/index.db or .taza/taza.db (try --reindex)")
+	}
+	return Result.Ok(chunks)
+}
+
+pub fn format_slice_text(chunks: [SliceChunk]) -> str {
+	var blocks: [str] = []
+	for ch in chunks {
+		let span_s = if ch.end_line > ch.start_line { "${ch.start_line}-${ch.end_line}" } else { "${ch.start_line}" }
+		let hdr = "// === [d${ch.depth}] ${ch.name} (${ch.kind}) — ${ch.rel_path}:${span_s} ==="
+		blocks = push(blocks, "${hdr}\n${ch.source}")
+	}
+	return Str.join(blocks, "\n\n") + "\n"
+}
+
+pub fn format_slice_json(chunks: [SliceChunk]) -> str {
+	var arr: [str] = []
+	for ch in chunks {
+		arr = push(arr, Json.object([
+			Json.entry("name", Json.encode_str(ch.name)),
+			Json.entry("kind", Json.encode_str(ch.kind)),
+			Json.entry("path", Json.encode_str(ch.rel_path)),
+			Json.entry("start_line", Json.encode_i64(ch.start_line)),
+			Json.entry("end_line", Json.encode_i64(ch.end_line)),
+			Json.entry("depth", Json.encode_i64(ch.depth)),
+			Json.entry("source", Json.encode_str(ch.source)),
+		]))
+	}
+	return "[" + Str.join(arr, ",") + "]"
+}
+
+fn test_slice_e2e!() -> void {
+	match ts_client.find_sidecar_bin!() {
+		Option.None => return,
+		Option.Some(_) => {},
+	}
+	let tmp = match Fs.temp_dir!("dew-slice-e2e-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+	let client = match ts_client.start!(tmp) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	defer {
+		ts_client.shutdown!(Option.Some(client))
+	}
+	if !ts_client.has_parser!(client, "c") {
+		return
+	}
+
+	let src_a = "// entry doc\nint entry_fn(int x) {\n    return mid_fn(x) + 1;\n}\n"
+	let src_b = "// mid doc\nint mid_fn(int x) {\n    return leaf_fn(x) * 2;\n}\n// leaf doc\nint leaf_fn(int x) {\n    return x + 7;\n}\nint unrelated(void) {\n    return 0;\n}\n"
+	let _ = Fs.write_file!("${tmp}/entry.c", src_a)
+	let _ = Fs.write_file!("${tmp}/helpers.c", src_b)
+	let _ = ts_client.index_workspace_sync!(client, true)
+
+	// Depth 1 -> entry_fn + mid_fn (not leaf_fn or unrelated)
+	let cmd1 = ast_diff.SliceCmd { symbol: "entry_fn", depth: 1, include_doc: true, json_out: false, reindex: false }
+	match run_slice!(tmp, cmd1, Map.new()) {
+		Result.Ok(chs) => {
+			Test.assert_eq_i64!(len(chs), 2, "depth 1 slice has entry_fn + mid_fn")
+			Test.assert_eq_str!(chs[0].name, "entry_fn", "root is depth 0")
+			Test.assert_eq_str!(chs[1].name, "mid_fn", "direct callee is depth 1")
+			Test.assert_contains!(chs[0].source, "// entry doc", "includes leading doc by default")
+		},
+		Result.Err(e) => Test.fail!("depth 1 slice failed: ${e}"),
+	}
+
+	// Depth 2 with --no-doc -> entry_fn + mid_fn + leaf_fn without doc comments
+	let cmd2 = ast_diff.SliceCmd { symbol: "entry_fn", depth: 2, include_doc: false, json_out: false, reindex: false }
+	match run_slice!(tmp, cmd2, Map.new()) {
+		Result.Ok(chs) => {
+			Test.assert_eq_i64!(len(chs), 3, "depth 2 slice has 3 functions")
+			Test.assert_eq_str!(chs[2].name, "leaf_fn", "2-hop callee is leaf_fn")
+			Test.assert_false!(Str.contains(chs[0].source, "// entry doc"), "--no-doc strips doc comment")
+		},
+		Result.Err(e) => Test.fail!("depth 2 slice failed: ${e}"),
+	}
+}
