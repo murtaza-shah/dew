@@ -5,292 +5,361 @@ import std.Str
 
 // Out-of-repo AST symbol seal (survives formatting, comments, and line shifts!).
 pub struct SymLock {
-	rel_path: str,
-	symbol: str,
-	kind: str,
-	sig_hash: str,
-	body_hash: str,
-	sig_only: bool,
-	unlock_until_ms: i64,
-	reason: str,
-	locked_at: i64,
+    rel_path: str,
+    symbol: str,
+    kind: str,
+    sig_hash: str,
+    body_hash: str,
+    sig_only: bool,
+    unlock_until_ms: i64,
+    reason: str,
+    locked_at: i64,
 }
 
 pub enum SymLockStatus {
-	Active,
-	TempUnlocked(i64),
-	Expired,
+    Active,
+    TempUnlocked(i64),
+    Expired,
 }
 
 pub enum SymVerifyState {
-	Ok,
-	SigTampered,
-	BodyTampered,
-	Missing,
-	TempUnlocked(i64),
-	Relocked,
+    Ok,
+    SigTampered,
+    BodyTampered,
+    Missing,
+    TempUnlocked(i64),
+    Relocked,
 }
 
 pub struct SymVerifyReport {
-	lock: SymLock,
-	state: SymVerifyState,
-	cur_line: i64,
+    lock: SymLock,
+    state: SymVerifyState,
+    cur_line: i64,
 }
 
 pub struct LockCmd {
-	sub: str, // "lock" | "list" | "verify" | "relock"
-	target: apply_parse.ApplyTarget,
-	sig_only: bool,
-	reason: str,
+    sub: str, // "lock" | "list" | "verify" | "relock"
+    target: apply_parse.ApplyTarget,
+    sig_only: bool,
+    reason: str,
 }
 
 pub struct UnlockCmd {
-	target: apply_parse.ApplyTarget,
-	for_ms: i64,
+    target: apply_parse.ApplyTarget,
+    for_ms: i64,
 }
 
 pub fn lock_status(lk: SymLock, now_ms: i64) -> SymLockStatus {
-	if lk.unlock_until_ms <= 0 {
-		return SymLockStatus.Active
-	}
-	if now_ms < lk.unlock_until_ms {
-		return SymLockStatus.TempUnlocked(lk.unlock_until_ms - now_ms)
-	}
-	return SymLockStatus.Expired
+    if lk.unlock_until_ms <= 0 {
+        return SymLockStatus.Active
+    }
+    if now_ms < lk.unlock_until_ms {
+        return SymLockStatus.TempUnlocked(lk.unlock_until_ms - now_ms)
+    }
+    return SymLockStatus.Expired
 }
 
 pub fn is_enforcing(lk: SymLock, now_ms: i64) -> bool {
-	return match lock_status(lk, now_ms) {
-		SymLockStatus.TempUnlocked(_) => false,
-		_ => true,
-	}
+    return match lock_status(lk, now_ms) {
+        SymLockStatus.TempUnlocked(_) => false,
+        _ => true,
+    }
 }
 
 // Verify a single symbol lock against its current AST declaration snapshot (from .dew/index.db).
 // Survives line shifts, comments, and formatting because sig_hash & body_hash are normalized!
 pub fn verify_symbol_lock(lk: SymLock, cur_opt: Option<ast_diff.DeclSnap>, now_ms: i64) -> SymVerifyState {
-	match lock_status(lk, now_ms) {
-		SymLockStatus.TempUnlocked(rem) => return SymVerifyState.TempUnlocked(rem),
-		_ => {},
-	}
-	let cur = match cur_opt {
-		Option.Some(d) => d,
-		Option.None => return SymVerifyState.Missing,
-	}
-	if lk.sig_hash != "" && cur.sig_hash != lk.sig_hash {
-		return SymVerifyState.SigTampered
-	}
-	if !lk.sig_only && lk.body_hash != "" && cur.body_hash != lk.body_hash {
-		return SymVerifyState.BodyTampered
-	}
-	return SymVerifyState.Ok
+    match lock_status(lk, now_ms) {
+        SymLockStatus.TempUnlocked(rem) => return SymVerifyState.TempUnlocked(rem),
+        _ => {},
+    }
+    let cur = match cur_opt {
+        Option.Some(d) => d,
+        Option.None => return SymVerifyState.Missing,
+    }
+    if lk.sig_hash != "" && cur.sig_hash != lk.sig_hash {
+        return SymVerifyState.SigTampered
+    }
+    if !lk.sig_only && lk.body_hash != "" && cur.body_hash != lk.body_hash {
+        return SymVerifyState.BodyTampered
+    }
+    return SymVerifyState.Ok
 }
 
 // Deterministic two-lane 53-bit-safe hex key for mapping a repo root path to its out-of-repo lock file.
 pub fn repo_store_key(root_dir: str) -> str {
-	let n = len(root_dir)
-	var h1 = 2166136261
-	var h2 = 33554467
-	let mod1 = 4294967291
-	let mod2 = 4294967279
-	var i = 0
-	while i < n {
-		let b = Str.byte_at(root_dir, i)
-		let ub = if b < 0 { b + 256 } else { b }
-		h1 = (h1 * 16777619 + ub + 1) % mod1
-		if h1 < 0 { h1 += mod1 }
-		h2 = (h2 * 1315423911 + ub * 31 + i + 7) % mod2
-		if h2 < 0 { h2 += mod2 }
-		i += 1
-	}
-	return "${Conv.i64_to_hex(h1)}_${Conv.i64_to_hex(h2)}"
+    let n = len(root_dir)
+    var h1 = 2166136261
+    var h2 = 33554467
+    let mod1 = 4294967291
+    let mod2 = 4294967279
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(root_dir, i)
+        let ub = if b < 0 {
+            b + 256
+        } else {
+            b
+        }
+        h1 = (h1 * 16777619 + ub + 1) % mod1
+        if h1 < 0 {
+            h1 += mod1
+        }
+        h2 = (h2 * 1315423911 + ub * 31 + i + 7) % mod2
+        if h2 < 0 {
+            h2 += mod2
+        }
+        i += 1
+    }
+    return "${Conv.i64_to_hex(h1)}_${Conv.i64_to_hex(h2)}"
 }
 
 pub fn parse_duration_ms(raw: str) -> Result<i64, str> {
-	let s = Str.lower(Str.trim(raw))
-	if s == "" {
-		return Result.Err("empty duration (examples: 30s, 15m, 2h, 1d)")
-	}
-	let n = len(s)
-	var i = 0
-	var total = 0
-	var saw = false
-	while i < n {
-		let start = i
-		while i < n {
-			let b = Str.byte_at(s, i)
-			if b >= 48 && b <= 57 { i += 1 } else { break }
-		}
-		if i == start {
-			return Result.Err("invalid duration '${raw}' (examples: 30s, 15m, 2h, 1d)")
-		}
-		let num = Conv.parse_i64(Str.substr(s, start, i - start))?
-		var mult = 1000
-		if i < n {
-			let u = Str.substr(s, i, 1)
-			if u == "s" {
-				mult = 1000
-				i += 1
-			} else if u == "m" {
-				mult = 60000
-				i += 1
-			} else if u == "h" {
-				mult = 3600000
-				i += 1
-			} else if u == "d" {
-				mult = 86400000
-				i += 1
-			} else {
-				return Result.Err("unknown duration unit '${u}' in '${raw}'")
-			}
-		}
-		total += num * mult
-		saw = true
-	}
-	if !saw || total <= 0 {
-		return Result.Err("duration must be positive: '${raw}'")
-	}
-	return Result.Ok(total)
+    let s = Str.lower(Str.trim(raw))
+    if s == "" {
+        return Result.Err("empty duration (examples: 30s, 15m, 2h, 1d)")
+    }
+    let n = len(s)
+    var i = 0
+    var total = 0
+    var saw = false
+    while i < n {
+        let start = i
+        while i < n {
+            let b = Str.byte_at(s, i)
+            if b >= 48 && b <= 57 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == start {
+            return Result.Err("invalid duration '${raw}' (examples: 30s, 15m, 2h, 1d)")
+        }
+        let num = Conv.parse_i64(Str.substr(s, start, i - start))?
+        var mult = 1000
+        if i < n {
+            let u = Str.substr(s, i, 1)
+            if u == "s" {
+                mult = 1000
+                i += 1
+            } else if u == "m" {
+                mult = 60000
+                i += 1
+            } else if u == "h" {
+                mult = 3600000
+                i += 1
+            } else if u == "d" {
+                mult = 86400000
+                i += 1
+            } else {
+                return Result.Err("unknown duration unit '${u}' in '${raw}'")
+            }
+        }
+        total += num * mult
+        saw = true
+    }
+    if !saw || total <= 0 {
+        return Result.Err("duration must be positive: '${raw}'")
+    }
+    return Result.Ok(total)
 }
 
 pub fn format_duration_short(ms_in: i64) -> str {
-	let ms = if ms_in < 0 { 0 } else { ms_in }
-	let secs = (ms + 999) / 1000
-	if secs < 60 {
-		return "${secs}s"
-	}
-	let mins = secs / 60
-	let rem_s = secs % 60
-	if mins < 60 {
-		return if rem_s > 0 { "${mins}m${rem_s}s" } else { "${mins}m" }
-	}
-	let hrs = mins / 60
-	let rem_m = mins % 60
-	return if rem_m > 0 { "${hrs}h${rem_m}m" } else { "${hrs}h" }
+    let ms = if ms_in < 0 {
+        0
+    } else {
+        ms_in
+    }
+    let secs = (ms + 999) / 1000
+    if secs < 60 {
+        return "${secs}s"
+    }
+    let mins = secs / 60
+    let rem_s = secs % 60
+    if mins < 60 {
+        return if rem_s > 0 {
+            "${mins}m${rem_s}s"
+        } else {
+            "${mins}m"
+        }
+    }
+    let hrs = mins / 60
+    let rem_m = mins % 60
+    return if rem_m > 0 {
+        "${hrs}h${rem_m}m"
+    } else {
+        "${hrs}h"
+    }
 }
 
 pub fn parse_lock_tokens(toks: [str], in_editor: bool) -> Result<LockCmd, str> {
-	if len(toks) == 0 {
-		if in_editor {
-			// `:lock` with no args locks enclosing declaration under cursor!
-			return Result.Ok(LockCmd {
-				sub: "lock",
-				target: apply_parse.ApplyTarget { file: "", symbol: "" },
-				sig_only: false,
-				reason: "",
-			})
-		}
-		return Result.Ok(LockCmd {
-			sub: "list",
-			target: apply_parse.ApplyTarget { file: "", symbol: "" },
-			sig_only: false,
-			reason: "",
-		})
-	}
-	let first = Str.lower(toks[0])
-	if first == "list" || first == "ls" {
-		return Result.Ok(LockCmd { sub: "list", target: apply_parse.ApplyTarget { file: "", symbol: "" }, sig_only: false, reason: "" })
-	}
-	if first == "verify" || first == "check" {
-		return Result.Ok(LockCmd { sub: "verify", target: apply_parse.ApplyTarget { file: "", symbol: "" }, sig_only: false, reason: "" })
-	}
-	if first == "relock" {
-		return Result.Ok(LockCmd { sub: "relock", target: apply_parse.ApplyTarget { file: "", symbol: "" }, sig_only: false, reason: "" })
-	}
-
-	var sig_only = false
-	var reason = ""
-	var raw_target = ""
-	var i = 0
-	while i < len(toks) {
-		let t = toks[i]
-		if t == "--sig-only" || t == "--api" {
-			sig_only = true
-		} else if t == "--reason" || t == "-m" {
-			if i + 1 >= len(toks) {
-				return Result.Err("--reason requires a message")
-			}
-			i += 1
-			reason = toks[i]
-		} else if Str.starts_with(t, "--reason=") {
-			reason = Str.substr(t, 9, len(t) - 9)
-		} else if Str.starts_with(t, "-") {
-			return Result.Err("unknown lock flag '${t}'")
-		} else if raw_target == "" {
-			raw_target = t
-		} else {
-			return Result.Err("unexpected argument '${t}'")
-		}
-		i += 1
-	}
-	if raw_target == "" && !in_editor {
-		return Result.Err("usage: dew lock <file::symbol | symbol> [--sig-only] [--reason \"...\"]")
-	}
-	return Result.Ok(LockCmd {
-		sub: "lock",
-		target: apply_parse.parse_target(raw_target),
-		sig_only: sig_only,
-		reason: reason,
-	})
+    if len(toks) == 0 {
+        if in_editor {
+            // `:lock` with no args locks enclosing declaration under cursor!
+            return Result.Ok(LockCmd {
+                sub: "lock",
+                target: apply_parse.ApplyTarget {
+                    file: "",
+                    symbol: "",
+                },
+                sig_only: false,
+                reason: "",
+            })
+        }
+        return Result.Ok(LockCmd {
+            sub: "list",
+            target: apply_parse.ApplyTarget {
+                file: "",
+                symbol: "",
+            },
+            sig_only: false,
+            reason: "",
+        })
+    }
+    let first = Str.lower(toks[0])
+    if first == "list" || first == "ls" {
+        return Result.Ok(LockCmd {
+            sub: "list",
+            target: apply_parse.ApplyTarget {
+                file: "",
+                symbol: "",
+            },
+            sig_only: false,
+            reason: "",
+        })
+    }
+    if first == "verify" || first == "check" {
+        return Result.Ok(LockCmd {
+            sub: "verify",
+            target: apply_parse.ApplyTarget {
+                file: "",
+                symbol: "",
+            },
+            sig_only: false,
+            reason: "",
+        })
+    }
+    if first == "relock" {
+        return Result.Ok(LockCmd {
+            sub: "relock",
+            target: apply_parse.ApplyTarget {
+                file: "",
+                symbol: "",
+            },
+            sig_only: false,
+            reason: "",
+        })
+    }
+    var sig_only = false
+    var reason = ""
+    var raw_target = ""
+    var i = 0
+    while i < len(toks) {
+        let t = toks[i]
+        if t == "--sig-only" || t == "--api" {
+            sig_only = true
+        } else if t == "--reason" || t == "-m" {
+            if i + 1 >= len(toks) {
+                return Result.Err("--reason requires a message")
+            }
+            i += 1
+            reason = toks[i]
+        } else if Str.starts_with(t, "--reason=") {
+            reason = Str.substr(t, 9, len(t) - 9)
+        } else if Str.starts_with(t, "-") {
+            return Result.Err("unknown lock flag '${t}'")
+        } else if raw_target == "" {
+            raw_target = t
+        } else {
+            return Result.Err("unexpected argument '${t}'")
+        }
+        i += 1
+    }
+    if raw_target == "" && !in_editor {
+        return Result.Err("usage: dew lock <file::symbol | symbol> [--sig-only] [--reason \"...\"]")
+    }
+    return Result.Ok(LockCmd {
+        sub: "lock",
+        target: apply_parse.parse_target(raw_target),
+        sig_only: sig_only,
+        reason: reason,
+    })
 }
 
 pub fn parse_lock_cmd(raw: str, in_editor: bool) -> Result<LockCmd, str> {
-	let toks = apply_parse.split_cmd_tokens(raw)?
-	return parse_lock_tokens(toks, in_editor)
+    let toks = apply_parse.split_cmd_tokens(raw)?
+    return parse_lock_tokens(toks, in_editor)
 }
 
 pub fn parse_unlock_tokens(toks: [str], in_editor: bool) -> Result<UnlockCmd, str> {
-	var raw_target = ""
-	var for_ms = 0
-	var i = 0
-	while i < len(toks) {
-		let t = toks[i]
-		if t == "--for" || t == "-f" {
-			if i + 1 >= len(toks) {
-				return Result.Err("--for requires a duration (e.g. 15m, 1h)")
-			}
-			i += 1
-			for_ms = parse_duration_ms(toks[i])?
-		} else if Str.starts_with(t, "--for=") {
-			for_ms = parse_duration_ms(Str.substr(t, 6, len(t) - 6))?
-		} else if Str.starts_with(t, "-") {
-			return Result.Err("unknown unlock flag '${t}'")
-		} else if raw_target == "" {
-			raw_target = t
-		} else {
-			return Result.Err("unexpected argument '${t}'")
-		}
-		i += 1
-	}
-	if raw_target == "" && !in_editor {
-		return Result.Err("usage: dew unlock <file::symbol | symbol> [--for 15m]")
-	}
-	return Result.Ok(UnlockCmd {
-		target: apply_parse.parse_target(raw_target),
-		for_ms: for_ms,
-	})
+    var raw_target = ""
+    var for_ms = 0
+    var i = 0
+    while i < len(toks) {
+        let t = toks[i]
+        if t == "--for" || t == "-f" {
+            if i + 1 >= len(toks) {
+                return Result.Err("--for requires a duration (e.g. 15m, 1h)")
+            }
+            i += 1
+            for_ms = parse_duration_ms(toks[i])?
+        } else if Str.starts_with(t, "--for=") {
+            for_ms = parse_duration_ms(Str.substr(t, 6, len(t) - 6))?
+        } else if Str.starts_with(t, "-") {
+            return Result.Err("unknown unlock flag '${t}'")
+        } else if raw_target == "" {
+            raw_target = t
+        } else {
+            return Result.Err("unexpected argument '${t}'")
+        }
+        i += 1
+    }
+    if raw_target == "" && !in_editor {
+        return Result.Err("usage: dew unlock <file::symbol | symbol> [--for 15m]")
+    }
+    return Result.Ok(UnlockCmd {
+        target: apply_parse.parse_target(raw_target),
+        for_ms: for_ms,
+    })
 }
 
 pub fn parse_unlock_cmd(raw: str, in_editor: bool) -> Result<UnlockCmd, str> {
-	let toks = apply_parse.split_cmd_tokens(raw)?
-	return parse_unlock_tokens(toks, in_editor)
+    let toks = apply_parse.split_cmd_tokens(raw)?
+    return parse_unlock_tokens(toks, in_editor)
 }
 
 expect {
-	let lk = SymLock {
-		rel_path: "src/auth.c",
-		symbol: "verify_token",
-		kind: "function_definition",
-		sig_hash: "s1",
-		body_hash: "b1",
-		sig_only: true,
-		unlock_until_ms: 0,
-		reason: "api",
-		locked_at: 100,
-	}
-	let body_changed = ast_diff.DeclSnap { path: "src/auth.c", kind: "function_definition", name: "verify_token", start_line: 40, end_line: 60, sig_hash: "s1", body_hash: "b2" }
-	let sig_changed = ast_diff.DeclSnap { path: "src/auth.c", kind: "function_definition", name: "verify_token", start_line: 40, end_line: 60, sig_hash: "s2", body_hash: "b1" }
-	verify_symbol_lock(lk, Option.Some(body_changed), 200) == SymVerifyState.Ok && verify_symbol_lock(lk, Option.Some(sig_changed), 200) == SymVerifyState.SigTampered
+    let lk = SymLock {
+        rel_path: "src/auth.c",
+        symbol: "verify_token",
+        kind: "function_definition",
+        sig_hash: "s1",
+        body_hash: "b1",
+        sig_only: true,
+        unlock_until_ms: 0,
+        reason: "api",
+        locked_at: 100,
+    }
+    let body_changed = ast_diff.DeclSnap {
+        path: "src/auth.c",
+        kind: "function_definition",
+        name: "verify_token",
+        start_line: 40,
+        end_line: 60,
+        sig_hash: "s1",
+        body_hash: "b2",
+    }
+    let sig_changed = ast_diff.DeclSnap {
+        path: "src/auth.c",
+        kind: "function_definition",
+        name: "verify_token",
+        start_line: 40,
+        end_line: 60,
+        sig_hash: "s2",
+        body_hash: "b1",
+    }
+    verify_symbol_lock(lk, Option.Some(body_changed), 200) == SymVerifyState.Ok && verify_symbol_lock(lk, Option.Some(sig_changed), 200) == SymVerifyState.SigTampered
 }
 
 expect parse_duration_ms("15m") == Result.Ok(900000)

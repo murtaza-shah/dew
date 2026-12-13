@@ -1,0 +1,623 @@
+import core.pbt_gen
+import std.Array
+import std.Map
+import std.Str
+import std.Toml
+
+pub struct PbtDefaults {
+    cases: i64,
+    seed: i64,
+    max_shrinks: i64,
+    max_steps: i64,
+    timeout_ms: i64,
+    corpus_dir: str,
+}
+
+pub struct HttpSpec {
+    method: str,
+    url: str,
+    headers: [(str, str)],
+    forbid_status: [i64],
+    expect_json: bool,
+}
+
+pub enum Transport {
+    Cmd([str]),
+    Http(HttpSpec),
+    Worker([str]),
+}
+
+pub enum OracleKind {
+    NoCrash,
+    ExitZero,
+    Idempotent,
+    Roundtrip([str]),
+    Differential([str]),
+    WorkerVerdict,
+    HttpCheck,
+}
+
+pub enum WorkerMode {
+    Schema,
+    Tape,
+}
+
+pub struct PbtSpec {
+    name: str,
+    files: str,
+    symbols: [str],
+    transport: Transport,
+    target: str,
+    mode: WorkerMode,
+    oracle: OracleKind,
+    input: pbt_gen.GenExpr,
+    stdin_mode: str,
+    cases: i64,
+    seed: i64,
+    max_shrinks: i64,
+    timeout_ms: i64,
+    dict: [str],
+}
+
+pub struct MbtActionSpec {
+    name: str,
+    weight: i64,
+    args: pbt_gen.GenExpr,
+}
+
+pub struct MbtSpec {
+    name: str,
+    files: str,
+    symbols: [str],
+    worker: [str],
+    target: str,
+    mode: WorkerMode,
+    actions: [MbtActionSpec],
+    check_snapshot: bool,
+    cases: i64,
+    seed: i64,
+    max_shrinks: i64,
+    max_steps: i64,
+    timeout_ms: i64,
+}
+
+pub struct FuzzSpec {
+    name: str,
+    files: str,
+    symbols: [str],
+    transport: Transport,
+    target: str,
+    input: pbt_gen.GenExpr,
+    raw_mode: bool,
+    tape_mode: bool,
+    corrupt_rate: f64,
+    duration_s: i64,
+    max_runs: i64,
+    timeout_ms: i64,
+    dict: [str],
+    seed_dir: str,
+    coverage: str,
+    shrink_crashes: bool,
+}
+
+pub struct DewTestSuite {
+    defaults: PbtDefaults,
+    pbts: [PbtSpec],
+    mbts: [MbtSpec],
+    fuzzes: [FuzzSpec],
+}
+
+pub fn default_pbt_defaults() -> PbtDefaults {
+    return PbtDefaults {
+        cases: 100,
+        seed: 0,
+        max_shrinks: 120,
+        max_steps: 25,
+        timeout_ms: 2000,
+        corpus_dir: ".dew/pbt",
+    }
+}
+
+pub fn empty_suite() -> DewTestSuite {
+    return DewTestSuite {
+        defaults: default_pbt_defaults(),
+        pbts: [],
+        mbts: [],
+        fuzzes: [],
+    }
+}
+
+fn _tbl_str(tbl: Map<str, Toml.Value>, key: str, fallback: str) -> str {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Str(s) => s,
+            _ => fallback,
+        },
+        Option.None => fallback,
+    }
+}
+
+fn _tbl_i64(tbl: Map<str, Toml.Value>, key: str, fallback: i64) -> i64 {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Int(n) => n,
+            _ => fallback,
+        },
+        Option.None => fallback,
+    }
+}
+
+fn _tbl_f64(tbl: Map<str, Toml.Value>, key: str, fallback: f64) -> f64 {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Float(f) => f,
+            Toml.Value.Int(n) => if n <= 0 {
+                0.0
+            } else if n >= 1 {
+                1.0
+            } else {
+                fallback
+            },
+            _ => fallback,
+        },
+        Option.None => fallback,
+    }
+}
+
+fn _tbl_bool(tbl: Map<str, Toml.Value>, key: str, fallback: bool) -> bool {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Bool(b) => b,
+            _ => fallback,
+        },
+        Option.None => fallback,
+    }
+}
+
+fn _tbl_str_array(tbl: Map<str, Toml.Value>, key: str) -> [str] {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Array(xs) => {
+                var out: [str] = []
+                for x in xs {
+                    match x {
+                        Toml.Value.Str(s) => {
+                            out = push(out, s)
+                        },
+                        _ => {},
+                    }
+                }
+                out
+            },
+            Toml.Value.Str(s) => if Str.trim(s) != "" {
+                [s]
+            } else {
+                []
+            },
+            _ => [],
+        },
+        Option.None => [],
+    }
+}
+
+fn _tbl_i64_array(tbl: Map<str, Toml.Value>, key: str, fallback: [i64]) -> [i64] {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Array(xs) => {
+                var out: [i64] = []
+                for x in xs {
+                    match x {
+                        Toml.Value.Int(n) => {
+                            out = push(out, n)
+                        },
+                        _ => {},
+                    }
+                }
+                out
+            },
+            _ => fallback,
+        },
+        Option.None => fallback,
+    }
+}
+
+fn _parse_http_spec(tbl: Map<str, Toml.Value>, parent: Map<str, Toml.Value>, ctx: str) -> Result<HttpSpec, str> {
+    let method = Str.upper(Str.trim(_tbl_str(tbl, "method", "POST")))
+    let url = Str.trim(_tbl_str(tbl, "url", ""))
+    if url == "" {
+        return Result.Err("${ctx}: http.url is required")
+    }
+    var headers: [(str, str)] = []
+    match Map.get(tbl, "headers") {
+        Option.Some(hv) => match hv {
+            Toml.Value.Table(htbl) => {
+                for k in Array.sort_str(Map.keys(htbl)) {
+                    match Map.get(htbl, k) {
+                        Option.Some(val) => match val {
+                            Toml.Value.Str(s) => {
+                                headers = push(headers, (k, s))
+                            },
+                            _ => {},
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        Option.None => {},
+    }
+    // Allow forbid_status & expect_json either inside `http = {...}` or directly on the `[[pbt]]`/`[[fuzz]]` block.
+    let forbid = _tbl_i64_array(parent, "forbid_status", _tbl_i64_array(tbl, "forbid_status", [500, 502, 503, 504]))
+    let expect_json = _tbl_bool(parent, "expect_json", _tbl_bool(tbl, "expect_json", false))
+    return Result.Ok(HttpSpec {
+        method: if method == "" {
+            "POST"
+        } else {
+            method
+        },
+        url: url,
+        headers: headers,
+        forbid_status: forbid,
+        expect_json: expect_json,
+    })
+}
+
+fn _parse_transport(tbl: Map<str, Toml.Value>, ctx: str) -> Result<Transport, str> {
+    let worker = _tbl_str_array(tbl, "worker")
+    if len(worker) > 0 {
+        return Result.Ok(Transport.Worker(worker))
+    }
+    let cmd = _tbl_str_array(tbl, "cmd")
+    if len(cmd) > 0 {
+        return Result.Ok(Transport.Cmd(cmd))
+    }
+    match Map.get(tbl, "http") {
+        Option.Some(hv) => match hv {
+            Toml.Value.Table(htbl) => {
+                let hs = _parse_http_spec(htbl, tbl, ctx)?
+                return Result.Ok(Transport.Http(hs))
+            },
+            Toml.Value.Str(url) => {
+                let hs = HttpSpec {
+                    method: "POST",
+                    url: url,
+                    headers: [],
+                    forbid_status: _tbl_i64_array(tbl, "forbid_status", [500, 502, 503, 504]),
+                    expect_json: _tbl_bool(tbl, "expect_json", false),
+                }
+                return Result.Ok(Transport.Http(hs))
+            },
+            _ => return Result.Err("${ctx}: 'http' must be a table { method, url } or URL string"),
+        },
+        Option.None => {},
+    }
+    return Result.Err("${ctx}: must specify one of 'worker = [...]', 'cmd = [...]', or 'http = { ... }'")
+}
+
+fn _parse_worker_mode(raw: str, ctx: str) -> Result<WorkerMode, str> {
+    let low = Str.lower(Str.trim(raw))
+    if low == "" || low == "schema" {
+        return Result.Ok(WorkerMode.Schema)
+    }
+    if low == "tape" {
+        return Result.Ok(WorkerMode.Tape)
+    }
+    return Result.Err("${ctx}: unknown mode '${raw}' (expected 'schema' or 'tape')")
+}
+
+fn _parse_pbt_block(tbl: Map<str, Toml.Value>, defs: PbtDefaults, idx: i64) -> Result<PbtSpec, str> {
+    let name = _tbl_str(tbl, "name", "pbt-${idx + 1}")
+    let ctx = "[[pbt]] '${name}'"
+    let transport = _parse_transport(tbl, ctx)?
+    let mode = _parse_worker_mode(_tbl_str(tbl, "mode", "schema"), ctx)?
+    let target = _tbl_str(tbl, "target", name)
+    let input_expr = match Map.get(tbl, "input") {
+        Option.Some(iv) => pbt_gen.gen_from_toml(iv)?,
+        Option.None => pbt_gen.GenExpr.StrAscii((0, 64)),
+    }
+    let oracle = match transport {
+        Transport.Worker(_) => OracleKind.WorkerVerdict,
+        Transport.Http(_) => OracleKind.HttpCheck,
+        Transport.Cmd(_) => {
+            let raw_o = Str.lower(Str.trim(_tbl_str(tbl, "oracle", "no_crash")))
+            if raw_o == "no_crash" || raw_o == "nocrash" {
+                OracleKind.NoCrash
+            } else if raw_o == "exit_zero" || raw_o == "exit0" {
+                OracleKind.ExitZero
+            } else if raw_o == "idempotent" {
+                OracleKind.Idempotent
+            } else if raw_o == "roundtrip" {
+                let inv = _tbl_str_array(tbl, "inverse_cmd")
+                if len(inv) == 0 {
+                    return Result.Err("${ctx}: oracle = 'roundtrip' requires inverse_cmd = [...]")
+                }
+                OracleKind.Roundtrip(inv)
+            } else if raw_o == "differential" || raw_o == "diff" {
+                let ocmd = _tbl_str_array(tbl, "oracle_cmd")
+                if len(ocmd) == 0 {
+                    return Result.Err("${ctx}: oracle = 'differential' requires oracle_cmd = [...]")
+                }
+                OracleKind.Differential(ocmd)
+            } else {
+                return Result.Err("${ctx}: unknown oracle '${raw_o}' (expected no_crash, exit_zero, idempotent, roundtrip, differential)")
+            }
+        },
+    }
+    return Result.Ok(PbtSpec {
+        name: name,
+        files: _tbl_str(tbl, "files", "**"),
+        symbols: _tbl_str_array(tbl, "symbols"),
+        transport: transport,
+        target: target,
+        mode: mode,
+        oracle: oracle,
+        input: input_expr,
+        stdin_mode: Str.lower(Str.trim(_tbl_str(tbl, "stdin", "auto"))),
+        cases: _tbl_i64(tbl, "cases", defs.cases),
+        seed: _tbl_i64(tbl, "seed", defs.seed),
+        max_shrinks: _tbl_i64(tbl, "max_shrinks", defs.max_shrinks),
+        timeout_ms: _tbl_i64(tbl, "timeout_ms", defs.timeout_ms),
+        dict: _tbl_str_array(tbl, "dict"),
+    })
+}
+
+fn _parse_mbt_block(tbl: Map<str, Toml.Value>, defs: PbtDefaults, idx: i64) -> Result<MbtSpec, str> {
+    let name = _tbl_str(tbl, "name", "mbt-${idx + 1}")
+    let ctx = "[[mbt]] '${name}'"
+    let worker = _tbl_str_array(tbl, "worker")
+    if len(worker) == 0 {
+        return Result.Err("${ctx}: 'worker = [...]' is required for [[mbt]]")
+    }
+    let mode = _parse_worker_mode(_tbl_str(tbl, "mode", "schema"), ctx)?
+    let target = _tbl_str(tbl, "target", name)
+    var actions: [MbtActionSpec] = []
+    match Map.get(tbl, "actions") {
+        Option.Some(av) => match av {
+            Toml.Value.Table(atbl) => {
+                for aname in Array.sort_str(Map.keys(atbl)) {
+                    match Map.get(atbl, aname) {
+                        Option.Some(spec_v) => match spec_v {
+                            Toml.Value.Table(stbl) => {
+                                let w = _tbl_i64(stbl, "weight", 1)
+                                let args_expr = match Map.get(stbl, "args") {
+                                    Option.Some(arg_v) => pbt_gen.gen_from_toml(arg_v)?,
+                                    Option.None => pbt_gen.GenExpr.Obj([]),
+                                }
+                                actions = push(actions, MbtActionSpec {
+                                    name: aname,
+                                    weight: if w > 0 {
+                                        w
+                                    } else {
+                                        1
+                                    },
+                                    args: args_expr,
+                                })
+                            },
+                            Toml.Value.Str(expr_s) => {
+                                let args_expr = pbt_gen.parse_gen_expr(expr_s)?
+                                actions = push(actions, MbtActionSpec {
+                                    name: aname,
+                                    weight: 1,
+                                    args: args_expr,
+                                })
+                            },
+                            _ => return Result.Err("${ctx}: action '${aname}' must be a table { weight, args }"),
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            _ => return Result.Err("${ctx}: [mbt.actions] must be a table"),
+        },
+        Option.None => {},
+    }
+    match mode {
+        WorkerMode.Schema => {
+            if len(actions) == 0 {
+                return Result.Err("${ctx}: schema mode requires at least one entry in [mbt.actions]")
+            }
+        },
+        WorkerMode.Tape => {},
+    }
+    return Result.Ok(MbtSpec {
+        name: name,
+        files: _tbl_str(tbl, "files", "**"),
+        symbols: _tbl_str_array(tbl, "symbols"),
+        worker: worker,
+        target: target,
+        mode: mode,
+        actions: actions,
+        check_snapshot: _tbl_bool(tbl, "check_snapshot", false),
+        cases: _tbl_i64(tbl, "cases", defs.cases),
+        seed: _tbl_i64(tbl, "seed", defs.seed),
+        max_shrinks: _tbl_i64(tbl, "max_shrinks", defs.max_shrinks),
+        max_steps: _tbl_i64(tbl, "max_steps", defs.max_steps),
+        timeout_ms: _tbl_i64(tbl, "timeout_ms", defs.timeout_ms),
+    })
+}
+
+fn _parse_fuzz_block(tbl: Map<str, Toml.Value>, defs: PbtDefaults, idx: i64) -> Result<FuzzSpec, str> {
+    let name = _tbl_str(tbl, "name", "fuzz-${idx + 1}")
+    let ctx = "[[fuzz]] '${name}'"
+    let transport = _parse_transport(tbl, ctx)?
+    let target = _tbl_str(tbl, "target", name)
+    var raw_mode = false
+    var tape_mode = false
+    var input_expr = pbt_gen.GenExpr.Bytes((0, 512))
+    match Map.get(tbl, "input") {
+        Option.Some(iv) => match iv {
+            Toml.Value.Str(s) => {
+                let low = Str.lower(Str.trim(s))
+                if low == "tape" {
+                    tape_mode = true
+                } else {
+                    let ge = pbt_gen.parse_gen_expr(s)?
+                    input_expr = ge
+                    raw_mode = match ge {
+                        pbt_gen.GenExpr.Bytes(_) => true,
+                        pbt_gen.GenExpr.StrAscii(_) => true,
+                        pbt_gen.GenExpr.StrLower(_) => true,
+                        pbt_gen.GenExpr.StrUtf8(_) => true,
+                        _ => false,
+                    }
+                }
+            },
+            _ => {
+                input_expr = pbt_gen.gen_from_toml(iv)?
+                raw_mode = false
+            },
+        },
+        Option.None => {
+            raw_mode = true
+        },
+    }
+    return Result.Ok(FuzzSpec {
+        name: name,
+        files: _tbl_str(tbl, "files", "**"),
+        symbols: _tbl_str_array(tbl, "symbols"),
+        transport: transport,
+        target: target,
+        input: input_expr,
+        raw_mode: raw_mode,
+        tape_mode: tape_mode,
+        corrupt_rate: _tbl_f64(tbl, "corrupt_rate", 0.0),
+        duration_s: _tbl_i64(tbl, "duration_s", 15),
+        max_runs: _tbl_i64(tbl, "max_runs", 0),
+        timeout_ms: _tbl_i64(tbl, "timeout_ms", defs.timeout_ms),
+        dict: _tbl_str_array(tbl, "dict"),
+        seed_dir: _tbl_str(tbl, "seed_dir", ""),
+        coverage: Str.lower(Str.trim(_tbl_str(tbl, "coverage", "auto"))),
+        shrink_crashes: _tbl_bool(tbl, "shrink_crashes", true),
+    })
+}
+
+fn _parse_defaults(doc: Map<str, Toml.Value>) -> PbtDefaults {
+    var d = default_pbt_defaults()
+    match Map.get(doc, "pbt_config") {
+        Option.Some(v) => match v {
+            Toml.Value.Table(t) => {
+                d = PbtDefaults {
+                    cases: _tbl_i64(t, "cases", d.cases),
+                    seed: _tbl_i64(t, "seed", d.seed),
+                    max_shrinks: _tbl_i64(t, "max_shrinks", d.max_shrinks),
+                    max_steps: _tbl_i64(t, "max_steps", d.max_steps),
+                    timeout_ms: _tbl_i64(t, "timeout_ms", d.timeout_ms),
+                    corpus_dir: _tbl_str(t, "corpus_dir", d.corpus_dir),
+                }
+            },
+            _ => {},
+        },
+        Option.None => {},
+    }
+    match Map.get(doc, "defaults") {
+        Option.Some(v) => match v {
+            Toml.Value.Table(t) => {
+                d = PbtDefaults {
+                    cases: _tbl_i64(t, "cases", d.cases),
+                    seed: _tbl_i64(t, "seed", d.seed),
+                    max_shrinks: _tbl_i64(t, "max_shrinks", d.max_shrinks),
+                    max_steps: _tbl_i64(t, "max_steps", d.max_steps),
+                    timeout_ms: _tbl_i64(t, "timeout_ms", d.timeout_ms),
+                    corpus_dir: _tbl_str(t, "corpus_dir", d.corpus_dir),
+                }
+            },
+            _ => {},
+        },
+        Option.None => {},
+    }
+    return d
+}
+
+// Parse [defaults]/[pbt_config], [[pbt]], [[mbt]], and [[fuzz]] sections from dew.toml.
+// Coexists cleanly with [[rule]] sections in the same dew.toml file.
+pub fn parse_dew_test_suite(raw: str) -> Result<DewTestSuite, str> {
+    let trimmed = Str.trim(raw)
+    if trimmed == "" {
+        return Result.Ok(empty_suite())
+    }
+    let doc = Toml.parse(raw)?
+    let defs = _parse_defaults(doc)
+    var pbts: [PbtSpec] = []
+    match Map.get(doc, "pbt") {
+        Option.Some(v) => match v {
+            Toml.Value.Array(arr) => {
+                var idx = 0
+                for item in arr {
+                    match item {
+                        Toml.Value.Table(tbl) => {
+                            let sp = _parse_pbt_block(tbl, defs, idx)?
+                            pbts = push(pbts, sp)
+                            idx += 1
+                        },
+                        _ => return Result.Err("each [[pbt]] entry must be a table"),
+                    }
+                }
+            },
+            Toml.Value.Table(_) => {},
+            // Ignore if user wrote `[pbt]` as a table of defaults!
+            _ => {},
+        },
+        Option.None => {},
+    }
+    var mbts: [MbtSpec] = []
+    match Map.get(doc, "mbt") {
+        Option.Some(v) => match v {
+            Toml.Value.Array(arr) => {
+                var idx = 0
+                for item in arr {
+                    match item {
+                        Toml.Value.Table(tbl) => {
+                            let sp = _parse_mbt_block(tbl, defs, idx)?
+                            mbts = push(mbts, sp)
+                            idx += 1
+                        },
+                        _ => return Result.Err("each [[mbt]] entry must be a table"),
+                    }
+                }
+            },
+            _ => {},
+        },
+        Option.None => {},
+    }
+    var fuzzes: [FuzzSpec] = []
+    match Map.get(doc, "fuzz") {
+        Option.Some(v) => match v {
+            Toml.Value.Array(arr) => {
+                var idx = 0
+                for item in arr {
+                    match item {
+                        Toml.Value.Table(tbl) => {
+                            let sp = _parse_fuzz_block(tbl, defs, idx)?
+                            fuzzes = push(fuzzes, sp)
+                            idx += 1
+                        },
+                        _ => return Result.Err("each [[fuzz]] entry must be a table"),
+                    }
+                }
+            },
+            _ => {},
+        },
+        Option.None => {},
+    }
+    return Result.Ok(DewTestSuite {
+        defaults: defs,
+        pbts: pbts,
+        mbts: mbts,
+        fuzzes: fuzzes,
+    })
+}
+
+pub fn example_pbt_toml_section() -> str {
+    let lines = ["# -----------------------------------------------------------------------------", "# LANGUAGE-AGNOSTIC PBT, MBT & FUZZING (`dew pbt`, `dew mbt`, `dew fuzz`)", "#", "# Uncomment and adapt any block below for your language (Python, JS/TS, Go,", "# Rust, C, Zig, CLI binaries, or HTTP servers). Or run:", "#   dew pbt init src/file.py::my_func", "#   dew mbt init src/store.py::KVStore", "# -----------------------------------------------------------------------------", "", "# [defaults]", "# cases = 100", "# max_shrinks = 120", "# max_steps = 25", "# timeout_ms = 2000", "", "# # Tier 0 PBT: zero-code CLI idempotence check (f(f(x)) == f(x))", "# [[pbt]]", "# name = \"formatter-idempotent\"", "# files = \"src/fmt/**\"", "# cmd = [\"./bin/myfmt\"]", "# input = \"str_utf8(0..256)\"", "# oracle = \"idempotent\" # no_crash | exit_zero | idempotent | roundtrip | differential", "# cases = 100", "", "# # Tier 1 PBT: persistent NDJSON worker testing internal functions in any language", "# [[pbt]]", "# name = \"pricing-invariants\"", "# files = \"src/pricing/**\"", "# worker = [\"python3\", \"tests/dew_worker.py\"]", "# target = \"cart_total\"", "# mode = \"schema\" # schema (Dew generates JSON) | tape (worker draws from Dew tape)", "# [pbt.input]", "# items = \"array({ sku = str_lower(3..8), qty = int(0..50), cents = int(0..10000) }, 0..12)\"", "# coupon = \"option(one_of(['SAVE10', 'HALF', 'BAD']))\"", "", "# # Stateful MBT: Dew generates & shrinks action sequences against a reference model", "# [[mbt]]", "# name = \"kv-store-mbt\"", "# files = \"src/store/**\"", "# worker = [\"python3\", \"tests/dew_worker.py\"]", "# target = \"kv_store\"", "# max_steps = 30", "# check_snapshot = true", "# [mbt.actions]", "# put    = { weight = 4, args = { k = \"one_of(['a','b','c'])\", v = \"str_ascii(0..10)\" } }", "# get    = { weight = 3, args = { k = \"one_of(['a','b','c'])\" } }", "# delete = { weight = 2, args = { k = \"one_of(['a','b','c'])\" } }", "# clear  = { weight = 1 }", "", "# # Schema-guided HTTP or Worker Fuzzing (guaranteed valid JSON + optional corrupt_rate)", "# [[fuzz]]", "# name = \"search-api-fuzz\"", "# http = { method = \"POST\", url = \"http://127.0.0.1:8080/api/search\" }", "# forbid_status = [500, 502, 503]", "# corrupt_rate = 0.05", "# duration_s = 30", "# dict = [\"'\", \"\\\"\", \"../\", \"SELECT\"]", "# [fuzz.input]", "# q = \"str_utf8(0..128)\"", "# limit = \"int(-100..10000)\""]
+    return Str.join(lines, "\n") + "\n"
+}
+
+// ==================== INLINE PURE TESTS ====================
+expect {
+    let raw = "[defaults]\ncases = 50\nmax_steps = 15\n\n[[rule]]\nname = \"core-no-fs\"\nforbid_import = \"fs\"\n\n[[pbt]]\nname = \"fmt-idem\"\ncmd = [\"cat\"]\ninput = \"str_ascii(0..32)\"\noracle = \"idempotent\"\n\n[[pbt]]\nname = \"api-check\"\nhttp = { method = \"POST\", url = \"http://127.0.0.1:8080/api\" }\nforbid_status = [500]\n[pbt.input]\nq = \"str_lower(1..8)\"\nlimit = \"int(0..100)\"\n\n[[mbt]]\nname = \"kv\"\nworker = [\"python3\", \"tests/kv.py\"]\ncheck_snapshot = true\n[mbt.actions]\nput = { weight = 3, args = { k = \"str_lower(1..4)\", v = \"int(0..10)\" } }\nclear = { weight = 1 }\n\n[[fuzz]]\nname = \"fz\"\nworker = [\"./fuzz\"]\nduration_s = 10\ncorrupt_rate = 0.1\n[fuzz.input]\nx = \"int(-5..5)\"\n"
+    match parse_dew_test_suite(raw) {
+        Result.Ok(s) => len(s.pbts) == 2 && s.pbts[0].cases == 50 && len(s.mbts) == 1 && len(s.mbts[0].actions) == 2 && s.mbts[0].max_steps == 15 && s.mbts[0].check_snapshot && len(s.fuzzes) == 1 && !s.fuzzes[0].raw_mode && s.fuzzes[0].duration_s == 10,
+        Result.Err(_) => false,
+    }
+}

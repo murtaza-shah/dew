@@ -5,350 +5,428 @@ import std.Str
 
 // Flat AST node extracted by dew-ts (1-based lines, 0-based cols).
 pub struct AstNode {
-	local_id: i64,
-	parent_id: i64,
-	kind: str,
-	name: str,
-	start_line: i64,
-	start_col: i64,
-	end_line: i64,
-	end_col: i64,
-	is_decl: i64,
-	is_ref: i64,
-	sig_hash: str,
-	body_hash: str,
-	doc: str,
-	doc_start_line: i64,
+    local_id: i64,
+    parent_id: i64,
+    kind: str,
+    name: str,
+    start_line: i64,
+    start_col: i64,
+    end_line: i64,
+    end_col: i64,
+    is_decl: i64,
+    is_ref: i64,
+    sig_hash: str,
+    body_hash: str,
+    doc: str,
+    doc_start_line: i64,
 }
 
 // Derived call or import edge from an enclosing declaration (or file top-level when src_local_id == 0).
 pub struct DerivedEdge {
-	src_local_id: i64,
-	src_name: str,
-	dst_name: str,
-	dst_raw: str,
-	kind: str,
-	line: i64,
-	col: i64,
+    src_local_id: i64,
+    src_name: str,
+    dst_name: str,
+    dst_raw: str,
+    kind: str,
+    line: i64,
+    col: i64,
 }
 
 // Lightweight cross-file call edge used for pure transitive impact analysis.
 pub struct CallEdgeRef {
-	caller: str,
-	caller_path: str,
-	callee: str,
-	line: i64,
-	dst_raw: str,
+    caller: str,
+    caller_path: str,
+    callee: str,
+    line: i64,
+    dst_raw: str,
 }
 
 // Single transitive caller reached by `impact` BFS.
 pub struct ImpactHit {
-	caller: str,
-	caller_path: str,
-	via: str,
-	depth: i64,
-	line: i64,
+    caller: str,
+    caller_path: str,
+    via: str,
+    depth: i64,
+    line: i64,
 }
 
 // Lightweight declaration summary for pure duplicate & dead-code checks.
 pub struct DeclDigest {
-	path: str,
-	kind: str,
-	name: str,
-	start_line: i64,
-	end_line: i64,
-	body_hash: str,
+    path: str,
+    kind: str,
+    name: str,
+    start_line: i64,
+    end_line: i64,
+    body_hash: str,
 }
 
 pub fn is_call_node_kind(kind: str) -> bool {
-	return kind == "call_expression" || kind == "function_call" || kind == "method_invocation" || kind == "call"
+    return kind == "call_expression" || kind == "function_call" || kind == "method_invocation" || kind == "call"
 }
 
 pub fn is_import_node_kind(kind: str) -> bool {
-	return kind == "import_statement" || kind == "import_from_statement" || kind == "import_declaration" || kind == "import_spec" || kind == "preproc_include" || kind == "use_declaration"
+    return kind == "import_statement" || kind == "import_from_statement" || kind == "import_declaration" || kind == "import_spec" || kind == "preproc_include" || kind == "use_declaration"
 }
 
 // Is `kind` a container declaration that can own call edges (exclude tiny params/fields)?
 pub fn is_enclosing_decl_kind(kind: str) -> bool {
-	if Str.contains(kind, "parameter") || Str.contains(kind, "field_declaration") {
-		return false
-	}
-	return Str.contains(kind, "function") || Str.contains(kind, "method") || Str.contains(kind, "class") || Str.contains(kind, "struct") || Str.contains(kind, "impl") || Str.contains(kind, "trait") || Str.contains(kind, "interface") || Str.contains(kind, "module") || kind == "list_lit"
+    if Str.contains(kind, "parameter") || Str.contains(kind, "field_declaration") {
+        return false
+    }
+    return Str.contains(kind, "function") || Str.contains(kind, "method") || Str.contains(kind, "class") || Str.contains(kind, "struct") || Str.contains(kind, "impl") || Str.contains(kind, "trait") || Str.contains(kind, "interface") || Str.contains(kind, "module") || kind == "list_lit"
 }
 
 // Extract the unqualified callee identifier from a raw call expression like "Fs.read_file", "std::sort", or "obj->run".
 pub fn extract_short_callee(raw: str) -> str {
-	let s = Str.trim(raw)
-	let n = len(s)
-	if n == 0 {
-		return ""
-	}
-	var last_sep = -1
-	var i = 0
-	while i < n {
-		let b = Str.byte_at(s, i)
-		// '.', ':', '>', '/'
-		if b == 46 || b == 58 || b == 62 || b == 47 {
-			last_sep = i
-		}
-		i += 1
-	}
-	let tail = if last_sep >= 0 && last_sep + 1 < n {
-		Str.substr(s, last_sep + 1, n - last_sep - 1)
-	} else {
-		s
-	}
-	// Strip trailing call parens or generic args if present
-	let paren = Str.find(tail, "(")
-	if paren > 0 {
-		return Str.trim(Str.substr(tail, 0, paren))
-	}
-	let lt = Str.find(tail, "<")
-	if lt > 0 {
-		return Str.trim(Str.substr(tail, 0, lt))
-	}
-	return Str.trim(tail)
+    let s = Str.trim(raw)
+    let n = len(s)
+    if n == 0 {
+        return ""
+    }
+    var last_sep = -1
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(s, i)
+        // '.', ':', '>', '/'
+        if b == 46 || b == 58 || b == 62 || b == 47 {
+            last_sep = i
+        }
+        i += 1
+    }
+    let tail = if last_sep >= 0 && last_sep + 1 < n {
+        Str.substr(s, last_sep + 1, n - last_sep - 1)
+    } else {
+        s
+    }
+    // Strip trailing call parens or generic args if present
+    let paren = Str.find(tail, "(")
+    if paren > 0 {
+        return Str.trim(Str.substr(tail, 0, paren))
+    }
+    let lt = Str.find(tail, "<")
+    if lt > 0 {
+        return Str.trim(Str.substr(tail, 0, lt))
+    }
+    return Str.trim(tail)
 }
 
 // Derive call & import edges from a single file's flat Tree-sitter node list.
 // Walks parent_id links to attach each call/import to its innermost enclosing declaration (or 0 if top-level).
 pub fn derive_edges(nodes: [AstNode]) -> [DerivedEdge] {
-	var parent_of: Map<i64, i64> = Map.new()
-	var decl_name_of: Map<i64, str> = Map.new()
-	for n in nodes {
-		if n.local_id > 0 {
-			parent_of = Map.set(parent_of, n.local_id, n.parent_id)
-			if n.is_decl == 1 && n.name != "" && is_enclosing_decl_kind(n.kind) {
-				decl_name_of = Map.set(decl_name_of, n.local_id, n.name)
-			}
-		}
-	}
-
-	var out: [DerivedEdge] = []
-	for n in nodes {
-		if n.name == "" {
-			continue
-		}
-		let is_call = is_call_node_kind(n.kind)
-		let is_imp = is_import_node_kind(n.kind)
-		if !is_call && !is_imp {
-			continue
-		}
-
-		// Walk ancestors to find innermost enclosing declaration
-		var src_id = 0
-		var src_nm = ""
-		var cur = n.parent_id
-		var hops = 0
-		while cur > 0 && hops < 128 {
-			match Map.get(decl_name_of, cur) {
-				Option.Some(dn) => {
-					src_id = cur
-					src_nm = dn
-					break
-				},
-				Option.None => {},
-			}
-			cur = Map.get_or(parent_of, cur, 0)
-			hops += 1
-		}
-
-		if is_call {
-			let short_dst = extract_short_callee(n.name)
-			if short_dst != "" {
-				out = push(out, DerivedEdge {
-					src_local_id: src_id,
-					src_name: src_nm,
-					dst_name: short_dst,
-					dst_raw: n.name,
-					kind: "calls",
-					line: n.start_line,
-					col: n.start_col,
-				})
-			}
-		} else {
-			out = push(out, DerivedEdge {
-				src_local_id: src_id,
-				src_name: src_nm,
-				dst_name: n.name,
-				dst_raw: n.name,
-				kind: "imports",
-				line: n.start_line,
-				col: n.start_col,
-			})
-		}
-	}
-	return out
+    var parent_of: Map<i64, i64> = Map.new()
+    var decl_name_of: Map<i64, str> = Map.new()
+    for n in nodes {
+        if n.local_id > 0 {
+            parent_of = Map.set(parent_of, n.local_id, n.parent_id)
+            if n.is_decl == 1 && n.name != "" && is_enclosing_decl_kind(n.kind) {
+                decl_name_of = Map.set(decl_name_of, n.local_id, n.name)
+            }
+        }
+    }
+    var out: [DerivedEdge] = []
+    for n in nodes {
+        if n.name == "" {
+            continue
+        }
+        let is_call = is_call_node_kind(n.kind)
+        let is_imp = is_import_node_kind(n.kind)
+        if !is_call && !is_imp {
+            continue
+        }
+        // Walk ancestors to find innermost enclosing declaration
+        var src_id = 0
+        var src_nm = ""
+        var cur = n.parent_id
+        var hops = 0
+        while cur > 0 && hops < 128 {
+            match Map.get(decl_name_of, cur) {
+                Option.Some(dn) => {
+                    src_id = cur
+                    src_nm = dn
+                    break
+                },
+                Option.None => {},
+            }
+            cur = Map.get_or(parent_of, cur, 0)
+            hops += 1
+        }
+        if is_call {
+            let short_dst = extract_short_callee(n.name)
+            if short_dst != "" {
+                out = push(out, DerivedEdge {
+                    src_local_id: src_id,
+                    src_name: src_nm,
+                    dst_name: short_dst,
+                    dst_raw: n.name,
+                    kind: "calls",
+                    line: n.start_line,
+                    col: n.start_col,
+                })
+            }
+        } else {
+            out = push(out, DerivedEdge {
+                src_local_id: src_id,
+                src_name: src_nm,
+                dst_name: n.name,
+                dst_raw: n.name,
+                kind: "imports",
+                line: n.start_line,
+                col: n.start_col,
+            })
+        }
+    }
+    return out
 }
 
 fn _cmp_str(a: str, b: str) -> i64 {
-	let na = len(a)
-	let nb = len(b)
-	let lim = if na < nb { na } else { nb }
-	var i = 0
-	while i < lim {
-		let ba = Str.byte_at(a, i)
-		let bb = Str.byte_at(b, i)
-		if ba < bb {
-			return -1
-		}
-		if ba > bb {
-			return 1
-		}
-		i += 1
-	}
-	return if na < nb { -1 } else if na > nb { 1 } else { 0 }
+    let na = len(a)
+    let nb = len(b)
+    let lim = if na < nb {
+        na
+    } else {
+        nb
+    }
+    var i = 0
+    while i < lim {
+        let ba = Str.byte_at(a, i)
+        let bb = Str.byte_at(b, i)
+        if ba < bb {
+            return -1
+        }
+        if ba > bb {
+            return 1
+        }
+        i += 1
+    }
+    return if na < nb {
+        -1
+    } else if na > nb {
+        1
+    } else {
+        0
+    }
 }
 
 // Pure cycle-safe BFS computing transitive callers of `target` up to `max_depth`.
 // Deduplicates by (caller_path, caller), never includes self-loops back to `target`, and always terminates.
 pub fn compute_impact(edges: [CallEdgeRef], target: str, max_depth: i64) -> [ImpactHit] {
-	var out: [ImpactHit] = []
-	if target == "" || max_depth <= 0 {
-		return out
-	}
-
-	// Build adjacency map: callee -> [CallEdgeRef]
-	var by_callee: Map<str, [CallEdgeRef]> = Map.new()
-	for e in edges {
-		if e.callee == "" || e.caller == "" {
-			continue
-		}
-		let cur = match Map.get(by_callee, e.callee) {
-			Option.Some(arr) => arr,
-			Option.None => [],
-		}
-		by_callee = Map.set(by_callee, e.callee, push(cur, e))
-	}
-
-	var visited_names: Set<str> = Set.new()
-	visited_names = Set.add(visited_names, target)
-	var visited_keys: Set<str> = Set.new()
-
-	var frontier: [(str, i64)] = [(target, 0)]
-	var head = 0
-	while head < len(frontier) {
-		let cur_pair = frontier[head]
-		head += 1
-		let cur_sym = cur_pair.0
-		let cur_depth = cur_pair.1
-		if cur_depth >= max_depth {
-			continue
-		}
-		let inc = match Map.get(by_callee, cur_sym) {
-			Option.Some(arr) => arr,
-			Option.None => [],
-		}
-		for e in inc {
-			if e.caller == target {
-				continue
-			}
-			let key = "${e.caller_path}::${e.caller}"
-			if !Set.has(visited_keys, key) {
-				visited_keys = Set.add(visited_keys, key)
-				out = push(out, ImpactHit {
-					caller: e.caller,
-					caller_path: e.caller_path,
-					via: cur_sym,
-					depth: cur_depth + 1,
-					line: e.line,
-				})
-			}
-			if !Set.has(visited_names, e.caller) {
-				visited_names = Set.add(visited_names, e.caller)
-				frontier = push(frontier, (e.caller, cur_depth + 1))
-			}
-		}
-	}
-
-	return Array.sort_by(out, |a, b| {
-		if a.depth < b.depth {
-			-1
-		} else if a.depth > b.depth {
-			1
-		} else {
-			let cp = _cmp_str(a.caller_path, b.caller_path)
-			if cp != 0 {
-				cp
-			} else if a.line < b.line {
-				-1
-			} else if a.line > b.line {
-				1
-			} else {
-				_cmp_str(a.caller, b.caller)
-			}
-		}
-	})
+    var out: [ImpactHit] = []
+    if target == "" || max_depth <= 0 {
+        return out
+    }
+    // Build adjacency map: callee -> [CallEdgeRef]
+    var by_callee: Map<str, [CallEdgeRef]> = Map.new()
+    for e in edges {
+        if e.callee == "" || e.caller == "" {
+            continue
+        }
+        let cur = match Map.get(by_callee, e.callee) {
+            Option.Some(arr) => arr,
+            Option.None => [],
+        }
+        by_callee = Map.set(by_callee, e.callee, push(cur, e))
+    }
+    var visited_names: Set<str> = Set.new()
+    visited_names = Set.add(visited_names, target)
+    var visited_keys: Set<str> = Set.new()
+    var frontier: [(str, i64)] = [(target, 0)]
+    var head = 0
+    while head < len(frontier) {
+        let cur_pair = frontier[head]
+        head += 1
+        let cur_sym = cur_pair.0
+        let cur_depth = cur_pair.1
+        if cur_depth >= max_depth {
+            continue
+        }
+        let inc = match Map.get(by_callee, cur_sym) {
+            Option.Some(arr) => arr,
+            Option.None => [],
+        }
+        for e in inc {
+            if e.caller == target {
+                continue
+            }
+            let key = "${e.caller_path}::${e.caller}"
+            if !Set.has(visited_keys, key) {
+                visited_keys = Set.add(visited_keys, key)
+                out = push(out, ImpactHit {
+                    caller: e.caller,
+                    caller_path: e.caller_path,
+                    via: cur_sym,
+                    depth: cur_depth + 1,
+                    line: e.line,
+                })
+            }
+            if !Set.has(visited_names, e.caller) {
+                visited_names = Set.add(visited_names, e.caller)
+                frontier = push(frontier, (e.caller, cur_depth + 1))
+            }
+        }
+    }
+    return Array.sort_by(out, |a, b| {
+        if a.depth < b.depth {
+            -1
+        } else if a.depth > b.depth {
+            1
+        } else {
+            let cp = _cmp_str(a.caller_path, b.caller_path)
+            if cp != 0 {
+                cp
+            } else if a.line < b.line {
+                -1
+            } else if a.line > b.line {
+                1
+            } else {
+                _cmp_str(a.caller, b.caller)
+            }
+        }
+    })
 }
 
 // Group declarations sharing an identical non-empty body_hash with count >= 2.
 pub fn find_duplicate_groups(decls: [DeclDigest]) -> [(str, [DeclDigest])] {
-	var groups: Map<str, [DeclDigest]> = Map.new()
-	for d in decls {
-		if d.body_hash == "" {
-			continue
-		}
-		let cur = match Map.get(groups, d.body_hash) {
-			Option.Some(arr) => arr,
-			Option.None => [],
-		}
-		groups = Map.set(groups, d.body_hash, push(cur, d))
-	}
-	var out: [(str, [DeclDigest])] = []
-	for kv in Map.entries(groups) {
-		if len(kv.1) >= 2 {
-			out = push(out, kv)
-		}
-	}
-	return Array.sort_by(out, |a, b| if len(a.1) > len(b.1) { -1 } else if len(a.1) < len(b.1) { 1 } else { _cmp_str(a.0, b.0) })
+    var groups: Map<str, [DeclDigest]> = Map.new()
+    for d in decls {
+        if d.body_hash == "" {
+            continue
+        }
+        let cur = match Map.get(groups, d.body_hash) {
+            Option.Some(arr) => arr,
+            Option.None => [],
+        }
+        groups = Map.set(groups, d.body_hash, push(cur, d))
+    }
+    var out: [(str, [DeclDigest])] = []
+    for kv in Map.entries(groups) {
+        if len(kv.1) >= 2 {
+            out = push(out, kv)
+        }
+    }
+    return Array.sort_by(out, |a, b| if len(a.1) > len(b.1) {
+        -1
+    } else if len(a.1) < len(b.1) {
+        1
+    } else {
+        _cmp_str(a.0, b.0)
+    })
 }
 
 // Find declarations with zero references outside their own (path, start_line..end_line) span.
 pub fn find_unreferenced_decls(decls: [DeclDigest], refs: [(str, str, i64)]) -> [DeclDigest] {
-	var out: [DeclDigest] = []
-	for d in decls {
-		if d.name == "" || d.name == "main" {
-			continue
-		}
-		var used = false
-		for r in refs {
-			if r.1 == d.name {
-				let inside_self = r.0 == d.path && r.2 >= d.start_line && r.2 <= d.end_line
-				if !inside_self {
-					used = true
-					break
-				}
-			}
-		}
-		if !used {
-			out = push(out, d)
-		}
-	}
-	return out
+    var out: [DeclDigest] = []
+    for d in decls {
+        if d.name == "" || d.name == "main" {
+            continue
+        }
+        var used = false
+        for r in refs {
+            if r.1 == d.name {
+                let inside_self = r.0 == d.path && r.2 >= d.start_line && r.2 <= d.end_line
+                if !inside_self {
+                    used = true
+                    break
+                }
+            }
+        }
+        if !used {
+            out = push(out, d)
+        }
+    }
+    return out
 }
 
 expect {
-	extract_short_callee("Fs.read_file") == "read_file" && extract_short_callee("std::vector::push_back") == "push_back" && extract_short_callee("obj->run") == "run" && extract_short_callee("plain") == "plain"
+    extract_short_callee("Fs.read_file") == "read_file" && extract_short_callee("std::vector::push_back") == "push_back" && extract_short_callee("obj->run") == "run" && extract_short_callee("plain") == "plain"
 }
 
 expect {
-	let nodes = [
-		AstNode { local_id: 1, parent_id: 0, kind: "translation_unit", name: "", start_line: 1, start_col: 0, end_line: 10, end_col: 0, is_decl: 0, is_ref: 0, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0 },
-		AstNode { local_id: 2, parent_id: 1, kind: "function_definition", name: "outer", start_line: 2, start_col: 0, end_line: 8, end_col: 1, is_decl: 1, is_ref: 0, sig_hash: "s1", body_hash: "b1", doc: "", doc_start_line: 0 },
-		AstNode { local_id: 3, parent_id: 2, kind: "compound_statement", name: "", start_line: 2, start_col: 12, end_line: 8, end_col: 1, is_decl: 0, is_ref: 0, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0 },
-		AstNode { local_id: 4, parent_id: 3, kind: "call_expression", name: "math.dot", start_line: 4, start_col: 4, end_line: 4, end_col: 16, is_decl: 0, is_ref: 1, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0 },
-	]
-	let es = derive_edges(nodes)
-	len(es) == 1 && es[0].src_name == "outer" && es[0].dst_name == "dot" && es[0].dst_raw == "math.dot"
+    let nodes = [AstNode {
+        local_id: 1,
+        parent_id: 0,
+        kind: "translation_unit",
+        name: "",
+        start_line: 1,
+        start_col: 0,
+        end_line: 10,
+        end_col: 0,
+        is_decl: 0,
+        is_ref: 0,
+        sig_hash: "",
+        body_hash: "",
+        doc: "",
+        doc_start_line: 0,
+    }, AstNode {
+        local_id: 2,
+        parent_id: 1,
+        kind: "function_definition",
+        name: "outer",
+        start_line: 2,
+        start_col: 0,
+        end_line: 8,
+        end_col: 1,
+        is_decl: 1,
+        is_ref: 0,
+        sig_hash: "s1",
+        body_hash: "b1",
+        doc: "",
+        doc_start_line: 0,
+    }, AstNode {
+        local_id: 3,
+        parent_id: 2,
+        kind: "compound_statement",
+        name: "",
+        start_line: 2,
+        start_col: 12,
+        end_line: 8,
+        end_col: 1,
+        is_decl: 0,
+        is_ref: 0,
+        sig_hash: "",
+        body_hash: "",
+        doc: "",
+        doc_start_line: 0,
+    }, AstNode {
+        local_id: 4,
+        parent_id: 3,
+        kind: "call_expression",
+        name: "math.dot",
+        start_line: 4,
+        start_col: 4,
+        end_line: 4,
+        end_col: 16,
+        is_decl: 0,
+        is_ref: 1,
+        sig_hash: "",
+        body_hash: "",
+        doc: "",
+        doc_start_line: 0,
+    }]
+    let es = derive_edges(nodes)
+    len(es) == 1 && es[0].src_name == "outer" && es[0].dst_name == "dot" && es[0].dst_raw == "math.dot"
 }
 
 expect {
-	// Cycle A -> B -> C -> A; impact(A) must terminate and reach B (depth 1) and C (depth 2)
-	let es = [
-		CallEdgeRef { caller: "B", caller_path: "b.c", callee: "A", line: 10, dst_raw: "A" },
-		CallEdgeRef { caller: "C", caller_path: "c.c", callee: "B", line: 20, dst_raw: "B" },
-		CallEdgeRef { caller: "A", caller_path: "a.c", callee: "C", line: 30, dst_raw: "C" },
-	]
-	let hits = compute_impact(es, "A", 8)
-	len(hits) == 2 && hits[0].caller == "B" && hits[0].depth == 1 && hits[1].caller == "C" && hits[1].depth == 2
+    // Cycle A -> B -> C -> A; impact(A) must terminate and reach B (depth 1) and C (depth 2)
+    let es = [CallEdgeRef {
+        caller: "B",
+        caller_path: "b.c",
+        callee: "A",
+        line: 10,
+        dst_raw: "A",
+    }, CallEdgeRef {
+        caller: "C",
+        caller_path: "c.c",
+        callee: "B",
+        line: 20,
+        dst_raw: "B",
+    }, CallEdgeRef {
+        caller: "A",
+        caller_path: "a.c",
+        callee: "C",
+        line: 30,
+        dst_raw: "C",
+    }]
+    let hits = compute_impact(es, "A", 8)
+    len(hits) == 2 && hits[0].caller == "B" && hits[0].depth == 1 && hits[1].caller == "C" && hits[1].depth == 2
 }

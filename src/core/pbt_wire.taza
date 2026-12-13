@@ -1,0 +1,209 @@
+import std.Json
+import std.Prop
+import std.Str
+
+// Decoded response from any Dew PBT/MBT/Fuzz NDJSON v1 worker.
+pub struct WorkerReply {
+    verdict: Prop.Verdict,
+    ok: bool,
+    cov: [i64],
+    obs_hash: str,
+    choices: [i64],
+    spans: [Prop.Span],
+    trace: [str],
+    actual: str,
+}
+
+// Single executed action in a schema-mode MBT trace.
+pub struct MbtStep {
+    cmd: str,
+    args_json: str,
+}
+
+pub fn encode_choices_json(choices: [i64]) -> str {
+    var parts: [str] = []
+    for c in choices {
+        parts = push(parts, Json.encode_i64(c))
+    }
+    return Json.array(parts)
+}
+
+pub fn decode_choices_json(raw: str) -> Result<[i64], str> {
+    let v = Json.parse(raw)?
+    var out: [i64] = []
+    for item in Json.array_items(v) {
+        out = push(out, Json.as_i64(item))
+    }
+    return Result.Ok(out)
+}
+
+pub fn encode_hello() -> str {
+    return Json.object([Json.entry("op", Json.encode_str("hello")), Json.entry("v", Json.encode_i64(1))]) + "\n"
+}
+
+pub fn encode_run(target: str, input_json: str) -> str {
+    return Json.object([Json.entry("op", Json.encode_str("run")), Json.entry("target", Json.encode_str(target)), Json.entry("input", input_json)]) + "\n"
+}
+
+pub fn encode_reset(target: str, seed: i64) -> str {
+    return Json.object([Json.entry("op", Json.encode_str("reset")), Json.entry("target", Json.encode_str(target)), Json.entry("seed", Json.encode_i64(seed))]) + "\n"
+}
+
+pub fn encode_step(target: str, cmd: str, args_json: str) -> str {
+    return Json.object([Json.entry("op", Json.encode_str("step")), Json.entry("target", Json.encode_str(target)), Json.entry("cmd", Json.encode_str(cmd)), Json.entry("args", args_json)]) + "\n"
+}
+
+pub fn encode_snapshot_check(target: str) -> str {
+    return Json.object([Json.entry("op", Json.encode_str("snapshot_check")), Json.entry("target", Json.encode_str(target))]) + "\n"
+}
+
+pub fn encode_run_tape_generate(target: str, seed: i64, max_steps: i64) -> str {
+    return Json.object([Json.entry("op", Json.encode_str("run_tape")), Json.entry("target", Json.encode_str(target)), Json.entry("mode", Json.encode_str("generate")), Json.entry("seed", Json.encode_i64(seed)), Json.entry("max_steps", Json.encode_i64(max_steps))]) + "\n"
+}
+
+pub fn encode_run_tape_replay(target: str, choices: [i64], max_steps: i64) -> str {
+    return Json.object([Json.entry("op", Json.encode_str("run_tape")), Json.entry("target", Json.encode_str(target)), Json.entry("mode", Json.encode_str("replay")), Json.entry("choices", encode_choices_json(choices)), Json.entry("max_steps", Json.encode_i64(max_steps))]) + "\n"
+}
+
+pub fn decode_reply(line: str) -> Result<WorkerReply, str> {
+    let trimmed = Str.trim(line)
+    if trimmed == "" {
+        return Result.Err("worker returned empty line")
+    }
+    let doc = Json.parse(trimmed)?
+    let ok = Json.bool_or(doc, "ok", true)
+    let verdict_raw = Str.lower(Str.trim(Json.str_or(doc, "verdict", "")))
+    let msg = Json.str_or(doc, "msg", Json.str_or(doc, "message", Json.str_or(doc, "error", "")))
+    let verdict = if verdict_raw == "fail" || verdict_raw == "error" || !ok {
+        Prop.Verdict.Fail(if msg != "" {
+            msg
+        } else {
+            "worker reported failure"
+        })
+    } else if verdict_raw == "discard" || verdict_raw == "skip" {
+        Prop.Verdict.Discard
+    } else {
+        Prop.Verdict.Pass
+    }
+    var cov: [i64] = []
+    if Json.has(doc, "cov") {
+        for item in Json.array_items(Json.get(doc, "cov")) {
+            cov = push(cov, Json.as_i64(item))
+        }
+    }
+    var choices: [i64] = []
+    if Json.has(doc, "choices") {
+        for item in Json.array_items(Json.get(doc, "choices")) {
+            choices = push(choices, Json.as_i64(item))
+        }
+    }
+    var spans: [Prop.Span] = []
+    if Json.has(doc, "spans") {
+        for sp_v in Json.array_items(Json.get(doc, "spans")) {
+            let parts = Json.array_items(sp_v)
+            if len(parts) >= 2 {
+                spans = push(spans, Prop.Span {
+                    start: Json.as_i64(parts[0]),
+                    end: Json.as_i64(parts[1]),
+                })
+            }
+        }
+    }
+    var trace: [str] = []
+    if Json.has(doc, "trace") {
+        for item in Json.array_items(Json.get(doc, "trace")) {
+            let s = Json.as_str(item)
+            trace = push(trace, if s != "" {
+                s
+            } else {
+                Json.stringify(item)
+            })
+        }
+    }
+    let obs_hash = if Json.has(doc, "obs_hash") {
+        let ov = Json.get(doc, "obs_hash")
+        let os = Json.as_str(ov)
+        if os != "" {
+            os
+        } else {
+            Json.stringify(ov)
+        }
+    } else {
+        ""
+    }
+    let actual = if Json.has(doc, "actual") {
+        Json.stringify(Json.get(doc, "actual"))
+    } else {
+        ""
+    }
+    return Result.Ok(WorkerReply {
+        verdict: verdict,
+        ok: ok,
+        cov: cov,
+        obs_hash: obs_hash,
+        choices: choices,
+        spans: spans,
+        trace: trace,
+        actual: actual,
+    })
+}
+
+pub fn format_mbt_trace(steps: [MbtStep]) -> str {
+    var lines: [str] = []
+    var i = 0
+    for st in steps {
+        let args_s = if st.args_json == "" || st.args_json == "{}" {
+            ""
+        } else {
+            st.args_json
+        }
+        lines = push(lines, "  ${i + 1}. ${st.cmd}(${args_s})")
+        i += 1
+    }
+    return Str.join(lines, "\n")
+}
+
+pub fn format_str_trace(steps: [str]) -> str {
+    var lines: [str] = []
+    var i = 0
+    for st in steps {
+        lines = push(lines, "  ${i + 1}. ${st}")
+        i += 1
+    }
+    return Str.join(lines, "\n")
+}
+
+pub fn encode_mbt_trace_json(steps: [MbtStep]) -> str {
+    var parts: [str] = []
+    for st in steps {
+        parts = push(parts, Json.object([Json.entry("cmd", Json.encode_str(st.cmd)), Json.entry("args", if st.args_json != "" {
+            st.args_json
+        } else {
+            "{}"
+        })]))
+    }
+    return Json.array(parts)
+}
+
+// ==================== INLINE PURE TESTS ====================
+expect {
+    let line = "{\"verdict\":\"fail\",\"msg\":\"boom\",\"cov\":[10,20],\"choices\":[1,2,3],\"spans\":[[0,2],[2,3]],\"trace\":[\"put(a)\",\"get(a)\"],\"obs_hash\":\"h7\"}"
+    match decode_reply(line) {
+        Result.Ok(r) => {
+            let is_fail = match r.verdict {
+                Prop.Verdict.Fail(m) => m == "boom",
+                _ => false,
+            }
+            is_fail && len(r.cov) == 2 && len(r.choices) == 3 && len(r.spans) == 2 && r.spans[0].end == 2 && len(r.trace) == 2 && r.obs_hash == "h7"
+        },
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    let enc = encode_choices_json([0, 42, -5, 99])
+    match decode_choices_json(enc) {
+        Result.Ok(xs) => xs == [0, 42, -5, 99],
+        Result.Err(_) => false,
+    }
+}

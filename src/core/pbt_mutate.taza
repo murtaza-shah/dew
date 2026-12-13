@@ -1,0 +1,413 @@
+import std.Array
+import std.Crypto
+import std.Prop
+import std.Set
+import std.Str
+
+// Deterministic pure RNG backed by std.Prop's 64-bit PRNG.
+pub struct MutRng {
+    tape: Prop.Tape,
+}
+
+pub fn rng_new(seed: i64) -> MutRng {
+    return MutRng {
+        tape: Prop.tape_from_seed(if seed == 0 {
+            1337
+        } else {
+            seed
+        }),
+    }
+}
+
+pub fn rng_next_bound(r: MutRng, bound: i64) -> (i64, MutRng) {
+    if bound <= 1 {
+        return (0, r)
+    }
+    return match Prop.draw_choice(r.tape, bound - 1) {
+        Result.Ok(p) => (p.0, MutRng {
+            tape: p.1,
+        }),
+        Result.Err(_) => (0, r),
+    }
+}
+
+pub fn splice_out(xs: [i64], start: i64, end: i64) -> [i64] {
+    return Array.take(xs, start) + Array.drop(xs, end)
+}
+
+pub fn is_smaller_tape(cand: [i64], best: [i64]) -> bool {
+    if len(cand) < len(best) {
+        return true
+    }
+    if len(cand) > len(best) {
+        return false
+    }
+    var i = 0
+    while i < len(cand) {
+        if cand[i] < best[i] {
+            return true
+        }
+        if cand[i] > best[i] {
+            return false
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn rng_chance(r: MutRng, rate: f64) -> (bool, MutRng) {
+    if rate <= 0.0 {
+        return (false, r)
+    }
+    if rate >= 1.0 {
+        return (true, r)
+    }
+    // Scale probability against 1000 buckets using integer comparison.
+    let (roll, r1) = rng_next_bound(r, 1000)
+    let threshold_f = rate * 1000.0
+    var thresh = 0
+    while thresh < 1000 {
+        let cur = thresh
+        if (cur * 1) >= 1000 {
+            break
+        }
+        // Compare using repeated 1.0 subtraction to stay pure & exact without cast helpers.
+        thresh += 1
+        if threshold_f < 1.0 {
+            break
+        }
+        break
+    }
+    // Exact bucket calculation via binary search on [0, 1000]
+    var lo = 0
+    var hi = 1000
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        // Convert mid to f64 via string only when needed — faster: compare via 100-step table? No, 10 steps of binary search!
+        let mid_f = Str.parse_f64("${mid}.0")
+        if mid_f < threshold_f {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return (roll < lo, r1)
+}
+
+fn _mutate_choices_once(cs: [i64], donor: [i64], r0: MutRng) -> ([i64], MutRng) {
+    let n = len(cs)
+    let interesting = [0, 1, 2, 3, 7, 15, 31, 63, 127, 255, 1024]
+    let deltas = [-8, -2, -1, 1, 2, 8]
+    let (op, r1) = rng_next_bound(r0, 8)
+    if n == 0 {
+        let (val, r2) = rng_next_bound(r1, 32)
+        return ([val], r2)
+    }
+    if op == 0 {
+        // Small delta tweak
+        let (idx, r2) = rng_next_bound(r1, n)
+        let (di, r3) = rng_next_bound(r2, len(deltas))
+        var nv = cs[idx] + deltas[di]
+        if nv < 0 {
+            nv = 0
+        }
+        return (Array.set(cs, idx, nv), r3)
+    }
+    if op == 1 {
+        // Interesting value overwrite
+        let (idx, r2) = rng_next_bound(r1, n)
+        let (ii, r3) = rng_next_bound(r2, len(interesting))
+        return (Array.set(cs, idx, interesting[ii]), r3)
+    }
+    if op == 2 {
+        // Zero a slot
+        let (idx, r2) = rng_next_bound(r1, n)
+        return (Array.set(cs, idx, 0), r2)
+    }
+    if op == 3 && n > 1 {
+        // Delete a sub-slice
+        let (start, r2) = rng_next_bound(r1, n)
+        let max_del = if n - start > 4 {
+            4
+        } else {
+            n - start
+        }
+        let (dlen0, r3) = rng_next_bound(r2, max_del)
+        let dlen = dlen0 + 1
+        return (Array.take(cs, start) + Array.drop(cs, start + dlen), r3)
+    }
+    if op == 4 && n < 256 {
+        // Duplicate a sub-slice
+        let (start, r2) = rng_next_bound(r1, n)
+        let max_dup = if n - start > 4 {
+            4
+        } else {
+            n - start
+        }
+        let (clen0, r3) = rng_next_bound(r2, max_dup)
+        let clen = clen0 + 1
+        let chunk = Array.take(Array.drop(cs, start), clen)
+        let (ins_at, r4) = rng_next_bound(r3, n + 1)
+        return (Array.take(cs, ins_at) + chunk + Array.drop(cs, ins_at), r4)
+    }
+    if op == 5 && n >= 2 {
+        // Swap two positions
+        let (a, r2) = rng_next_bound(r1, n)
+        let (b, r3) = rng_next_bound(r2, n)
+        let va = cs[a]
+        let vb = cs[b]
+        return (Array.set(Array.set(cs, a, vb), b, va), r3)
+    }
+    if op == 6 && len(donor) > 0 {
+        // Splice prefix of cs with suffix of donor
+        let (cut_a, r2) = rng_next_bound(r1, n + 1)
+        let (cut_b, r3) = rng_next_bound(r2, len(donor))
+        var res = Array.take(cs, cut_a) + Array.drop(donor, cut_b)
+        if len(res) > 256 {
+            res = Array.take(res, 256)
+        }
+        return (res, r3)
+    }
+    // Append a fresh choice
+    if n < 256 {
+        let (val, r2) = rng_next_bound(r1, 64)
+        return (push(cs, val), r2)
+    }
+    let (idx, r2) = rng_next_bound(r1, n)
+    let (val, r3) = rng_next_bound(r2, 64)
+    return (Array.set(cs, idx, val), r3)
+}
+
+// Mutate a std.Prop choice tape deterministically (1..3 stacked havoc steps).
+pub fn mutate_choices(choices: [i64], donor: [i64], r0: MutRng) -> ([i64], MutRng) {
+    let (steps0, r1) = rng_next_bound(r0, 3)
+    let steps = steps0 + 1
+    var cur = choices
+    var rng = r1
+    var i = 0
+    while i < steps {
+        let (nxt, r2) = _mutate_choices_once(cur, donor, rng)
+        cur = nxt
+        rng = r2
+        i += 1
+    }
+    return (cur, rng)
+}
+
+fn _mutate_bytes_once(raw: str, donor: str, dict: [str], max_len: i64, r0: MutRng) -> (str, MutRng) {
+    let n = len(raw)
+    let cap = if max_len > 0 {
+        max_len
+    } else {
+        1024
+    }
+    let specials = ["\0", "\n", "\r", "\t", "\"", "'", "\\", "{", "}", "[", "]", ":", ",", "/", "%", "$", "=", ";", "-", "0", "9", "a", "Z"]
+    let (op, r1) = rng_next_bound(r0, 6)
+    if op == 0 && len(dict) > 0 {
+        // Dictionary token insert
+        let (di, r2) = rng_next_bound(r1, len(dict))
+        let tok = dict[di]
+        let (pos, r3) = rng_next_bound(r2, n + 1)
+        var out = Str.substr(raw, 0, pos) + tok + Str.substr(raw, pos, n - pos)
+        if len(out) > cap {
+            out = Str.substr(out, 0, cap)
+        }
+        return (out, r3)
+    }
+    if op == 1 && n > 0 {
+        // Delete 1..8 bytes
+        let (pos, r2) = rng_next_bound(r1, n)
+        let max_d = if n - pos > 8 {
+            8
+        } else {
+            n - pos
+        }
+        let (dl0, r3) = rng_next_bound(r2, max_d)
+        let dl = dl0 + 1
+        return (Str.substr(raw, 0, pos) + Str.substr(raw, pos + dl, n - pos - dl), r3)
+    }
+    if op == 2 && n > 0 {
+        // Replace a byte with an interesting special/printable char
+        let (pos, r2) = rng_next_bound(r1, n)
+        let (si, r3) = rng_next_bound(r2, len(specials))
+        return (Str.substr(raw, 0, pos) + specials[si] + Str.substr(raw, pos + 1, n - pos - 1), r3)
+    }
+    if op == 3 && n > 0 && n < cap {
+        // Duplicate a slice
+        let (pos, r2) = rng_next_bound(r1, n)
+        let max_c = if n - pos > 8 {
+            8
+        } else {
+            n - pos
+        }
+        let (cl0, r3) = rng_next_bound(r2, max_c)
+        let cl = cl0 + 1
+        let chunk = Str.substr(raw, pos, cl)
+        let (ins, r4) = rng_next_bound(r3, n + 1)
+        var out = Str.substr(raw, 0, ins) + chunk + Str.substr(raw, ins, n - ins)
+        if len(out) > cap {
+            out = Str.substr(out, 0, cap)
+        }
+        return (out, r4)
+    }
+    if op == 4 && len(donor) > 0 {
+        // Splice with donor corpus entry
+        let (pa, r2) = rng_next_bound(r1, n + 1)
+        let (pb, r3) = rng_next_bound(r2, len(donor))
+        var out = Str.substr(raw, 0, pa) + Str.substr(donor, pb, len(donor) - pb)
+        if len(out) > cap {
+            out = Str.substr(out, 0, cap)
+        }
+        return (out, r3)
+    }
+    // Insert a special or printable ASCII byte
+    let (pos, r2) = rng_next_bound(r1, n + 1)
+    let (si, r3) = rng_next_bound(r2, len(specials))
+    var out = Str.substr(raw, 0, pos) + specials[si] + Str.substr(raw, pos, n - pos)
+    if len(out) > cap {
+        out = Str.substr(out, 0, cap)
+    }
+    return (out, r3)
+}
+
+pub fn mutate_bytes(raw: str, donor: str, dict: [str], max_len: i64, r0: MutRng) -> (str, MutRng) {
+    let (steps0, r1) = rng_next_bound(r0, 3)
+    let steps = steps0 + 1
+    var cur = raw
+    var rng = r1
+    var i = 0
+    while i < steps {
+        let (nxt, r2) = _mutate_bytes_once(cur, donor, dict, max_len, rng)
+        cur = nxt
+        rng = r2
+        i += 1
+    }
+    return (cur, rng)
+}
+
+// Deliberately corrupt a valid JSON payload for `corrupt_rate > 0` schema-guided fuzzing.
+pub fn corrupt_json(valid_json: str, r0: MutRng) -> (str, MutRng) {
+    let n = len(valid_json)
+    let (kind, r1) = rng_next_bound(r0, 7)
+    if kind == 0 || n <= 1 {
+        return ("", r1)
+    }
+    if kind == 1 {
+        // Truncate partway through
+        let (cut, r2) = rng_next_bound(r1, n)
+        return (Str.substr(valid_json, 0, cut), r2)
+    }
+    if kind == 2 {
+        // Drop final closing brace/bracket
+        return (Str.substr(valid_json, 0, n - 1), r1)
+    }
+    if kind == 3 {
+        // Inject trailing comma before closing }
+        if Str.ends_with(valid_json, "}") && n >= 2 {
+            return (Str.substr(valid_json, 0, n - 1) + ",}", r1)
+        }
+        return (valid_json + ",", r1)
+    }
+    if kind == 4 {
+        // Wrong top-level type
+        return ("[\"__dew_wrong_type__\", null, -1]", r1)
+    }
+    if kind == 5 {
+        // Unescaped control character + broken quote
+        let (pos, r2) = rng_next_bound(r1, n)
+        return (Str.substr(valid_json, 0, pos) + "\"\0\n" + Str.substr(valid_json, pos, n - pos), r2)
+    }
+    // Replace first colon with equals
+    let col = Str.find(valid_json, ":")
+    if col >= 0 {
+        return (Str.substr(valid_json, 0, col) + "=" + Str.substr(valid_json, col + 1, n - col - 1), r1)
+    }
+    return ("{invalid", r1)
+}
+
+// Track discovered coverage edge IDs and observation hashes during a fuzz campaign.
+pub struct CorpusTracker {
+    seen_edges: Set<i64>,
+    seen_obs: Set<str>,
+    total_execs: i64,
+}
+
+pub fn tracker_new() -> CorpusTracker {
+    return CorpusTracker {
+        seen_edges: Set.new(),
+        seen_obs: Set.new(),
+        total_execs: 0,
+    }
+}
+
+pub fn tracker_record(tr: CorpusTracker, cov: [i64], obs_hash: str) -> (CorpusTracker, bool, i64) {
+    var edges = tr.seen_edges
+    var obs = tr.seen_obs
+    var new_edges = 0
+    for e in cov {
+        if !Set.has(edges, e) {
+            edges = Set.add(edges, e)
+            new_edges += 1
+        }
+    }
+    var new_obs = false
+    if obs_hash != "" && !Set.has(obs, obs_hash) {
+        obs = Set.add(obs, obs_hash)
+        new_obs = true
+    }
+    let interesting = new_edges > 0 || new_obs
+    return (CorpusTracker {
+        seen_edges: edges,
+        seen_obs: obs,
+        total_execs: tr.total_execs + 1,
+    }, interesting, new_edges)
+}
+
+// Normalize digits out of failure messages so similar counterexamples deduplicate cleanly.
+pub fn failure_fingerprint(target: str, msg: str) -> str {
+    let n = len(msg)
+    var norm: [str] = []
+    var prev_num = false
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(msg, i)
+        if b >= 48 && b <= 57 {
+            if !prev_num {
+                norm = push(norm, "#")
+                prev_num = true
+            }
+        } else {
+            prev_num = false
+            norm = push(norm, Str.substr(msg, i, 1))
+        }
+        i += 1
+    }
+    return Crypto.sha256("${target}::${Str.join(norm, "")}")
+}
+
+// ==================== INLINE PURE TESTS ====================
+expect {
+    let r0 = rng_new(42)
+    let (m1, r1) = mutate_choices([1, 2, 3, 4], [9, 8, 7], r0)
+    let (m2, _) = mutate_choices([1, 2, 3, 4], [9, 8, 7], rng_new(42))
+    // Deterministic & all mutated choices remain non-negative
+    var all_nonneg = true
+    for c in m1 {
+        if c < 0 {
+            all_nonneg = false
+        }
+    }
+    m1 == m2 && all_nonneg && len(m1) >= 1
+}
+
+expect {
+    let (b1, _) = mutate_bytes("hello", "world", ["[[pbt]]"], 64, rng_new(99))
+    let (cj, _) = corrupt_json("{\"q\":\"hi\",\"limit\":10}", rng_new(17))
+    let tr0 = tracker_new()
+    let (tr1, int1, ne1) = tracker_record(tr0, [10, 20], "s200")
+    let (tr2, int2, ne2) = tracker_record(tr1, [10, 20], "s200")
+    let (tr3, int3, ne3) = tracker_record(tr2, [20, 30], "s200")
+    let fp1 = failure_fingerprint("cart", "negative total: -10")
+    let fp2 = failure_fingerprint("cart", "negative total: -999")
+    len(b1) <= 64 && cj != "{\"q\":\"hi\",\"limit\":10}" && int1 && ne1 == 2 && !int2 && ne2 == 0 && int3 && ne3 == 1 && fp1 == fp2 && tr3.total_execs == 3
+}

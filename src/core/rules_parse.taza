@@ -3,702 +3,480 @@ import std.Str
 
 // Declarative (Tier 1) and read-only SQL (Tier 2) architecture rule parsed from dew.toml [[rule]] blocks.
 pub struct ArchRule {
-	name: str,
-	files: str,
-	except: str,
-	severity: i64,
-	forbid_import: str,
-	forbid_call: str,
-	forbid_kind: str,
-	max_fn_lines: i64,
-	max_reassignments: i64,
-	forbid_cycles: bool,
-	forbid_unused: bool,
-	forbid_dupes: bool,
-	sql_query: str,
-	message: str,
+    name: str,
+    files: str,
+    except: str,
+    severity: i64,
+    forbid_import: str,
+    forbid_call: str,
+    forbid_kind: str,
+    max_fn_lines: i64,
+    max_reassignments: i64,
+    forbid_cycles: bool,
+    forbid_unused: bool,
+    forbid_dupes: bool,
+    sql_query: str,
+    message: str,
 }
 
 pub fn empty_rule() -> ArchRule {
-	return ArchRule {
-		name: "",
-		files: "**",
-		except: "",
-		severity: 1,
-		forbid_import: "",
-		forbid_call: "",
-		forbid_kind: "",
-		max_fn_lines: 0,
-		max_reassignments: -1,
-		forbid_cycles: false,
-		forbid_unused: false,
-		forbid_dupes: false,
-		sql_query: "",
-		message: "",
-	}
+    return ArchRule {
+        name: "",
+        files: "**",
+        except: "",
+        severity: 1,
+        forbid_import: "",
+        forbid_call: "",
+        forbid_kind: "",
+        max_fn_lines: 0,
+        max_reassignments: -1,
+        forbid_cycles: false,
+        forbid_unused: false,
+        forbid_dupes: false,
+        sql_query: "",
+        message: "",
+    }
 }
 
 fn _strip_inline_comment(raw: str) -> str {
-	var in_dq = false
-	var in_sq = false
-	var esc = false
-	let n = len(raw)
-	var i = 0
-	while i < n {
-		let b = Str.byte_at(raw, i)
-		if esc {
-			esc = false
-			i += 1
-			continue
-		}
-		if b == 92 && in_dq {
-			esc = true
-			i += 1
-			continue
-		}
-		if b == 34 && !in_sq {
-			in_dq = !in_dq
-		} else if b == 39 && !in_dq {
-			in_sq = !in_sq
-		} else if b == 35 && !in_dq && !in_sq {
-			return Str.trim(Str.substr(raw, 0, i))
-		}
-		i += 1
-	}
-	return Str.trim(raw)
+    var in_dq = false
+    var in_sq = false
+    var esc = false
+    let n = len(raw)
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(raw, i)
+        if esc {
+            esc = false
+            i += 1
+            continue
+        }
+        if b == 92 && in_dq {
+            esc = true
+            i += 1
+            continue
+        }
+        if b == 34 && !in_sq {
+            in_dq = !in_dq
+        } else if b == 39 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 35 && !in_dq && !in_sq {
+            return Str.trim(Str.substr(raw, 0, i))
+        }
+        i += 1
+    }
+    return Str.trim(raw)
 }
 
 fn _unquote_basic(s: str) -> str {
-	let n = len(s)
-	if n >= 2 && Str.starts_with(s, "\"") && Str.ends_with(s, "\"") {
-		let inner = Str.substr(s, 1, n - 2)
-		var out = Str.replace(inner, "\\n", "\n")
-		out = Str.replace(out, "\\t", "\t")
-		out = Str.replace(out, "\\\"", "\"")
-		out = Str.replace(out, "\\\\", "\\")
-		return out
-	}
-	if n >= 2 && Str.starts_with(s, "'") && Str.ends_with(s, "'") {
-		return Str.substr(s, 1, n - 2)
-	}
-	return s
+    let n = len(s)
+    if n >= 2 && Str.starts_with(s, "\"") && Str.ends_with(s, "\"") {
+        let inner = Str.substr(s, 1, n - 2)
+        var out = Str.replace(inner, "\\n", "\n")
+        out = Str.replace(out, "\\t", "\t")
+        out = Str.replace(out, "\\\"", "\"")
+        out = Str.replace(out, "\\\\", "\\")
+        return out
+    }
+    if n >= 2 && Str.starts_with(s, "'") && Str.ends_with(s, "'") {
+        return Str.substr(s, 1, n - 2)
+    }
+    return s
 }
 
 fn _parse_severity(raw: str) -> i64 {
-	let low = Str.lower(Str.trim(raw))
-	if low == "warning" || low == "warn" {
-		return 2
-	}
-	if low == "info" || low == "hint" {
-		return 3
-	}
-	return 1
+    let low = Str.lower(Str.trim(raw))
+    if low == "warning" || low == "warn" {
+        return 2
+    }
+    if low == "info" || low == "hint" {
+        return 3
+    }
+    return 1
 }
 
 fn _apply_field(r_in: ArchRule, key: str, val: str) -> Result<ArchRule, str> {
-	var r = r_in
-	if key == "name" {
-		r.name = val
-	} else if key == "files" {
-		r.files = val
-	} else if key == "except" {
-		r.except = val
-	} else if key == "severity" {
-		r.severity = _parse_severity(val)
-	} else if key == "forbid_import" {
-		r.forbid_import = val
-	} else if key == "forbid_call" {
-		r.forbid_call = val
-	} else if key == "forbid_kind" {
-		r.forbid_kind = val
-	} else if key == "max_fn_lines" {
-		let n = Conv.parse_i64(Str.trim(val))?
-		r.max_fn_lines = n
-	} else if key == "max_reassignments" {
-		let n = Conv.parse_i64(Str.trim(val))?
-		r.max_reassignments = n
-	} else if key == "forbid_cycles" {
-		let lv = Str.lower(Str.trim(val))
-		r.forbid_cycles = lv == "true" || lv == "1" || lv == "yes"
-	} else if key == "forbid_unused" {
-		let lv = Str.lower(Str.trim(val))
-		r.forbid_unused = lv == "true" || lv == "1" || lv == "yes"
-	} else if key == "forbid_dupes" {
-		let lv = Str.lower(Str.trim(val))
-		r.forbid_dupes = lv == "true" || lv == "1" || lv == "yes"
-	} else if key == "sql" {
-		r.sql_query = val
-	} else if key == "message" {
-		r.message = val
-	}
-	return Result.Ok(r)
+    var r = r_in
+    if key == "name" {
+        r.name = val
+    } else if key == "files" {
+        r.files = val
+    } else if key == "except" {
+        r.except = val
+    } else if key == "severity" {
+        r.severity = _parse_severity(val)
+    } else if key == "forbid_import" {
+        r.forbid_import = val
+    } else if key == "forbid_call" {
+        r.forbid_call = val
+    } else if key == "forbid_kind" {
+        r.forbid_kind = val
+    } else if key == "max_fn_lines" {
+        let n = Conv.parse_i64(Str.trim(val))?
+        r.max_fn_lines = n
+    } else if key == "max_reassignments" {
+        let n = Conv.parse_i64(Str.trim(val))?
+        r.max_reassignments = n
+    } else if key == "forbid_cycles" {
+        let lv = Str.lower(Str.trim(val))
+        r.forbid_cycles = lv == "true" || lv == "1" || lv == "yes"
+    } else if key == "forbid_unused" {
+        let lv = Str.lower(Str.trim(val))
+        r.forbid_unused = lv == "true" || lv == "1" || lv == "yes"
+    } else if key == "forbid_dupes" {
+        let lv = Str.lower(Str.trim(val))
+        r.forbid_dupes = lv == "true" || lv == "1" || lv == "yes"
+    } else if key == "sql" {
+        r.sql_query = val
+    } else if key == "message" {
+        r.message = val
+    }
+    return Result.Ok(r)
 }
 
 // Pure parser for dew.toml [[rule]] blocks (supports single-line strings and multi-line """...""" / '''...''' SQL).
 pub fn parse_dew_toml(raw: str) -> Result<[ArchRule], str> {
-	let lines = Str.lines(raw)
-	var rules: [ArchRule] = []
-	var in_rule = false
-	var cur = empty_rule()
-
-	var ml_active = false
-	var ml_key = ""
-	var ml_delim = ""
-	var ml_lines: [str] = []
-
-	var idx = 0
-	while idx < len(lines) {
-		let raw_line = lines[idx]
-		idx += 1
-
-		if ml_active {
-			let end_pos = Str.find(raw_line, ml_delim)
-			if end_pos >= 0 {
-				let head = Str.substr(raw_line, 0, end_pos)
-				if head != "" {
-					ml_lines = push(ml_lines, head)
-				}
-				let joined = Str.trim(Str.join(ml_lines, "\n"))
-				cur = _apply_field(cur, ml_key, joined)?
-				ml_active = false
-				ml_key = ""
-				ml_delim = ""
-				ml_lines = []
-			} else {
-				ml_lines = push(ml_lines, raw_line)
-			}
-			continue
-		}
-
-		let trimmed = Str.trim(raw_line)
-		if trimmed == "" || Str.starts_with(trimmed, "#") {
-			continue
-		}
-
-		// Section header: [[rule]] or [other]
-		if Str.starts_with(trimmed, "[[") {
-			if in_rule {
-				rules = push(rules, cur)
-			}
-			let sec = _strip_inline_comment(trimmed)
-			if sec == "[[rule]]" {
-				in_rule = true
-				cur = empty_rule()
-			} else {
-				in_rule = false
-			}
-			continue
-		}
-		if Str.starts_with(trimmed, "[") {
-			if in_rule {
-				rules = push(rules, cur)
-				in_rule = false
-			}
-			continue
-		}
-
-		if !in_rule {
-			continue
-		}
-
-		let eq = Str.find(raw_line, "=")
-		if eq <= 0 {
-			continue
-		}
-		let key = Str.trim(Str.substr(raw_line, 0, eq))
-		let rhs_raw = Str.trim(Str.substr(raw_line, eq + 1, len(raw_line) - eq - 1))
-
-		// Triple-quoted multiline string (""" or ''')
-		if Str.starts_with(rhs_raw, "\"\"\"") || Str.starts_with(rhs_raw, "'''") {
-			let delim = Str.substr(rhs_raw, 0, 3)
-			let after = Str.substr(rhs_raw, 3, len(rhs_raw) - 3)
-			let close_pos = Str.find(after, delim)
-			if close_pos >= 0 {
-				let val = Str.trim(Str.substr(after, 0, close_pos))
-				cur = _apply_field(cur, key, val)?
-			} else {
-				ml_active = true
-				ml_key = key
-				ml_delim = delim
-				ml_lines = if Str.trim(after) != "" { [after] } else { [] }
-			}
-			continue
-		}
-
-		let rhs = _strip_inline_comment(rhs_raw)
-		let val = _unquote_basic(rhs)
-		cur = _apply_field(cur, key, val)?
-	}
-
-	if ml_active {
-		return Result.Err("unterminated multiline string for '${ml_key}' in dew.toml")
-	}
-	if in_rule {
-		rules = push(rules, cur)
-	}
-
-	// Fill default rule names if omitted
-	var out: [ArchRule] = []
-	var ri = 0
-	while ri < len(rules) {
-		var r = rules[ri]
-		if r.name == "" {
-			r.name = "rule-${ri + 1}"
-		}
-		out = push(out, r)
-		ri += 1
-	}
-	return Result.Ok(out)
+    let lines = Str.lines(raw)
+    var rules: [ArchRule] = []
+    var in_rule = false
+    var cur = empty_rule()
+    var ml_active = false
+    var ml_key = ""
+    var ml_delim = ""
+    var ml_lines: [str] = []
+    var idx = 0
+    while idx < len(lines) {
+        let raw_line = lines[idx]
+        idx += 1
+        if ml_active {
+            let end_pos = Str.find(raw_line, ml_delim)
+            if end_pos >= 0 {
+                let head = Str.substr(raw_line, 0, end_pos)
+                if head != "" {
+                    ml_lines = push(ml_lines, head)
+                }
+                let joined = Str.trim(Str.join(ml_lines, "\n"))
+                cur = _apply_field(cur, ml_key, joined)?
+                ml_active = false
+                ml_key = ""
+                ml_delim = ""
+                ml_lines = []
+            } else {
+                ml_lines = push(ml_lines, raw_line)
+            }
+            continue
+        }
+        let trimmed = Str.trim(raw_line)
+        if trimmed == "" || Str.starts_with(trimmed, "#") {
+            continue
+        }
+        // Section header: [[rule]] or [other]
+        if Str.starts_with(trimmed, "[[") {
+            if in_rule {
+                rules = push(rules, cur)
+            }
+            let sec = _strip_inline_comment(trimmed)
+            if sec == "[[rule]]" {
+                in_rule = true
+                cur = empty_rule()
+            } else {
+                in_rule = false
+            }
+            continue
+        }
+        if Str.starts_with(trimmed, "[") {
+            if in_rule {
+                rules = push(rules, cur)
+                in_rule = false
+            }
+            continue
+        }
+        if !in_rule {
+            continue
+        }
+        let eq = Str.find(raw_line, "=")
+        if eq <= 0 {
+            continue
+        }
+        let key = Str.trim(Str.substr(raw_line, 0, eq))
+        let rhs_raw = Str.trim(Str.substr(raw_line, eq + 1, len(raw_line) - eq - 1))
+        // Triple-quoted multiline string (""" or ''')
+        if Str.starts_with(rhs_raw, "\"\"\"") || Str.starts_with(rhs_raw, "'''") {
+            let delim = Str.substr(rhs_raw, 0, 3)
+            let after = Str.substr(rhs_raw, 3, len(rhs_raw) - 3)
+            let close_pos = Str.find(after, delim)
+            if close_pos >= 0 {
+                let val = Str.trim(Str.substr(after, 0, close_pos))
+                cur = _apply_field(cur, key, val)?
+            } else {
+                ml_active = true
+                ml_key = key
+                ml_delim = delim
+                ml_lines = if Str.trim(after) != "" {
+                    [after]
+                } else {
+                    []
+                }
+            }
+            continue
+        }
+        let rhs = _strip_inline_comment(rhs_raw)
+        let val = _unquote_basic(rhs)
+        cur = _apply_field(cur, key, val)?
+    }
+    if ml_active {
+        return Result.Err("unterminated multiline string for '${ml_key}' in dew.toml")
+    }
+    if in_rule {
+        rules = push(rules, cur)
+    }
+    // Fill default rule names if omitted
+    var out: [ArchRule] = []
+    var ri = 0
+    while ri < len(rules) {
+        var r = rules[ri]
+        if r.name == "" {
+            r.name = "rule-${ri + 1}"
+        }
+        out = push(out, r)
+        ri += 1
+    }
+    return Result.Ok(out)
 }
 
 // Pure path glob matcher supporting ** (cross-dir), * (within segment), and ? (single non-slash char).
 fn _glob_match_at(pat: str, pi: i64, text: str, ti: i64) -> bool {
-	let pn = len(pat)
-	let tn = len(text)
-	if pi >= pn {
-		return ti >= tn
-	}
-	// Check "**" wildcard
-	if pi + 1 < pn && Str.byte_at(pat, pi) == 42 && Str.byte_at(pat, pi + 1) == 42 {
-		var next_pi = pi + 2
-		// Handle "**/" matching zero or more directories
-		if next_pi < pn && Str.byte_at(pat, next_pi) == 47 {
-			if _glob_match_at(pat, next_pi + 1, text, ti) {
-				return true
-			}
-		}
-		if _glob_match_at(pat, next_pi, text, ti) {
-			return true
-		}
-		if ti < tn {
-			return _glob_match_at(pat, pi, text, ti + 1)
-		}
-		return false
-	}
-	// Single "*" matches any char except '/'
-	if Str.byte_at(pat, pi) == 42 {
-		if _glob_match_at(pat, pi + 1, text, ti) {
-			return true
-		}
-		if ti < tn && Str.byte_at(text, ti) != 47 {
-			return _glob_match_at(pat, pi, text, ti + 1)
-		}
-		return false
-	}
-	if ti >= tn {
-		return false
-	}
-	// '?' matches single non-slash char
-	if Str.byte_at(pat, pi) == 63 {
-		if Str.byte_at(text, ti) == 47 {
-			return false
-		}
-		return _glob_match_at(pat, pi + 1, text, ti + 1)
-	}
-	if Str.byte_at(pat, pi) == Str.byte_at(text, ti) {
-		return _glob_match_at(pat, pi + 1, text, ti + 1)
-	}
-	return false
+    let pn = len(pat)
+    let tn = len(text)
+    if pi >= pn {
+        return ti >= tn
+    }
+    // Check "**" wildcard
+    if pi + 1 < pn && Str.byte_at(pat, pi) == 42 && Str.byte_at(pat, pi + 1) == 42 {
+        var next_pi = pi + 2
+        // Handle "**/" matching zero or more directories
+        if next_pi < pn && Str.byte_at(pat, next_pi) == 47 {
+            if _glob_match_at(pat, next_pi + 1, text, ti) {
+                return true
+            }
+        }
+        if _glob_match_at(pat, next_pi, text, ti) {
+            return true
+        }
+        if ti < tn {
+            return _glob_match_at(pat, pi, text, ti + 1)
+        }
+        return false
+    }
+    // Single "*" matches any char except '/'
+    if Str.byte_at(pat, pi) == 42 {
+        if _glob_match_at(pat, pi + 1, text, ti) {
+            return true
+        }
+        if ti < tn && Str.byte_at(text, ti) != 47 {
+            return _glob_match_at(pat, pi, text, ti + 1)
+        }
+        return false
+    }
+    if ti >= tn {
+        return false
+    }
+    // '?' matches single non-slash char
+    if Str.byte_at(pat, pi) == 63 {
+        if Str.byte_at(text, ti) == 47 {
+            return false
+        }
+        return _glob_match_at(pat, pi + 1, text, ti + 1)
+    }
+    if Str.byte_at(pat, pi) == Str.byte_at(text, ti) {
+        return _glob_match_at(pat, pi + 1, text, ti + 1)
+    }
+    return false
 }
 
 pub fn glob_match(pattern: str, path: str) -> bool {
-	let p = Str.trim(pattern)
-	if p == "" || p == "**" || p == "*" {
-		return true
-	}
-	return _glob_match_at(p, 0, path, 0)
+    let p = Str.trim(pattern)
+    if p == "" || p == "**" || p == "*" {
+        return true
+    }
+    return _glob_match_at(p, 0, path, 0)
 }
 
 pub fn rule_applies_to(rule: ArchRule, rel_path: str) -> bool {
-	if !glob_match(rule.files, rel_path) {
-		return false
-	}
-	if rule.except != "" && glob_match(rule.except, rel_path) {
-		return false
-	}
-	return true
+    if !glob_match(rule.files, rel_path) {
+        return false
+    }
+    if rule.except != "" && glob_match(rule.except, rel_path) {
+        return false
+    }
+    return true
 }
 
 fn _is_sql_word_char(b: i64) -> bool {
-	return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
 }
 
 fn _contains_sql_word(upper: str, word: str) -> bool {
-	let un = len(upper)
-	let wn = len(word)
-	if wn == 0 || wn > un {
-		return false
-	}
-	var i = 0
-	while i <= un - wn {
-		if Str.substr(upper, i, wn) == word {
-			let left_ok = i == 0 || !_is_sql_word_char(Str.byte_at(upper, i - 1))
-			let right_ok = i + wn == un || !_is_sql_word_char(Str.byte_at(upper, i + wn))
-			if left_ok && right_ok {
-				return true
-			}
-		}
-		i += 1
-	}
-	return false
+    let un = len(upper)
+    let wn = len(word)
+    if wn == 0 || wn > un {
+        return false
+    }
+    var i = 0
+    while i <= un - wn {
+        if Str.substr(upper, i, wn) == word {
+            let left_ok = i == 0 || !_is_sql_word_char(Str.byte_at(upper, i - 1))
+            let right_ok = i + wn == un || !_is_sql_word_char(Str.byte_at(upper, i + wn))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
 }
 
 // Enforce strictly read-only Tier 2 SQL rules (SELECT / WITH only, no writes or stacked statements).
 pub fn validate_readonly_sql(raw: str) -> Result<str, str> {
-	// Strip SQL single-line comments (-- ...)
-	var clean_lines: [str] = []
-	for line in Str.lines(raw) {
-		let t = Str.trim(line)
-		if t != "" && !Str.starts_with(t, "--") {
-			clean_lines = push(clean_lines, line)
-		}
-	}
-	let q = Str.trim(Str.join(clean_lines, "\n"))
-	if q == "" {
-		return Result.Err("empty SQL rule")
-	}
-	// Strip a single trailing semicolon if present, reject any internal semicolon (stacked queries)
-	let q_no_semi = if Str.ends_with(q, ";") { Str.trim(Str.substr(q, 0, len(q) - 1)) } else { q }
-	if Str.contains(q_no_semi, ";") {
-		return Result.Err("SQL rule must be a single SELECT/WITH query (no semicolons)")
-	}
-	let up = Str.upper(q_no_semi)
-	if !Str.starts_with(up, "SELECT") && !Str.starts_with(up, "WITH") {
-		return Result.Err("SQL rule must start with SELECT or WITH")
-	}
-	let forbidden = ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE", "ATTACH", "DETACH", "PRAGMA", "VACUUM"]
-	for kw in forbidden {
-		if _contains_sql_word(up, kw) {
-			return Result.Err("SQL rule cannot contain '${kw}' (read-only queries only)")
-		}
-	}
-	return Result.Ok(q_no_semi)
+    // Strip SQL single-line comments (-- ...)
+    var clean_lines: [str] = []
+    for line in Str.lines(raw) {
+        let t = Str.trim(line)
+        if t != "" && !Str.starts_with(t, "--") {
+            clean_lines = push(clean_lines, line)
+        }
+    }
+    let q = Str.trim(Str.join(clean_lines, "\n"))
+    if q == "" {
+        return Result.Err("empty SQL rule")
+    }
+    // Strip a single trailing semicolon if present, reject any internal semicolon (stacked queries)
+    let q_no_semi = if Str.ends_with(q, ";") {
+        Str.trim(Str.substr(q, 0, len(q) - 1))
+    } else {
+        q
+    }
+    if Str.contains(q_no_semi, ";") {
+        return Result.Err("SQL rule must be a single SELECT/WITH query (no semicolons)")
+    }
+    let up = Str.upper(q_no_semi)
+    if !Str.starts_with(up, "SELECT") && !Str.starts_with(up, "WITH") {
+        return Result.Err("SQL rule must start with SELECT or WITH")
+    }
+    let forbidden = ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE", "ATTACH", "DETACH", "PRAGMA", "VACUUM"]
+    for kw in forbidden {
+        if _contains_sql_word(up, kw) {
+            return Result.Err("SQL rule cannot contain '${kw}' (read-only queries only)")
+        }
+    }
+    return Result.Ok(q_no_semi)
 }
 
 // Generate a comprehensive example.dew.toml showcasing all [[rule]] keywords, syntax, Tier 1 checks, and Tier 2 SQL rules.
 pub fn example_dew_toml() -> str {
-	let lines = [
-		"# =============================================================================",
-		"# example.dew.toml — Dew Architecture Rules Showcase & Reference",
-		"#",
-		"# Quick start:",
-		"#   1. Copy or rename this file to `dew.toml` at your project root.",
-		"#   2. Customize or remove the rules below for your codebase.",
-		"#   3. Run `dew check` (or `dew check --reindex`) from your terminal,",
-		"#      or `:check` / `:rules` inside the dew editor.",
-		"#",
-		"# Tip: `dew check` also verifies AST symbol locks created via `dew lock`.",
-		"# =============================================================================",
-		"#",
-		"# SYNTAX & FIELD REFERENCE",
-		"#   Section header : [[rule]]  (other [sections] are ignored)",
-		"#   Comments       : # full-line or inline after a value",
-		"#   Strings        : \"double-quoted\" (supports \\n, \\t, \\\", \\\\)",
-		"#                    'single-quoted' (literal, no escapes)",
-		"#                    \"\"\"...\"\"\" or '''...''' (single-line or multi-line)",
-		"#   Booleans       : true / false",
-		"#   Integers       : whole numbers (e.g. 80, 0)",
-		"#",
-		"# COMMON [[rule]] FIELDS",
-		"#   name           : Rule identifier (optional; defaults to \"rule-1\", \"rule-2\", ...)",
-		"#   files          : Glob of included paths (default \"**\"). Wildcards:",
-		"#                      **  cross-directory   *  within segment   ?  single non-'/' char",
-		"#   except         : Glob of excluded paths (default \"\")",
-		"#   severity       : \"error\" (default, exit 1) | \"warning\" / \"warn\" | \"info\" / \"hint\"",
-		"#   message        : Custom diagnostic message (optional; defaults per check)",
-		"#",
-		"# TIER 1 DECLARATIVE CHECKS (one or more per [[rule]])",
-		"#   forbid_import      = \"mod\"       Forbid matching imports (exact, node:mod, mod/*, mod.*, mod::*)",
-		"#   forbid_call        = \"fn\"        Forbid matching calls (exact, *.fn, *::fn)",
-		"#   forbid_kind        = \"ast_kind\"  Forbid any Tree-sitter AST node kind",
-		"#   max_fn_lines       = 80          Cap function/method declaration length in lines (> 0)",
-		"#   max_reassignments  = 3           Cap writes to a variable in one scope (>= 0; 0 = immutable)",
-		"#   forbid_cycles      = true        Detect circular module imports across indexed files",
-		"#   forbid_unused      = true        Flag unreferenced declarations (v_unreferenced_decls)",
-		"#   forbid_dupes       = true        Flag duplicate declaration bodies by normalized body_hash",
-		"#",
-		"# TIER 2 CUSTOM READ-ONLY SQL CHECK",
-		"#   sql                = \"\"\"...\"\"\"   Read-only SELECT or WITH query against .dew/index.db",
-		"#                                    Returns 2 or 3 columns: (path, line[, message])",
-		"# =============================================================================",
-		"",
-		"# -----------------------------------------------------------------------------",
-		"# TIER 1: Declarative Architecture Rules",
-		"# -----------------------------------------------------------------------------",
-		"",
-		"# 1. Forbid imports in a pure/core layer (with `files` + `except` globs)",
-		"[[rule]]",
-		"name = \"core-no-fs\"",
-		"files = \"src/core/**\"",
-		"except = \"src/core/**/test_*\"",
-		"severity = \"error\"",
-		"forbid_import = \"fs\" # matches fs, node:fs, fs/promises, fs.*, fs::*",
-		"message = \"Core modules must stay pure — perform file I/O in the shell layer\"",
-		"",
-		"# 2. Forbid dangerous or unwanted function/method calls (single-quoted literal strings & \"warn\" alias)",
-		"[[rule]]",
-		"name = \"no-eval\"",
-		"files = 'src/**'",
-		"except = 'src/legacy/*.js'",
-		"severity = 'warn' # alias for \"warning\"",
-		"forbid_call = 'eval' # matches eval(...), obj.eval(...), mod::eval(...)",
-		"message = 'Avoid dynamic eval() calls'",
-		"",
-		"# 3. Forbid a specific Tree-sitter AST node kind",
-		"#    Common kinds: debugger_statement, goto_statement, unsafe_block, with_statement",
-		"[[rule]]",
-		"name = \"no-debugger\"",
-		"files = \"**\"",
-		"severity = \"error\"",
-		"forbid_kind = \"debugger_statement\"",
-		"message = \"Remove debugger statement before committing\"",
-		"",
-		"# 4. Cap function/method length in lines (demonstrating `*` and `?` glob wildcards)",
-		"[[rule]]",
-		"name = \"max-function-length\"",
-		"files = \"src/**\"",
-		"except = \"src/gen_?.ts\" # `?` matches any single non-'/' character",
-		"severity = \"warning\"",
-		"max_fn_lines = 80",
-		"message = \"Keep functions concise (<= 80 lines)\"",
-		"",
-		"# 5. Cap per-scope variable mutations via polyglot variable lifecycle tracking",
-		"#    Use max_reassignments = 0 to forbid any reassignment after initialization.",
-		"[[rule]]",
-		"name = \"limit-variable-mutations\"",
-		"files = \"src/core/**\"",
-		"severity = \"warning\"",
-		"max_reassignments = 3",
-		"message = \"Too many reassignments to the same variable in one scope\"",
-		"",
-		"# 6. Detect circular module imports across indexed workspace files",
-		"[[rule]]",
-		"name = \"no-import-cycles\"",
-		"files = \"src/**\"",
-		"severity = \"error\"",
-		"forbid_cycles = true",
-		"message = \"Break circular module imports\"",
-		"",
-		"# 7. Flag unreferenced declarations (uses \"hint\" alias for \"info\" severity)",
-		"[[rule]]",
-		"name = \"no-unused-decls\"",
-		"files = \"src/**\"",
-		"except = \"**/*_test.*\"",
-		"severity = \"hint\" # alias for \"info\"",
-		"forbid_unused = true",
-		"message = \"Declaration appears unreferenced across the workspace\"",
-		"",
-		"# 8. Flag duplicate function/declaration bodies sharing a normalized AST body_hash",
-		"[[rule]]",
-		"name = \"no-duplicate-bodies\"",
-		"files = \"src/**\"",
-		"except = \"tests/**\"",
-		"severity = \"info\"",
-		"forbid_dupes = true",
-		"message = \"Extract duplicate body into a shared helper\"",
-		"",
-		"# 9. Combine multiple Tier 1 checks under a single scoped architectural boundary",
-		"#    (Omitting `name` is also valid — unnamed rules auto-number as \"rule-N\".)",
-		"[[rule]]",
-		"name = \"strict-domain-boundary\"",
-		"files = \"src/domain/**\"",
-		"except = \"src/domain/fixtures/**\"",
-		"severity = \"error\"",
-		"forbid_import = \"net/http\"",
-		"forbid_call = \"println\"",
-		"forbid_kind = \"unsafe_block\"",
-		"max_fn_lines = 60",
-		"max_reassignments = 2",
-		"message = \"Domain boundary violation (must stay pure, safe, and concise)\"",
-		"",
-		"# -----------------------------------------------------------------------------",
-		"# TIER 2: Custom Read-Only SQL Rules (queried against .dew/index.db)",
-		"#",
-		"# Enforced strictly read-only (SELECT / WITH only, no stacked `;`, plus",
-		"# SQLite PRAGMA query_only = ON). `files` and `except` also filter SQL rows.",
-		"#",
-		"# Available tables:",
-		"#   ts_files(id, path, lang, mtime, size, has_error, indexed_ms)",
-		"#   ts_nodes(id, file_id, local_id, parent_local_id, kind, name,",
-		"#            start_line, start_col, end_line, end_col, is_decl, is_ref,",
-		"#            sig_hash, body_hash, doc, doc_start_line)",
-		"#   ts_edges(id, file_id, src_local_id, src_name, dst_name, dst_raw, kind, line, col)",
-		"#   ts_var_events(id, file_id, scope_id, name, event_kind, ordinal, version, line, col)",
-		"#     -- event_kind is 'init', 'assign', or 'field_assign'",
-		"#",
-		"# Available views:",
-		"#   v_decls(path, lang, kind, name, start_line, start_col, end_line, end_col,",
-		"#           sig_hash, body_hash, doc, doc_start_line)",
-		"#   v_refs(path, lang, kind, name, start_line, start_col)",
-		"#   v_imports(path, lang, kind, module, start_line)",
-		"#   v_callers(callee, caller, caller_path, call_line, dst_raw)",
-		"#   v_callees(caller, caller_path, callee, dst_raw, call_line)",
-		"#   v_unreferenced_decls(path, lang, kind, name, start_line)",
-		"#   v_duplicates(body_hash, copies, locations)",
-		"#   v_var_lifecycle(path, lang, scope_id, name, event_kind, ordinal, version, line, col)",
-		"#   v_reassigned_symbols(path, scope_id, name, writes, first_line, last_line)",
-		"# -----------------------------------------------------------------------------",
-		"",
-		"# 10. 2-column SELECT (path, line) using `message` fallback + triple-double-quoted SQL",
-		"[[rule]]",
-		"name = \"sql-no-parse-errors\"",
-		"files = \"src/**\"",
-		"severity = \"error\"",
-		"sql = \"\"\"",
-		"-- Flag any indexed file where Tree-sitter reported a syntax error",
-		"SELECT path, 1",
-		"FROM ts_files",
-		"WHERE has_error = 1;",
-		"\"\"\"",
-		"message = \"File contains a Tree-sitter syntax error\"",
-		"",
-		"# 11. 3-column SELECT (path, line, message) with dynamic per-row diagnostic text",
-		"[[rule]]",
-		"name = \"sql-doc-large-functions\"",
-		"files = \"src/**\"",
-		"except = \"tests/**\"",
-		"severity = \"warning\"",
-		"sql = \"\"\"",
-		"-- Require a leading doc comment on functions/methods longer than 25 lines",
-		"SELECT",
-		"    path,",
-		"    start_line,",
-		"    kind || ' ' || name || ' (' || (end_line - start_line + 1) || ' lines) is missing a doc comment'",
-		"FROM v_decls",
-		"WHERE (kind LIKE '%function%' OR kind LIKE '%method%')",
-		"  AND (end_line - start_line + 1) > 25",
-		"  AND TRIM(doc) = ''",
-		"\"\"\"",
-		"",
-		"# 12. WITH CTE query using triple-single-quoted literal string ('''...''')",
-		"[[rule]]",
-		"name = \"sql-high-fanout\"",
-		"files = \"src/**\"",
-		"severity = \"info\"",
-		"sql = '''",
-		"-- Flag functions calling more than 12 distinct symbols across the call graph",
-		"WITH fanout AS (",
-		"    SELECT caller_path, caller, COUNT(DISTINCT callee) AS n_callees, MIN(call_line) AS first_call",
-		"    FROM v_callees",
-		"    GROUP BY caller_path, caller",
-		")",
-		"SELECT",
-		"    caller_path,",
-		"    first_call,",
-		"    caller || ' calls ' || n_callees || ' distinct symbols (consider splitting)'",
-		"FROM fanout",
-		"WHERE n_callees > 12",
-		"'''",
-		"",
-		"# 13. Compact single-line triple-quoted SQL rule over v_imports",
-		"[[rule]]",
-		"name = \"sql-data-no-ui-import\"",
-		"files = \"src/data/**\"",
-		"severity = \"error\"",
-		"sql = \"\"\"SELECT path, start_line, 'data layer must not import ui module: ' || module FROM v_imports WHERE module LIKE '%/ui%' OR module LIKE 'ui.%'\"\"\"",
-	]
-	return Str.join(lines, "\n") + "\n"
+    let lines = ["# =============================================================================", "# example.dew.toml — Dew Architecture Rules Showcase & Reference", "#", "# Quick start:", "#   1. Copy or rename this file to `dew.toml` at your project root.", "#   2. Customize or remove the rules below for your codebase.", "#   3. Run `dew check` (or `dew check --reindex`) from your terminal,", "#      or `:check` / `:rules` inside the dew editor.", "#", "# Tip: `dew check` also verifies AST symbol locks created via `dew lock`.", "# =============================================================================", "#", "# SYNTAX & FIELD REFERENCE", "#   Section header : [[rule]]  (other [sections] are ignored)", "#   Comments       : # full-line or inline after a value", "#   Strings        : \"double-quoted\" (supports \\n, \\t, \\\", \\\\)", "#                    'single-quoted' (literal, no escapes)", "#                    \"\"\"...\"\"\" or '''...''' (single-line or multi-line)", "#   Booleans       : true / false", "#   Integers       : whole numbers (e.g. 80, 0)", "#", "# COMMON [[rule]] FIELDS", "#   name           : Rule identifier (optional; defaults to \"rule-1\", \"rule-2\", ...)", "#   files          : Glob of included paths (default \"**\"). Wildcards:", "#                      **  cross-directory   *  within segment   ?  single non-'/' char", "#   except         : Glob of excluded paths (default \"\")", "#   severity       : \"error\" (default, exit 1) | \"warning\" / \"warn\" | \"info\" / \"hint\"", "#   message        : Custom diagnostic message (optional; defaults per check)", "#", "# TIER 1 DECLARATIVE CHECKS (one or more per [[rule]])", "#   forbid_import      = \"mod\"       Forbid matching imports (exact, node:mod, mod/*, mod.*, mod::*)", "#   forbid_call        = \"fn\"        Forbid matching calls (exact, *.fn, *::fn)", "#   forbid_kind        = \"ast_kind\"  Forbid any Tree-sitter AST node kind", "#   max_fn_lines       = 80          Cap function/method declaration length in lines (> 0)", "#   max_reassignments  = 3           Cap writes to a variable in one scope (>= 0; 0 = immutable)", "#   forbid_cycles      = true        Detect circular module imports across indexed files", "#   forbid_unused      = true        Flag unreferenced declarations (v_unreferenced_decls)", "#   forbid_dupes       = true        Flag duplicate declaration bodies by normalized body_hash", "#", "# TIER 2 CUSTOM READ-ONLY SQL CHECK", "#   sql                = \"\"\"...\"\"\"   Read-only SELECT or WITH query against .dew/index.db", "#                                    Returns 2 or 3 columns: (path, line[, message])", "# =============================================================================", "", "# -----------------------------------------------------------------------------", "# TIER 1: Declarative Architecture Rules", "# -----------------------------------------------------------------------------", "", "# 1. Forbid imports in a pure/core layer (with `files` + `except` globs)", "[[rule]]", "name = \"core-no-fs\"", "files = \"src/core/**\"", "except = \"src/core/**/test_*\"", "severity = \"error\"", "forbid_import = \"fs\" # matches fs, node:fs, fs/promises, fs.*, fs::*", "message = \"Core modules must stay pure — perform file I/O in the shell layer\"", "", "# 2. Forbid dangerous or unwanted function/method calls (single-quoted literal strings & \"warn\" alias)", "[[rule]]", "name = \"no-eval\"", "files = 'src/**'", "except = 'src/legacy/*.js'", "severity = 'warn' # alias for \"warning\"", "forbid_call = 'eval' # matches eval(...), obj.eval(...), mod::eval(...)", "message = 'Avoid dynamic eval() calls'", "", "# 3. Forbid a specific Tree-sitter AST node kind", "#    Common kinds: debugger_statement, goto_statement, unsafe_block, with_statement", "[[rule]]", "name = \"no-debugger\"", "files = \"**\"", "severity = \"error\"", "forbid_kind = \"debugger_statement\"", "message = \"Remove debugger statement before committing\"", "", "# 4. Cap function/method length in lines (demonstrating `*` and `?` glob wildcards)", "[[rule]]", "name = \"max-function-length\"", "files = \"src/**\"", "except = \"src/gen_?.ts\" # `?` matches any single non-'/' character", "severity = \"warning\"", "max_fn_lines = 80", "message = \"Keep functions concise (<= 80 lines)\"", "", "# 5. Cap per-scope variable mutations via polyglot variable lifecycle tracking", "#    Use max_reassignments = 0 to forbid any reassignment after initialization.", "[[rule]]", "name = \"limit-variable-mutations\"", "files = \"src/core/**\"", "severity = \"warning\"", "max_reassignments = 3", "message = \"Too many reassignments to the same variable in one scope\"", "", "# 6. Detect circular module imports across indexed workspace files", "[[rule]]", "name = \"no-import-cycles\"", "files = \"src/**\"", "severity = \"error\"", "forbid_cycles = true", "message = \"Break circular module imports\"", "", "# 7. Flag unreferenced declarations (uses \"hint\" alias for \"info\" severity)", "[[rule]]", "name = \"no-unused-decls\"", "files = \"src/**\"", "except = \"**/*_test.*\"", "severity = \"hint\" # alias for \"info\"", "forbid_unused = true", "message = \"Declaration appears unreferenced across the workspace\"", "", "# 8. Flag duplicate function/declaration bodies sharing a normalized AST body_hash", "[[rule]]", "name = \"no-duplicate-bodies\"", "files = \"src/**\"", "except = \"tests/**\"", "severity = \"info\"", "forbid_dupes = true", "message = \"Extract duplicate body into a shared helper\"", "", "# 9. Combine multiple Tier 1 checks under a single scoped architectural boundary", "#    (Omitting `name` is also valid — unnamed rules auto-number as \"rule-N\".)", "[[rule]]", "name = \"strict-domain-boundary\"", "files = \"src/domain/**\"", "except = \"src/domain/fixtures/**\"", "severity = \"error\"", "forbid_import = \"net/http\"", "forbid_call = \"println\"", "forbid_kind = \"unsafe_block\"", "max_fn_lines = 60", "max_reassignments = 2", "message = \"Domain boundary violation (must stay pure, safe, and concise)\"", "", "# -----------------------------------------------------------------------------", "# TIER 2: Custom Read-Only SQL Rules (queried against .dew/index.db)", "#", "# Enforced strictly read-only (SELECT / WITH only, no stacked `;`, plus", "# SQLite PRAGMA query_only = ON). `files` and `except` also filter SQL rows.", "#", "# Available tables:", "#   ts_files(id, path, lang, mtime, size, has_error, indexed_ms)", "#   ts_nodes(id, file_id, local_id, parent_local_id, kind, name,", "#            start_line, start_col, end_line, end_col, is_decl, is_ref,", "#            sig_hash, body_hash, doc, doc_start_line)", "#   ts_edges(id, file_id, src_local_id, src_name, dst_name, dst_raw, kind, line, col)", "#   ts_var_events(id, file_id, scope_id, name, event_kind, ordinal, version, line, col)", "#     -- event_kind is 'init', 'assign', or 'field_assign'", "#", "# Available views:", "#   v_decls(path, lang, kind, name, start_line, start_col, end_line, end_col,", "#           sig_hash, body_hash, doc, doc_start_line)", "#   v_refs(path, lang, kind, name, start_line, start_col)", "#   v_imports(path, lang, kind, module, start_line)", "#   v_callers(callee, caller, caller_path, call_line, dst_raw)", "#   v_callees(caller, caller_path, callee, dst_raw, call_line)", "#   v_unreferenced_decls(path, lang, kind, name, start_line)", "#   v_duplicates(body_hash, copies, locations)", "#   v_var_lifecycle(path, lang, scope_id, name, event_kind, ordinal, version, line, col)", "#   v_reassigned_symbols(path, scope_id, name, writes, first_line, last_line)", "# -----------------------------------------------------------------------------", "", "# 10. 2-column SELECT (path, line) using `message` fallback + triple-double-quoted SQL", "[[rule]]", "name = \"sql-no-parse-errors\"", "files = \"src/**\"", "severity = \"error\"", "sql = \"\"\"", "-- Flag any indexed file where Tree-sitter reported a syntax error", "SELECT path, 1", "FROM ts_files", "WHERE has_error = 1;", "\"\"\"", "message = \"File contains a Tree-sitter syntax error\"", "", "# 11. 3-column SELECT (path, line, message) with dynamic per-row diagnostic text", "[[rule]]", "name = \"sql-doc-large-functions\"", "files = \"src/**\"", "except = \"tests/**\"", "severity = \"warning\"", "sql = \"\"\"", "-- Require a leading doc comment on functions/methods longer than 25 lines", "SELECT", "    path,", "    start_line,", "    kind || ' ' || name || ' (' || (end_line - start_line + 1) || ' lines) is missing a doc comment'", "FROM v_decls", "WHERE (kind LIKE '%function%' OR kind LIKE '%method%')", "  AND (end_line - start_line + 1) > 25", "  AND TRIM(doc) = ''", "\"\"\"", "", "# 12. WITH CTE query using triple-single-quoted literal string ('''...''')", "[[rule]]", "name = \"sql-high-fanout\"", "files = \"src/**\"", "severity = \"info\"", "sql = '''", "-- Flag functions calling more than 12 distinct symbols across the call graph", "WITH fanout AS (", "    SELECT caller_path, caller, COUNT(DISTINCT callee) AS n_callees, MIN(call_line) AS first_call", "    FROM v_callees", "    GROUP BY caller_path, caller", ")", "SELECT", "    caller_path,", "    first_call,", "    caller || ' calls ' || n_callees || ' distinct symbols (consider splitting)'", "FROM fanout", "WHERE n_callees > 12", "'''", "", "# 13. Compact single-line triple-quoted SQL rule over v_imports", "[[rule]]", "name = \"sql-data-no-ui-import\"", "files = \"src/data/**\"", "severity = \"error\"", "sql = \"\"\"SELECT path, start_line, 'data layer must not import ui module: ' || module FROM v_imports WHERE module LIKE '%/ui%' OR module LIKE 'ui.%'\"\"\""]
+    return Str.join(lines, "\n") + "\n"
 }
 
 expect {
-	let raw = example_dew_toml()
-	match parse_dew_toml(raw) {
-		Result.Ok(rs) => {
-			var has_import = false
-			var has_call = false
-			var has_kind = false
-			var has_max_lines = false
-			var has_max_reassign = false
-			var has_cycles = false
-			var has_unused = false
-			var has_dupes = false
-			var has_sql_select = false
-			var has_sql_with = false
-			var has_err_sev = false
-			var has_warn_sev = false
-			var has_info_sev = false
-			var all_sql_ok = true
-			for r in rs {
-				if r.forbid_import != "" {
-					has_import = true
-				}
-				if r.forbid_call != "" {
-					has_call = true
-				}
-				if r.forbid_kind != "" {
-					has_kind = true
-				}
-				if r.max_fn_lines > 0 {
-					has_max_lines = true
-				}
-				if r.max_reassignments >= 0 {
-					has_max_reassign = true
-				}
-				if r.forbid_cycles {
-					has_cycles = true
-				}
-				if r.forbid_unused {
-					has_unused = true
-				}
-				if r.forbid_dupes {
-					has_dupes = true
-				}
-				if r.severity == 1 {
-					has_err_sev = true
-				} else if r.severity == 2 {
-					has_warn_sev = true
-				} else if r.severity == 3 {
-					has_info_sev = true
-				}
-				if r.sql_query != "" {
-					match validate_readonly_sql(r.sql_query) {
-						Result.Ok(q) => {
-							let up = Str.upper(q)
-							if Str.starts_with(up, "SELECT") {
-								has_sql_select = true
-							}
-							if Str.starts_with(up, "WITH") {
-								has_sql_with = true
-							}
-						},
-						Result.Err(_) => {
-							all_sql_ok = false
-						},
-					}
-				}
-			}
-			len(rs) == 13 && has_import && has_call && has_kind && has_max_lines && has_max_reassign && has_cycles && has_unused && has_dupes && has_sql_select && has_sql_with && has_err_sev && has_warn_sev && has_info_sev && all_sql_ok
-		},
-		Result.Err(_) => false,
-	}
+    let raw = example_dew_toml()
+    match parse_dew_toml(raw) {
+        Result.Ok(rs) => {
+            var has_import = false
+            var has_call = false
+            var has_kind = false
+            var has_max_lines = false
+            var has_max_reassign = false
+            var has_cycles = false
+            var has_unused = false
+            var has_dupes = false
+            var has_sql_select = false
+            var has_sql_with = false
+            var has_err_sev = false
+            var has_warn_sev = false
+            var has_info_sev = false
+            var all_sql_ok = true
+            for r in rs {
+                if r.forbid_import != "" {
+                    has_import = true
+                }
+                if r.forbid_call != "" {
+                    has_call = true
+                }
+                if r.forbid_kind != "" {
+                    has_kind = true
+                }
+                if r.max_fn_lines > 0 {
+                    has_max_lines = true
+                }
+                if r.max_reassignments >= 0 {
+                    has_max_reassign = true
+                }
+                if r.forbid_cycles {
+                    has_cycles = true
+                }
+                if r.forbid_unused {
+                    has_unused = true
+                }
+                if r.forbid_dupes {
+                    has_dupes = true
+                }
+                if r.severity == 1 {
+                    has_err_sev = true
+                } else if r.severity == 2 {
+                    has_warn_sev = true
+                } else if r.severity == 3 {
+                    has_info_sev = true
+                }
+                if r.sql_query != "" {
+                    match validate_readonly_sql(r.sql_query) {
+                        Result.Ok(q) => {
+                            let up = Str.upper(q)
+                            if Str.starts_with(up, "SELECT") {
+                                has_sql_select = true
+                            }
+                            if Str.starts_with(up, "WITH") {
+                                has_sql_with = true
+                            }
+                        },
+                        Result.Err(_) => {
+                            all_sql_ok = false
+                        },
+                    }
+                }
+            }
+            len(rs) == 13 && has_import && has_call && has_kind && has_max_lines && has_max_reassign && has_cycles && has_unused && has_dupes && has_sql_select && has_sql_with && has_err_sev && has_warn_sev && has_info_sev && all_sql_ok
+        },
+        Result.Err(_) => false,
+    }
 }
 
 expect {
-	let toml = "[[rule]]\nname = \"core-no-fs\"\nfiles = \"src/core/**\"\nexcept = \"src/core/test_*\"\nforbid_import = \"node:fs\"\nmessage = \"No fs in core\"\n\n[[rule]]\nname = \"long-fn\"\nseverity = \"warning\"\nmax_fn_lines = 50\n\n[[rule]]\nname = \"custom-sql\"\nsql = \"\"\"\nSELECT f.path, n.start_line, n.name\nFROM ts_nodes n JOIN ts_files f ON f.id = n.file_id\nWHERE n.kind = 'debugger_statement'\n\"\"\"\nmessage = \"Remove debugger\"\n"
-	match parse_dew_toml(toml) {
-		Result.Ok(rs) => {
-			len(rs) == 3 && rs[0].name == "core-no-fs" && rs[0].forbid_import == "node:fs" && rs[0].severity == 1 && rs[1].max_fn_lines == 50 && rs[1].severity == 2 && Str.contains(rs[2].sql_query, "debugger_statement")
-		},
-		Result.Err(_) => false,
-	}
+    let toml = "[[rule]]\nname = \"core-no-fs\"\nfiles = \"src/core/**\"\nexcept = \"src/core/test_*\"\nforbid_import = \"node:fs\"\nmessage = \"No fs in core\"\n\n[[rule]]\nname = \"long-fn\"\nseverity = \"warning\"\nmax_fn_lines = 50\n\n[[rule]]\nname = \"custom-sql\"\nsql = \"\"\"\nSELECT f.path, n.start_line, n.name\nFROM ts_nodes n JOIN ts_files f ON f.id = n.file_id\nWHERE n.kind = 'debugger_statement'\n\"\"\"\nmessage = \"Remove debugger\"\n"
+    match parse_dew_toml(toml) {
+        Result.Ok(rs) => {
+            len(rs) == 3 && rs[0].name == "core-no-fs" && rs[0].forbid_import == "node:fs" && rs[0].severity == 1 && rs[1].max_fn_lines == 50 && rs[1].severity == 2 && Str.contains(rs[2].sql_query, "debugger_statement")
+        },
+        Result.Err(_) => false,
+    }
 }
 
 expect {
-	glob_match("src/core/**", "src/core/math.ts") && glob_match("src/core/**", "src/core/a/b.ts") && !glob_match("src/core/**", "src/shell/io.ts") && glob_match("src/**/test_*.py", "src/test_app.py") && glob_match("src/**/test_*.py", "src/sub/test_app.py")
+    glob_match("src/core/**", "src/core/math.ts") && glob_match("src/core/**", "src/core/a/b.ts") && !glob_match("src/core/**", "src/shell/io.ts") && glob_match("src/**/test_*.py", "src/test_app.py") && glob_match("src/**/test_*.py", "src/sub/test_app.py")
 }
 
 expect {
-	let ok1 = match validate_readonly_sql("SELECT path, start_line FROM v_imports;") {
-		Result.Ok(_) => true,
-		Result.Err(_) => false,
-	}
-	let bad1 = match validate_readonly_sql("DELETE FROM ts_nodes") {
-		Result.Ok(_) => false,
-		Result.Err(_) => true,
-	}
-	let bad2 = match validate_readonly_sql("SELECT 1; DROP TABLE ts_nodes") {
-		Result.Ok(_) => false,
-		Result.Err(_) => true,
-	}
-	ok1 && bad1 && bad2
+    let ok1 = match validate_readonly_sql("SELECT path, start_line FROM v_imports;") {
+        Result.Ok(_) => true,
+        Result.Err(_) => false,
+    }
+    let bad1 = match validate_readonly_sql("DELETE FROM ts_nodes") {
+        Result.Ok(_) => false,
+        Result.Err(_) => true,
+    }
+    let bad2 = match validate_readonly_sql("SELECT 1; DROP TABLE ts_nodes") {
+        Result.Ok(_) => false,
+        Result.Err(_) => true,
+    }
+    ok1 && bad1 && bad2
 }

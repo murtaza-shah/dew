@@ -1,0 +1,2018 @@
+import ast_db
+import core.apply_parse
+import core.oil
+import core.pbt_gen
+import core.pbt_mutate
+import core.pbt_scaffold
+import core.pbt_spec
+import core.pbt_wire
+import core.rules_parse
+import pbt_store
+import std.Array
+import std.Db
+import std.Fs
+import std.Http
+import std.Json
+import std.Map
+import std.Os
+import std.Prop
+import std.Set
+import std.Str
+import std.Test
+import std.Time
+import ts_client
+
+extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn taza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn taza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn taza_db_step!(stmt: Db.Stmt) -> i64
+extern fn taza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn taza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+pub struct TargetReport {
+    name: str,
+    kind: str,
+    passed: bool,
+    cases_run: i64,
+    duration_ms: i64,
+    regressions_ok: i64,
+    regressions_fixed: i64,
+    failure_id: i64,
+    seed: i64,
+    shrinks: i64,
+    message: str,
+    counterexample: str,
+    cov_edges: i64,
+    corpus_size: i64,
+}
+
+// ==================== PERSISTENT NDJSON WORKER + WATCHDOG ====================
+struct WorkerHandle {
+    argv: [str],
+    timeout_ms: i64,
+    proc: Cell<Option<Os.Proc>>,
+    req_seq: Cell<i64>,
+    timed_out: Cell<bool>,
+}
+
+fn _worker_new!(argv: [str], timeout_ms: i64) -> WorkerHandle {
+    let empty_p: Option<Os.Proc> = Option.None
+    return WorkerHandle {
+        argv: argv,
+        timeout_ms: timeout_ms,
+        proc: cell_new!(empty_p),
+        req_seq: cell_new!(0),
+        timed_out: cell_new!(false),
+    }
+}
+
+fn _worker_kill!(w: WorkerHandle) -> void {
+    match cell_get!(w.proc) {
+        Option.Some(p) => {
+            Os.proc_kill!(p)
+            let _ = Os.proc_wait!(p)
+            cell_set!(w.proc, Option.None)
+        },
+        Option.None => {},
+    }
+}
+
+fn _worker_ensure!(w: WorkerHandle) -> Result<Os.Proc, str> {
+    match cell_get!(w.proc) {
+        Option.Some(p) => return Result.Ok(p),
+        Option.None => {},
+    }
+    if len(w.argv) == 0 {
+        return Result.Err("empty worker command")
+    }
+    let p = Os.spawn_proc!(w.argv[0], Array.drop(w.argv, 1))?
+    cell_set!(w.proc, Option.Some(p))
+    return Result.Ok(p)
+}
+
+fn _spawn_watchdog!(proc: Os.Proc, req_seq: Cell<i64>, timed_out: Cell<bool>, my_seq: i64, timeout_ms: i64) -> void {
+    if timeout_ms <= 0 {
+        return
+    }
+    let _t = spawn || {
+        var elapsed = 0
+        let step = 20
+        while elapsed < timeout_ms {
+            if cell_get!(req_seq) != my_seq {
+                return
+            }
+            let rem = timeout_ms - elapsed
+            Time.sleep_ms!(if rem < step {
+                rem
+            } else {
+                step
+            })
+            elapsed += step
+        }
+        if cell_get!(req_seq) == my_seq {
+            cell_set!(timed_out, true)
+            Os.proc_kill!(proc)
+        }
+    }
+}
+
+fn _worker_call!(w: WorkerHandle, line: str) -> Result<pbt_wire.WorkerReply, str> {
+    let p = _worker_ensure!(w)?
+    let my_seq = cell_get!(w.req_seq) + 1
+    cell_set!(w.req_seq, my_seq)
+    cell_set!(w.timed_out, false)
+    _spawn_watchdog!(p, w.req_seq, w.timed_out, my_seq, w.timeout_ms)
+    match Os.proc_write!(p, line) {
+        Result.Err(e) => {
+            cell_set!(w.req_seq, my_seq + 1)
+            _worker_kill!(w)
+            return Result.Err("worker write failed: ${e}")
+        },
+        Result.Ok(_) => {},
+    }
+    let resp_res = Os.proc_read_line!(p)
+    cell_set!(w.req_seq, my_seq + 1)
+    if cell_get!(w.timed_out) {
+        _worker_kill!(w)
+        return Result.Err("timeout after ${w.timeout_ms}ms")
+    }
+    return match resp_res {
+        Result.Ok(opt_line) => match opt_line {
+            Option.Some(rline) => pbt_wire.decode_reply(rline),
+            Option.None => {
+                _worker_kill!(w)
+                Result.Err("worker exited or crashed (EOF)")
+            },
+        },
+        Result.Err(e) => {
+            _worker_kill!(w)
+            Result.Err("worker read failed: ${e}")
+        },
+    }
+}
+
+// ==================== TIER 0: CLI + HTTP RUNNERS ====================
+fn _exec_cmd_stdin!(argv: [str], stdin_data: str, timeout_ms: i64) -> Result<(i64, str), str> {
+    if len(argv) == 0 {
+        return Result.Err("empty cmd")
+    }
+    let p = Os.spawn_proc!(argv[0], Array.drop(argv, 1))?
+    let seq_cell = cell_new!(1)
+    let to_cell = cell_new!(false)
+    _spawn_watchdog!(p, seq_cell, to_cell, 1, timeout_ms)
+    if stdin_data != "" {
+        let _ = Os.proc_write!(p, stdin_data)
+    }
+    Os.proc_close_stdin!(p)
+    var chunks: [str] = []
+    while true {
+        match Os.proc_read!(p, 8192) {
+            Result.Ok(opt_chunk) => match opt_chunk {
+                Option.Some(chunk) => {
+                    if chunk == "" {
+                        break
+                    }
+                    chunks = push(chunks, chunk)
+                },
+                Option.None => break,
+            },
+            Result.Err(_) => break,
+        }
+    }
+    let status = match Os.proc_wait!(p) {
+        Result.Ok(code) => code,
+        Result.Err(_) => -1,
+    }
+    cell_set!(seq_cell, 2)
+    if cell_get!(to_cell) {
+        return Result.Err("timeout after ${timeout_ms}ms")
+    }
+    return Result.Ok((status, Str.join(chunks, "")))
+}
+
+fn _is_crash_status(status: i64) -> bool {
+    return status < 0 || status >= 128
+}
+
+fn _eval_cli_oracle!(spec: pbt_spec.PbtSpec, cmd: [str], val: pbt_gen.JsonVal) -> (Prop.Verdict, str) {
+    let payload = if spec.stdin_mode == "json" {
+        pbt_gen.json_encode(val)
+    } else {
+        pbt_gen.raw_payload(val)
+    }
+    let (st1, out1) = match _exec_cmd_stdin!(cmd, payload, spec.timeout_ms) {
+        Result.Ok(p) => p,
+        Result.Err(e) => return (Prop.Verdict.Fail(e), "err"),
+    }
+    let obs = "s${st1}:l${len(out1) / 32}"
+    if _is_crash_status(st1) {
+        return (Prop.Verdict.Fail("process crashed with exit code ${st1}"), obs)
+    }
+    return match spec.oracle {
+        pbt_spec.OracleKind.NoCrash => (Prop.Verdict.Pass, obs),
+        pbt_spec.OracleKind.ExitZero => if st1 == 0 {
+            (Prop.Verdict.Pass, obs)
+        } else {
+            (Prop.Verdict.Fail("command exited with non-zero status ${st1}"), obs)
+        },
+        pbt_spec.OracleKind.Idempotent => {
+            if st1 != 0 {
+                (Prop.Verdict.Pass, obs)
+            } else {
+                match _exec_cmd_stdin!(cmd, out1, spec.timeout_ms) {
+                    Result.Ok(p2) => {
+                        if p2.0 != 0 {
+                            (Prop.Verdict.Fail("second pass exited with status ${p2.0}"), obs)
+                        } else if p2.1 != out1 {
+                            (Prop.Verdict.Fail("not idempotent: f(f(x)) != f(x)"), obs)
+                        } else {
+                            (Prop.Verdict.Pass, obs)
+                        }
+                    },
+                    Result.Err(e) => (Prop.Verdict.Fail("second pass failed: ${e}"), obs),
+                }
+            }
+        },
+        pbt_spec.OracleKind.Roundtrip(inv_cmd) => {
+            if st1 != 0 {
+                (Prop.Verdict.Pass, obs)
+            } else {
+                match _exec_cmd_stdin!(inv_cmd, out1, spec.timeout_ms) {
+                    Result.Ok(p2) => {
+                        if p2.0 != 0 {
+                            (Prop.Verdict.Fail("inverse_cmd exited with status ${p2.0}"), obs)
+                        } else if p2.1 != payload {
+                            (Prop.Verdict.Fail("roundtrip mismatch: decode(encode(x)) != x"), obs)
+                        } else {
+                            (Prop.Verdict.Pass, obs)
+                        }
+                    },
+                    Result.Err(e) => (Prop.Verdict.Fail("inverse_cmd failed: ${e}"), obs),
+                }
+            }
+        },
+        pbt_spec.OracleKind.Differential(ocmd) => {
+            match _exec_cmd_stdin!(ocmd, payload, spec.timeout_ms) {
+                Result.Ok(po) => {
+                    if st1 != po.0 {
+                        (Prop.Verdict.Fail("differential status mismatch: sut=${st1} vs oracle=${po.0}"), obs)
+                    } else if out1 != po.1 {
+                        (Prop.Verdict.Fail("differential output mismatch (sut ${len(out1)}B vs oracle ${len(po.1)}B)"), obs)
+                    } else {
+                        (Prop.Verdict.Pass, obs)
+                    }
+                },
+                Result.Err(e) => (Prop.Verdict.Fail("oracle_cmd failed: ${e}"), obs),
+            }
+        },
+        _ => (Prop.Verdict.Pass, obs),
+    }
+}
+
+fn _eval_http!(hs: pbt_spec.HttpSpec, body: str, is_json: bool, timeout_ms: i64) -> (Prop.Verdict, str) {
+    var hdrs: Map<str, str> = Map.new()
+    var has_ct = false
+    for kv in hs.headers {
+        hdrs = Map.set(hdrs, kv.0, kv.1)
+        if Str.lower(kv.0) == "content-type" {
+            has_ct = true
+        }
+    }
+    if !has_ct && is_json {
+        hdrs = Map.set(hdrs, "Content-Type", "application/json")
+    }
+    let base = Http.request_new(hs.method, hs.url)
+    let req = Http.ClientReq {
+        ..base,
+        headers: hdrs,
+        body: body,
+        timeout_ms: if timeout_ms > 0 {
+            timeout_ms
+        } else {
+            2000
+        },
+    }
+    return match Http.send!(req) {
+        Result.Err(e) => (Prop.Verdict.Fail("HTTP error: ${e}"), "http_err"),
+        Result.Ok(res) => {
+            let jkind = match Json.parse(res.body) {
+                Result.Ok(jv) => Json.kind(jv),
+                Result.Err(_) => "nonjson",
+            }
+            let obs = "http:${res.status}:${jkind}:${len(res.body) / 64}"
+            for bad in hs.forbid_status {
+                if res.status == bad {
+                    let snip = if len(res.body) > 120 {
+                        Str.substr(res.body, 0, 120) + "..."
+                    } else {
+                        res.body
+                    }
+                    return (Prop.Verdict.Fail("forbidden HTTP ${res.status}: ${snip}"), obs)
+                }
+            }
+            if hs.expect_json && jkind == "nonjson" {
+                return (Prop.Verdict.Fail("expected JSON response (HTTP ${res.status}), got invalid JSON"), obs)
+            }
+            (Prop.Verdict.Pass, obs)
+        },
+    }
+}
+
+// ==================== 3-PASS TAPE & RAW-BYTE SHRINKERS ====================
+pub fn shrink_tape_io!(init_choices: [i64], init_spans: [Prop.Span], max_shrinks: i64, probe: fn([i64]) => Option<([i64], [Prop.Span])>) -> ([i64], i64) {
+    var best = init_choices
+    var spans = init_spans
+    var shrinks = 0
+    if max_shrinks <= 0 {
+        return (best, 0)
+    }
+    var improved = true
+    while improved && shrinks < max_shrinks {
+        improved = false
+        // Pass 1: delete whole spans from tail to head
+        var si = len(spans) - 1
+        while si >= 0 && shrinks < max_shrinks {
+            let sp = spans[si]
+            if sp.start >= 0 && sp.end > sp.start && sp.end <= len(best) {
+                let cand = pbt_mutate.splice_out(best, sp.start, sp.end)
+                if len(cand) < len(best) {
+                    match probe(cand) {
+                        Option.Some(res) => {
+                            if pbt_mutate.is_smaller_tape(res.0, best) {
+                                best = res.0
+                                spans = res.1
+                                shrinks += 1
+                                improved = true
+                                break
+                            }
+                        },
+                        Option.None => {},
+                    }
+                }
+            }
+            si -= 1
+        }
+        if improved {
+            continue
+        }
+        // Pass 2: binary-search chunk deletion
+        var chunk = len(best) / 2
+        while chunk >= 1 && shrinks < max_shrinks && !improved {
+            var pos = len(best) - chunk
+            while pos >= 0 && shrinks < max_shrinks {
+                let cand = pbt_mutate.splice_out(best, pos, pos + chunk)
+                match probe(cand) {
+                    Option.Some(res) => {
+                        if pbt_mutate.is_smaller_tape(res.0, best) {
+                            best = res.0
+                            spans = res.1
+                            shrinks += 1
+                            improved = true
+                            break
+                        }
+                    },
+                    Option.None => {},
+                }
+                pos -= chunk
+            }
+            chunk = chunk / 2
+        }
+        if improved {
+            continue
+        }
+        // Pass 3: binary-search individual choice values toward 0
+        var ci = 0
+        while ci < len(best) && shrinks < max_shrinks {
+            let cur_v = best[ci]
+            if cur_v > 0 {
+                let zero_cand = Array.set(best, ci, 0)
+                match probe(zero_cand) {
+                    Option.Some(res) => {
+                        if pbt_mutate.is_smaller_tape(res.0, best) {
+                            best = res.0
+                            spans = res.1
+                            shrinks += 1
+                            improved = true
+                            break
+                        }
+                    },
+                    Option.None => {
+                        var lo = 0
+                        var hi = cur_v
+                        while hi - lo > 1 && shrinks < max_shrinks {
+                            let mid = lo + (hi - lo) / 2
+                            let mid_cand = Array.set(best, ci, mid)
+                            match probe(mid_cand) {
+                                Option.Some(res2) => {
+                                    if pbt_mutate.is_smaller_tape(res2.0, best) {
+                                        best = res2.0
+                                        spans = res2.1
+                                        shrinks += 1
+                                        improved = true
+                                        hi = mid
+                                    } else {
+                                        lo = mid
+                                    }
+                                },
+                                Option.None => {
+                                    lo = mid
+                                },
+                            }
+                        }
+                        if improved {
+                            break
+                        }
+                    },
+                }
+            }
+            ci += 1
+        }
+    }
+    return (best, shrinks)
+}
+
+fn _shrink_bytes_io!(raw: str, max_shrinks: i64, still_fails: fn(str) => bool) -> (str, i64) {
+    var best = raw
+    var shrinks = 0
+    var chunk = len(best) / 2
+    while chunk >= 1 && shrinks < max_shrinks {
+        var progressed = false
+        var pos = len(best) - chunk
+        while pos >= 0 && shrinks < max_shrinks {
+            let cand = Str.substr(best, 0, pos) + Str.substr(best, pos + chunk, len(best) - pos - chunk)
+            if still_fails(cand) {
+                best = cand
+                shrinks += 1
+                progressed = true
+                break
+            }
+            pos -= chunk
+        }
+        if !progressed {
+            chunk = chunk / 2
+        }
+    }
+    return (best, shrinks)
+}
+
+// ==================== PBT ENGINE ====================
+fn _eval_pbt_val!(spec: pbt_spec.PbtSpec, worker_opt: Option<WorkerHandle>, val: pbt_gen.JsonVal) -> Prop.Verdict {
+    return match spec.transport {
+        pbt_spec.Transport.Cmd(cmd) => _eval_cli_oracle!(spec, cmd, val).0,
+        pbt_spec.Transport.Http(hs) => {
+            let body = pbt_gen.json_encode(val)
+            _eval_http!(hs, body, true, spec.timeout_ms).0
+        },
+        pbt_spec.Transport.Worker(_) => match worker_opt {
+            Option.Some(w) => {
+                let req_line = pbt_wire.encode_run(spec.target, pbt_gen.json_encode(val))
+                match _worker_call!(w, req_line) {
+                    Result.Ok(rep) => rep.verdict,
+                    Result.Err(e) => Prop.Verdict.Fail(e),
+                }
+            },
+            Option.None => Prop.Verdict.Fail("internal error: missing worker handle"),
+        },
+    }
+}
+
+pub fn run_pbt_spec!(store: pbt_store.PbtStore, spec: pbt_spec.PbtSpec, cases_override: i64, seed_override: i64) -> TargetReport {
+    let started = Time.now_ms!()
+    let cases = if cases_override > 0 {
+        cases_override
+    } else if spec.cases > 0 {
+        spec.cases
+    } else {
+        100
+    }
+    let seed = if seed_override != 0 {
+        seed_override
+    } else if spec.seed != 0 {
+        spec.seed
+    } else {
+        let now = Time.now_ms!()
+        if now == 0 {
+            42
+        } else {
+            now
+        }
+    }
+    let worker_opt = match spec.transport {
+        pbt_spec.Transport.Worker(argv) => Option.Some(_worker_new!(argv, spec.timeout_ms)),
+        _ => Option.None,
+    }
+    defer {
+        match worker_opt {
+            Option.Some(w) => _worker_kill!(w),
+            Option.None => {},
+        }
+    }
+    let gen = pbt_gen.compile_gen_with_dict(spec.input, spec.dict)
+    let is_tape_mode = match spec.mode {
+        pbt_spec.WorkerMode.Tape => true,
+        pbt_spec.WorkerMode.Schema => false,
+    }
+    // 1. Replay all saved regressions from .dew/pbt.db first!
+    var regs_ok = 0
+    var regs_fixed = 0
+    for rf in pbt_store.load_regressions!(store, spec.name) {
+        let v_reg = if is_tape_mode {
+            match worker_opt {
+                Option.Some(w) => match _worker_call!(w, pbt_wire.encode_run_tape_replay(spec.target, rf.choices, 1)) {
+                    Result.Ok(rep) => rep.verdict,
+                    Result.Err(e) => Prop.Verdict.Fail(e),
+                },
+                Option.None => Prop.Verdict.Fail("missing worker for tape replay"),
+            }
+        } else {
+            match Prop.draw(gen, Prop.tape_from_choices(rf.choices)) {
+                Result.Ok(p) => _eval_pbt_val!(spec, worker_opt, p.0),
+                Result.Err(_) => Prop.Verdict.Pass,
+            }
+        }
+        match v_reg {
+            Prop.Verdict.Fail(msg) => {
+                let dur = Time.now_ms!() - started
+                pbt_store.record_run!(store, spec.name, "pbt", started, dur, 0, "fail", rf.seed)
+                return TargetReport {
+                    name: spec.name,
+                    kind: "pbt",
+                    passed: false,
+                    cases_run: 0,
+                    duration_ms: dur,
+                    regressions_ok: regs_ok,
+                    regressions_fixed: regs_fixed,
+                    failure_id: rf.id,
+                    seed: rf.seed,
+                    shrinks: rf.shrinks,
+                    message: "saved regression #${rf.id} still fails: ${msg}",
+                    counterexample: rf.input_json,
+                    cov_edges: 0,
+                    corpus_size: 0,
+                }
+            },
+            _ => {
+                regs_ok += 1
+                if rf.status == "open" {
+                    pbt_store.mark_failure_status!(store, rf.id, "regression")
+                    regs_fixed += 1
+                }
+            },
+        }
+    }
+    // 2a. Tape-mode PBT (worker reads choices from Dew tape, Dew shrinks via shrink_tape_io!)
+    if is_tape_mode {
+        let w = match worker_opt {
+            Option.Some(wh) => wh,
+            Option.None => {
+                let dur = Time.now_ms!() - started
+                return TargetReport {
+                    name: spec.name,
+                    kind: "pbt",
+                    passed: false,
+                    cases_run: 0,
+                    duration_ms: dur,
+                    regressions_ok: regs_ok,
+                    regressions_fixed: regs_fixed,
+                    failure_id: 0,
+                    seed: seed,
+                    shrinks: 0,
+                    message: "mode = 'tape' requires worker = [...]",
+                    counterexample: "",
+                    cov_edges: 0,
+                    corpus_size: 0,
+                }
+            },
+        }
+        var rng = pbt_mutate.rng_new(seed)
+        var passed_n = 0
+        var discards = 0
+        while passed_n < cases && discards < cases * 4 {
+            let (case_seed, rng2) = pbt_mutate.rng_next_bound(rng, 2147483647)
+            rng = rng2
+            match _worker_call!(w, pbt_wire.encode_run_tape_generate(spec.target, case_seed + 1, 1)) {
+                Result.Err(e) => {
+                    let dur = Time.now_ms!() - started
+                    let fid = pbt_store.save_failure!(store, spec.name, "pbt", seed, 0, e, [], "", "")
+                    pbt_store.record_run!(store, spec.name, "pbt", started, dur, passed_n, "fail", seed)
+                    return TargetReport {
+                        name: spec.name,
+                        kind: "pbt",
+                        passed: false,
+                        cases_run: passed_n,
+                        duration_ms: dur,
+                        regressions_ok: regs_ok,
+                        regressions_fixed: regs_fixed,
+                        failure_id: fid,
+                        seed: seed,
+                        shrinks: 0,
+                        message: e,
+                        counterexample: "",
+                        cov_edges: 0,
+                        corpus_size: 0,
+                    }
+                },
+                Result.Ok(rep) => match rep.verdict {
+                    Prop.Verdict.Pass => {
+                        passed_n += 1
+                    },
+                    Prop.Verdict.Discard => {
+                        discards += 1
+                    },
+                    Prop.Verdict.Fail(msg) => {
+                        let (best_cs, n_shrinks) = shrink_tape_io!(rep.choices, rep.spans, spec.max_shrinks, |cs| {
+                            match _worker_call!(w, pbt_wire.encode_run_tape_replay(spec.target, cs, 1)) {
+                                Result.Ok(r2) => match r2.verdict {
+                                    Prop.Verdict.Fail(_) => Option.Some((if len(r2.choices) > 0 {
+                                        r2.choices
+                                    } else {
+                                        cs
+                                    }, r2.spans)),
+                                    _ => Option.None,
+                                },
+                                Result.Err(_) => Option.Some((cs, [])),
+                            }
+                        })
+                        var final_msg = msg
+                        var final_ce = if len(rep.trace) > 0 {
+                            pbt_wire.format_str_trace(rep.trace)
+                        } else {
+                            rep.actual
+                        }
+                        match _worker_call!(w, pbt_wire.encode_run_tape_replay(spec.target, best_cs, 1)) {
+                            Result.Ok(rf2) => match rf2.verdict {
+                                Prop.Verdict.Fail(m2) => {
+                                    final_msg = m2
+                                    if len(rf2.trace) > 0 {
+                                        final_ce = pbt_wire.format_str_trace(rf2.trace)
+                                    } else if rf2.actual != "" {
+                                        final_ce = rf2.actual
+                                    }
+                                },
+                                _ => {},
+                            },
+                            Result.Err(_) => {},
+                        }
+                        let fid = pbt_store.save_failure!(store, spec.name, "pbt", seed, n_shrinks, final_msg, best_cs, final_ce, "")
+                        let dur = Time.now_ms!() - started
+                        pbt_store.record_run!(store, spec.name, "pbt", started, dur, passed_n, "fail", seed)
+                        return TargetReport {
+                            name: spec.name,
+                            kind: "pbt",
+                            passed: false,
+                            cases_run: passed_n,
+                            duration_ms: dur,
+                            regressions_ok: regs_ok,
+                            regressions_fixed: regs_fixed,
+                            failure_id: fid,
+                            seed: seed,
+                            shrinks: n_shrinks,
+                            message: final_msg,
+                            counterexample: final_ce,
+                            cov_edges: 0,
+                            corpus_size: 0,
+                        }
+                    },
+                },
+            }
+        }
+        let dur = Time.now_ms!() - started
+        pbt_store.record_run!(store, spec.name, "pbt", started, dur, passed_n, "pass", seed)
+        return TargetReport {
+            name: spec.name,
+            kind: "pbt",
+            passed: true,
+            cases_run: passed_n,
+            duration_ms: dur,
+            regressions_ok: regs_ok,
+            regressions_fixed: regs_fixed,
+            failure_id: 0,
+            seed: seed,
+            shrinks: 0,
+            message: "",
+            counterexample: "",
+            cov_edges: 0,
+            corpus_size: 0,
+        }
+    }
+    // 2b. Schema-mode / Tier 0 PBT via std.Prop.check_io! (built-in shrinking!)
+    let cfg = Prop.Config {
+        cases: cases,
+        seed: seed,
+        max_shrinks: spec.max_shrinks,
+        max_discards: cases * 5,
+        max_steps: 1,
+    }
+    return match Prop.check_io!(cfg, gen, |val| _eval_pbt_val!(spec, worker_opt, val)) {
+        Result.Ok(n_ok) => {
+            let dur = Time.now_ms!() - started
+            pbt_store.record_run!(store, spec.name, "pbt", started, dur, n_ok, "pass", seed)
+            TargetReport {
+                name: spec.name,
+                kind: "pbt",
+                passed: true,
+                cases_run: n_ok,
+                duration_ms: dur,
+                regressions_ok: regs_ok,
+                regressions_fixed: regs_fixed,
+                failure_id: 0,
+                seed: seed,
+                shrinks: 0,
+                message: "",
+                counterexample: "",
+                cov_edges: 0,
+                corpus_size: 0,
+            }
+        },
+        Result.Err(fail) => {
+            let ce_json = pbt_gen.json_encode(fail.counterexample)
+            let fid = pbt_store.save_failure!(store, spec.name, "pbt", fail.seed, fail.shrinks, fail.message, fail.tape, ce_json, "")
+            let dur = Time.now_ms!() - started
+            pbt_store.record_run!(store, spec.name, "pbt", started, dur, fail.case_index, "fail", fail.seed)
+            TargetReport {
+                name: spec.name,
+                kind: "pbt",
+                passed: false,
+                cases_run: fail.case_index,
+                duration_ms: dur,
+                regressions_ok: regs_ok,
+                regressions_fixed: regs_fixed,
+                failure_id: fid,
+                seed: fail.seed,
+                shrinks: fail.shrinks,
+                message: fail.message,
+                counterexample: ce_json,
+                cov_edges: 0,
+                corpus_size: 0,
+            }
+        },
+    }
+}
+
+// ==================== MBT ENGINE ====================
+struct MbtSutState {
+    last_verdict: Prop.Verdict,
+    step_count: i64,
+}
+
+fn _compile_mbt_action_gen(actions: [pbt_spec.MbtActionSpec]) -> Prop.Gen<pbt_wire.MbtStep> {
+    var weighted: [(i64, Prop.Gen<pbt_wire.MbtStep>)] = []
+    for act in actions {
+        let aname = act.name
+        let ag = pbt_gen.compile_gen(act.args)
+        weighted = push(weighted, (act.weight, Prop.map(ag, |v| pbt_wire.MbtStep {
+            cmd: aname,
+            args_json: pbt_gen.json_encode(v),
+        })))
+    }
+    return Prop.frequency(weighted)
+}
+
+pub fn run_mbt_spec!(store: pbt_store.PbtStore, spec: pbt_spec.MbtSpec, cases_override: i64, seed_override: i64) -> TargetReport {
+    let started = Time.now_ms!()
+    let cases = if cases_override > 0 {
+        cases_override
+    } else if spec.cases > 0 {
+        spec.cases
+    } else {
+        80
+    }
+    let seed = if seed_override != 0 {
+        seed_override
+    } else if spec.seed != 0 {
+        spec.seed
+    } else {
+        let now = Time.now_ms!()
+        if now == 0 {
+            1337
+        } else {
+            now
+        }
+    }
+    let max_steps = if spec.max_steps > 0 {
+        spec.max_steps
+    } else {
+        25
+    }
+    let w = _worker_new!(spec.worker, spec.timeout_ms)
+    defer _worker_kill!(w)
+    let is_tape_mode = match spec.mode {
+        pbt_spec.WorkerMode.Tape => true,
+        pbt_spec.WorkerMode.Schema => false,
+    }
+    // Build ModelIO for schema mode so both regressions and fresh runs use exact same tape layout!
+    let action_gen = if !is_tape_mode {
+        _compile_mbt_action_gen(spec.actions)
+    } else {
+        Prop.just(pbt_wire.MbtStep {
+            cmd: "",
+            args_json: "{}",
+        })
+    }
+    let reset_counter = cell_new!(0)
+    let model_io = Prop.ModelIO {
+        init: || {
+            let n = cell_get!(reset_counter) + 1
+            cell_set!(reset_counter, n)
+            let init_v = match _worker_call!(w, pbt_wire.encode_reset(spec.target, seed + n)) {
+                Result.Ok(r) if r.ok => Prop.Verdict.Pass,
+                Result.Ok(r) => r.verdict,
+                Result.Err(e) => Prop.Verdict.Fail("reset failed: ${e}"),
+            }
+            (0, MbtSutState {
+                last_verdict: init_v,
+                step_count: 0,
+            })
+        },
+        gen_cmd: |_| action_gen,
+        precond: |_, _| true,
+        step_model: |m, _| m + 1,
+        step_sut: |sut, cmd| {
+            match sut.last_verdict {
+                Prop.Verdict.Fail(_) => return sut,
+                _ => {},
+            }
+            let step_v = match _worker_call!(w, pbt_wire.encode_step(spec.target, cmd.cmd, cmd.args_json)) {
+                Result.Ok(rep) => rep.verdict,
+                Result.Err(e) => Prop.Verdict.Fail(e),
+            }
+            match step_v {
+                Prop.Verdict.Fail(_) => return MbtSutState {
+                    last_verdict: step_v,
+                    step_count: sut.step_count + 1,
+                },
+                _ => {},
+            }
+            if spec.check_snapshot {
+                let snap_v = match _worker_call!(w, pbt_wire.encode_snapshot_check(spec.target)) {
+                    Result.Ok(sr) => sr.verdict,
+                    Result.Err(e) => Prop.Verdict.Fail("snapshot_check: ${e}"),
+                }
+                return MbtSutState {
+                    last_verdict: snap_v,
+                    step_count: sut.step_count + 1,
+                }
+            }
+            MbtSutState {
+                last_verdict: step_v,
+                step_count: sut.step_count + 1,
+            }
+        },
+        check: |_, sut, _| sut.last_verdict,
+    }
+    // 1. Replay saved MBT regressions first!
+    var regs_ok = 0
+    var regs_fixed = 0
+    for rf in pbt_store.load_regressions!(store, spec.name) {
+        let v_reg = if is_tape_mode {
+            match _worker_call!(w, pbt_wire.encode_run_tape_replay(spec.target, rf.choices, max_steps)) {
+                Result.Ok(rep) => rep.verdict,
+                Result.Err(e) => Prop.Verdict.Fail(e),
+            }
+        } else {
+            Prop.fuzz_model_io!(model_io, Prop.tape_from_choices(rf.choices), max_steps)
+        }
+        match v_reg {
+            Prop.Verdict.Fail(msg) => {
+                let dur = Time.now_ms!() - started
+                pbt_store.record_run!(store, spec.name, "mbt", started, dur, 0, "fail", rf.seed)
+                return TargetReport {
+                    name: spec.name,
+                    kind: "mbt",
+                    passed: false,
+                    cases_run: 0,
+                    duration_ms: dur,
+                    regressions_ok: regs_ok,
+                    regressions_fixed: regs_fixed,
+                    failure_id: rf.id,
+                    seed: rf.seed,
+                    shrinks: rf.shrinks,
+                    message: "saved regression #${rf.id} still fails: ${msg}",
+                    counterexample: rf.input_json,
+                    cov_edges: 0,
+                    corpus_size: 0,
+                }
+            },
+            _ => {
+                regs_ok += 1
+                if rf.status == "open" {
+                    pbt_store.mark_failure_status!(store, rf.id, "regression")
+                    regs_fixed += 1
+                }
+            },
+        }
+    }
+    // 2a. Tape-mode MBT
+    if is_tape_mode {
+        var rng = pbt_mutate.rng_new(seed)
+        var passed_n = 0
+        while passed_n < cases {
+            let (cseed, rng2) = pbt_mutate.rng_next_bound(rng, 2147483647)
+            rng = rng2
+            match _worker_call!(w, pbt_wire.encode_run_tape_generate(spec.target, cseed + 1, max_steps)) {
+                Result.Err(e) => {
+                    let dur = Time.now_ms!() - started
+                    let fid = pbt_store.save_failure!(store, spec.name, "mbt", seed, 0, e, [], "", "")
+                    pbt_store.record_run!(store, spec.name, "mbt", started, dur, passed_n, "fail", seed)
+                    return TargetReport {
+                        name: spec.name,
+                        kind: "mbt",
+                        passed: false,
+                        cases_run: passed_n,
+                        duration_ms: dur,
+                        regressions_ok: regs_ok,
+                        regressions_fixed: regs_fixed,
+                        failure_id: fid,
+                        seed: seed,
+                        shrinks: 0,
+                        message: e,
+                        counterexample: "",
+                        cov_edges: 0,
+                        corpus_size: 0,
+                    }
+                },
+                Result.Ok(rep) => match rep.verdict {
+                    Prop.Verdict.Fail(msg) => {
+                        let (best_cs, n_shrinks) = shrink_tape_io!(rep.choices, rep.spans, spec.max_shrinks, |cs| {
+                            match _worker_call!(w, pbt_wire.encode_run_tape_replay(spec.target, cs, max_steps)) {
+                                Result.Ok(r2) => match r2.verdict {
+                                    Prop.Verdict.Fail(_) => Option.Some((if len(r2.choices) > 0 {
+                                        r2.choices
+                                    } else {
+                                        cs
+                                    }, r2.spans)),
+                                    _ => Option.None,
+                                },
+                                Result.Err(_) => Option.Some((cs, [])),
+                            }
+                        })
+                        var final_msg = msg
+                        var final_trace = pbt_wire.format_str_trace(rep.trace)
+                        match _worker_call!(w, pbt_wire.encode_run_tape_replay(spec.target, best_cs, max_steps)) {
+                            Result.Ok(rf2) => match rf2.verdict {
+                                Prop.Verdict.Fail(m2) => {
+                                    final_msg = m2
+                                    if len(rf2.trace) > 0 {
+                                        final_trace = pbt_wire.format_str_trace(rf2.trace)
+                                    }
+                                },
+                                _ => {},
+                            },
+                            Result.Err(_) => {},
+                        }
+                        let fid = pbt_store.save_failure!(store, spec.name, "mbt", seed, n_shrinks, final_msg, best_cs, final_trace, "")
+                        let dur = Time.now_ms!() - started
+                        pbt_store.record_run!(store, spec.name, "mbt", started, dur, passed_n, "fail", seed)
+                        return TargetReport {
+                            name: spec.name,
+                            kind: "mbt",
+                            passed: false,
+                            cases_run: passed_n,
+                            duration_ms: dur,
+                            regressions_ok: regs_ok,
+                            regressions_fixed: regs_fixed,
+                            failure_id: fid,
+                            seed: seed,
+                            shrinks: n_shrinks,
+                            message: final_msg,
+                            counterexample: final_trace,
+                            cov_edges: 0,
+                            corpus_size: 0,
+                        }
+                    },
+                    _ => {
+                        passed_n += 1
+                    },
+                },
+            }
+        }
+        let dur = Time.now_ms!() - started
+        pbt_store.record_run!(store, spec.name, "mbt", started, dur, passed_n, "pass", seed)
+        return TargetReport {
+            name: spec.name,
+            kind: "mbt",
+            passed: true,
+            cases_run: passed_n,
+            duration_ms: dur,
+            regressions_ok: regs_ok,
+            regressions_fixed: regs_fixed,
+            failure_id: 0,
+            seed: seed,
+            shrinks: 0,
+            message: "",
+            counterexample: "",
+            cov_edges: 0,
+            corpus_size: 0,
+        }
+    }
+    // 2b. Schema-mode MBT via std.Prop.model_check_io! (built-in per-step Span shrinking!)
+    let cfg = Prop.Config {
+        cases: cases,
+        seed: seed,
+        max_shrinks: spec.max_shrinks,
+        max_discards: cases * 4,
+        max_steps: max_steps,
+    }
+    return match Prop.model_check_io!(cfg, model_io) {
+        Result.Ok(n_ok) => {
+            let dur = Time.now_ms!() - started
+            pbt_store.record_run!(store, spec.name, "mbt", started, dur, n_ok, "pass", seed)
+            TargetReport {
+                name: spec.name,
+                kind: "mbt",
+                passed: true,
+                cases_run: n_ok,
+                duration_ms: dur,
+                regressions_ok: regs_ok,
+                regressions_fixed: regs_fixed,
+                failure_id: 0,
+                seed: seed,
+                shrinks: 0,
+                message: "",
+                counterexample: "",
+                cov_edges: 0,
+                corpus_size: 0,
+            }
+        },
+        Result.Err(fail) => {
+            let trace_str = pbt_wire.format_mbt_trace(fail.counterexample)
+            let fid = pbt_store.save_failure!(store, spec.name, "mbt", fail.seed, fail.shrinks, fail.message, fail.tape, trace_str, "")
+            let dur = Time.now_ms!() - started
+            pbt_store.record_run!(store, spec.name, "mbt", started, dur, fail.case_index, "fail", fail.seed)
+            TargetReport {
+                name: spec.name,
+                kind: "mbt",
+                passed: false,
+                cases_run: fail.case_index,
+                duration_ms: dur,
+                regressions_ok: regs_ok,
+                regressions_fixed: regs_fixed,
+                failure_id: fid,
+                seed: fail.seed,
+                shrinks: fail.shrinks,
+                message: fail.message,
+                counterexample: trace_str,
+                cov_edges: 0,
+                corpus_size: 0,
+            }
+        },
+    }
+}
+
+// ==================== FUZZ ENGINE (RAW, SCHEMA-GUIDED & TAPE) ====================
+fn _eval_fuzz_payload!(spec: pbt_spec.FuzzSpec, worker_opt: Option<WorkerHandle>, payload: str, is_json: bool) -> (Prop.Verdict, [i64], str) {
+    return match spec.transport {
+        pbt_spec.Transport.Cmd(cmd) => match _exec_cmd_stdin!(cmd, payload, spec.timeout_ms) {
+            Result.Err(e) => (Prop.Verdict.Fail(e), [], "err"),
+            Result.Ok(p) => {
+                let obs = "s${p.0}:l${len(p.1) / 32}"
+                if _is_crash_status(p.0) {
+                    (Prop.Verdict.Fail("process crashed with exit code ${p.0}"), [], obs)
+                } else {
+                    (Prop.Verdict.Pass, [], obs)
+                }
+            },
+        },
+        pbt_spec.Transport.Http(hs) => {
+            let (v, obs) = _eval_http!(hs, payload, is_json, spec.timeout_ms)
+            (v, [], obs)
+        },
+        pbt_spec.Transport.Worker(_) => match worker_opt {
+            Option.Some(w) => {
+                let inp_json = if is_json {
+                    payload
+                } else {
+                    Json.encode_str(payload)
+                }
+                match _worker_call!(w, pbt_wire.encode_run(spec.target, inp_json)) {
+                    Result.Ok(rep) => (rep.verdict, rep.cov, rep.obs_hash),
+                    Result.Err(e) => (Prop.Verdict.Fail(e), [], "crash"),
+                }
+            },
+            Option.None => (Prop.Verdict.Fail("missing worker"), [], "err"),
+        },
+    }
+}
+
+pub fn run_fuzz_spec!(store: pbt_store.PbtStore, spec: pbt_spec.FuzzSpec, duration_override: i64, runs_override: i64, seed_override: i64) -> TargetReport {
+    let started = Time.now_ms!()
+    let dur_s = if duration_override > 0 {
+        duration_override
+    } else if spec.duration_s > 0 {
+        spec.duration_s
+    } else {
+        15
+    }
+    let max_runs = if runs_override > 0 {
+        runs_override
+    } else {
+        spec.max_runs
+    }
+    let seed = if seed_override != 0 {
+        seed_override
+    } else {
+        let now = Time.now_ms!()
+        if now == 0 {
+            999
+        } else {
+            now
+        }
+    }
+    let deadline_ms = started + dur_s * 1000
+    let worker_opt = match spec.transport {
+        pbt_spec.Transport.Worker(argv) => Option.Some(_worker_new!(argv, spec.timeout_ms)),
+        _ => Option.None,
+    }
+    defer {
+        match worker_opt {
+            Option.Some(w) => _worker_kill!(w),
+            Option.None => {},
+        }
+    }
+    let gen = pbt_gen.compile_gen_with_dict(spec.input, spec.dict)
+    // 1. Replay saved fuzz crashes first!
+    var regs_ok = 0
+    var regs_fixed = 0
+    for rf in pbt_store.load_regressions!(store, spec.name) {
+        let v_reg = if spec.tape_mode {
+            match worker_opt {
+                Option.Some(w) => match _worker_call!(w, pbt_wire.encode_run_tape_replay(spec.target, rf.choices, 30)) {
+                    Result.Ok(rep) => rep.verdict,
+                    Result.Err(e) => Prop.Verdict.Fail(e),
+                },
+                Option.None => Prop.Verdict.Fail("missing worker"),
+            }
+        } else if spec.raw_mode || rf.raw_payload != "" {
+            _eval_fuzz_payload!(spec, worker_opt, rf.raw_payload, !spec.raw_mode).0
+        } else {
+            match Prop.draw(gen, Prop.tape_from_choices(rf.choices)) {
+                Result.Ok(p) => _eval_fuzz_payload!(spec, worker_opt, pbt_gen.json_encode(p.0), true).0,
+                Result.Err(_) => Prop.Verdict.Pass,
+            }
+        }
+        match v_reg {
+            Prop.Verdict.Fail(msg) => {
+                let dur = Time.now_ms!() - started
+                pbt_store.record_run!(store, spec.name, "fuzz", started, dur, 0, "fail", rf.seed)
+                return TargetReport {
+                    name: spec.name,
+                    kind: "fuzz",
+                    passed: false,
+                    cases_run: 0,
+                    duration_ms: dur,
+                    regressions_ok: regs_ok,
+                    regressions_fixed: regs_fixed,
+                    failure_id: rf.id,
+                    seed: rf.seed,
+                    shrinks: rf.shrinks,
+                    message: "saved fuzz crash #${rf.id} still fails: ${msg}",
+                    counterexample: if rf.input_json != "" {
+                        rf.input_json
+                    } else {
+                        rf.raw_payload
+                    },
+                    cov_edges: 0,
+                    corpus_size: 0,
+                }
+            },
+            _ => {
+                regs_ok += 1
+                if rf.status == "open" {
+                    pbt_store.mark_failure_status!(store, rf.id, "regression")
+                    regs_fixed += 1
+                }
+            },
+        }
+    }
+    // 2. Load initial corpus from SQLite + optional seed_dir
+    var raw_corpus: [str] = []
+    var tape_corpus: [[i64]] = []
+    for ce in pbt_store.load_corpus!(store, spec.name, 256) {
+        if ce.raw_payload != "" {
+            raw_corpus = push(raw_corpus, ce.raw_payload)
+        }
+        if len(ce.choices) > 0 {
+            tape_corpus = push(tape_corpus, ce.choices)
+        }
+    }
+    if spec.seed_dir != "" && Fs.is_dir!(spec.seed_dir) {
+        match Fs.read_dir!(spec.seed_dir) {
+            Result.Ok(names) => {
+                for fname in names {
+                    let fpath = "${oil.strip_trailing_slash(spec.seed_dir)}/${fname}"
+                    if Fs.is_file!(fpath) {
+                        match Fs.read_file!(fpath) {
+                            Result.Ok(content) => {
+                                raw_corpus = push(raw_corpus, content)
+                            },
+                            Result.Err(_) => {},
+                        }
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    if len(raw_corpus) == 0 {
+        raw_corpus = [""]
+        for tok in spec.dict {
+            raw_corpus = push(raw_corpus, tok)
+        }
+    }
+    var rng = pbt_mutate.rng_new(seed)
+    var tracker = pbt_mutate.tracker_new()
+    var runs = 0
+    while true {
+        if max_runs > 0 && runs >= max_runs {
+            break
+        }
+        if max_runs <= 0 && Time.now_ms!() >= deadline_ms {
+            break
+        }
+        runs += 1
+        let t_exec0 = Time.monotonic_us!()
+        if spec.tape_mode {
+            // Mode C: Structured Tape Fuzzing
+            let w = match worker_opt {
+                Option.Some(wh) => wh,
+                Option.None => break,
+            }
+            var use_fresh = len(tape_corpus) == 0
+            if !use_fresh {
+                let (r_pick, rng2) = pbt_mutate.rng_next_bound(rng, 5)
+                rng = rng2
+                use_fresh = r_pick == 0
+            }
+            var rep_res: Result<pbt_wire.WorkerReply, str> = Result.Err("init")
+            var sent_choices: [i64] = []
+            if use_fresh {
+                let (cs, rng2) = pbt_mutate.rng_next_bound(rng, 2147483647)
+                rng = rng2
+                rep_res = _worker_call!(w, pbt_wire.encode_run_tape_generate(spec.target, cs + 1, 30))
+            } else {
+                let (ci, rng2) = pbt_mutate.rng_next_bound(rng, len(tape_corpus))
+                let (di, rng3) = pbt_mutate.rng_next_bound(rng2, len(tape_corpus))
+                let (mut_cs, rng4) = pbt_mutate.mutate_choices(tape_corpus[ci], tape_corpus[di], rng3)
+                rng = rng4
+                sent_choices = mut_cs
+                rep_res = _worker_call!(w, pbt_wire.encode_run_tape_replay(spec.target, mut_cs, 30))
+            }
+            let exec_us = Time.monotonic_us!() - t_exec0
+            match rep_res {
+                Result.Err(e) => {
+                    let fid = pbt_store.save_failure!(store, spec.name, "fuzz", seed, 0, e, sent_choices, "", "")
+                    let dur = Time.now_ms!() - started
+                    pbt_store.record_run!(store, spec.name, "fuzz", started, dur, runs, "fail", seed)
+                    return TargetReport {
+                        name: spec.name,
+                        kind: "fuzz",
+                        passed: false,
+                        cases_run: runs,
+                        duration_ms: dur,
+                        regressions_ok: regs_ok,
+                        regressions_fixed: regs_fixed,
+                        failure_id: fid,
+                        seed: seed,
+                        shrinks: 0,
+                        message: e,
+                        counterexample: pbt_wire.encode_choices_json(sent_choices),
+                        cov_edges: len(tracker.seen_edges),
+                        corpus_size: len(tape_corpus),
+                    }
+                },
+                Result.Ok(rep) => {
+                    let eff_cs = if len(rep.choices) > 0 {
+                        rep.choices
+                    } else {
+                        sent_choices
+                    }
+                    match rep.verdict {
+                        Prop.Verdict.Fail(msg) => {
+                            var best_cs = eff_cs
+                            var n_shrinks = 0
+                            if spec.shrink_crashes && len(eff_cs) > 0 {
+                                let (scs, ns) = shrink_tape_io!(eff_cs, rep.spans, 80, |cs| {
+                                    match _worker_call!(w, pbt_wire.encode_run_tape_replay(spec.target, cs, 30)) {
+                                        Result.Ok(r2) => match r2.verdict {
+                                            Prop.Verdict.Fail(_) => Option.Some((if len(r2.choices) > 0 {
+                                                r2.choices
+                                            } else {
+                                                cs
+                                            }, r2.spans)),
+                                            _ => Option.None,
+                                        },
+                                        Result.Err(_) => Option.Some((cs, [])),
+                                    }
+                                })
+                                best_cs = scs
+                                n_shrinks = ns
+                            }
+                            let ce_str = if len(rep.trace) > 0 {
+                                pbt_wire.format_str_trace(rep.trace)
+                            } else {
+                                pbt_wire.encode_choices_json(best_cs)
+                            }
+                            let fid = pbt_store.save_failure!(store, spec.name, "fuzz", seed, n_shrinks, msg, best_cs, ce_str, "")
+                            let dur = Time.now_ms!() - started
+                            pbt_store.record_run!(store, spec.name, "fuzz", started, dur, runs, "fail", seed)
+                            return TargetReport {
+                                name: spec.name,
+                                kind: "fuzz",
+                                passed: false,
+                                cases_run: runs,
+                                duration_ms: dur,
+                                regressions_ok: regs_ok,
+                                regressions_fixed: regs_fixed,
+                                failure_id: fid,
+                                seed: seed,
+                                shrinks: n_shrinks,
+                                message: msg,
+                                counterexample: ce_str,
+                                cov_edges: len(tracker.seen_edges),
+                                corpus_size: len(tape_corpus),
+                            }
+                        },
+                        _ => {
+                            let (tr2, interesting, new_e) = pbt_mutate.tracker_record(tracker, rep.cov, rep.obs_hash)
+                            tracker = tr2
+                            if interesting && len(eff_cs) > 0 {
+                                tape_corpus = push(tape_corpus, eff_cs)
+                                pbt_store.save_corpus_entry!(store, spec.name, eff_cs, "", new_e, exec_us)
+                            }
+                        },
+                    }
+                },
+            }
+        } else if spec.raw_mode {
+            // Mode B: Raw bytes / parser fuzzing
+            let (ci, rng2) = pbt_mutate.rng_next_bound(rng, len(raw_corpus))
+            let (di, rng3) = pbt_mutate.rng_next_bound(rng2, len(raw_corpus))
+            let (cand, rng4) = pbt_mutate.mutate_bytes(raw_corpus[ci], raw_corpus[di], spec.dict, 1024, rng3)
+            rng = rng4
+            let (verdict, cov, obs) = _eval_fuzz_payload!(spec, worker_opt, cand, false)
+            let exec_us = Time.monotonic_us!() - t_exec0
+            match verdict {
+                Prop.Verdict.Fail(msg) => {
+                    var best_raw = cand
+                    var n_shrinks = 0
+                    if spec.shrink_crashes && len(cand) > 0 {
+                        let (sraw, ns) = _shrink_bytes_io!(cand, 64, |c2| match _eval_fuzz_payload!(spec, worker_opt, c2, false).0 {
+                            Prop.Verdict.Fail(_) => true,
+                            _ => false,
+                        })
+                        best_raw = sraw
+                        n_shrinks = ns
+                    }
+                    let fid = pbt_store.save_failure!(store, spec.name, "fuzz", seed, n_shrinks, msg, [], Json.encode_str(best_raw), best_raw)
+                    let dur = Time.now_ms!() - started
+                    pbt_store.record_run!(store, spec.name, "fuzz", started, dur, runs, "fail", seed)
+                    return TargetReport {
+                        name: spec.name,
+                        kind: "fuzz",
+                        passed: false,
+                        cases_run: runs,
+                        duration_ms: dur,
+                        regressions_ok: regs_ok,
+                        regressions_fixed: regs_fixed,
+                        failure_id: fid,
+                        seed: seed,
+                        shrinks: n_shrinks,
+                        message: msg,
+                        counterexample: Json.encode_str(best_raw),
+                        cov_edges: len(tracker.seen_edges),
+                        corpus_size: len(raw_corpus),
+                    }
+                },
+                _ => {
+                    let (tr2, interesting, new_e) = pbt_mutate.tracker_record(tracker, cov, obs)
+                    tracker = tr2
+                    if interesting {
+                        raw_corpus = push(raw_corpus, cand)
+                        pbt_store.save_corpus_entry!(store, spec.name, [], cand, new_e, exec_us)
+                    }
+                },
+            }
+        } else {
+            // Mode A: Schema-guided JSON Fuzzing (100% valid JSON via tape mutation + optional corrupt_rate)
+            var use_fresh = len(tape_corpus) == 0
+            if !use_fresh {
+                let (r_pick, rng2) = pbt_mutate.rng_next_bound(rng, 4)
+                rng = rng2
+                use_fresh = r_pick == 0
+            }
+            var draw_res: Result<(pbt_gen.JsonVal, Prop.Tape), Prop.DrawErr> = Result.Err(Prop.DrawErr.Overrun)
+            if use_fresh {
+                let (cs, rng2) = pbt_mutate.rng_next_bound(rng, 2147483647)
+                rng = rng2
+                draw_res = Prop.draw(gen, Prop.tape_from_seed(cs + 1))
+            } else {
+                let (ci, rng2) = pbt_mutate.rng_next_bound(rng, len(tape_corpus))
+                let (di, rng3) = pbt_mutate.rng_next_bound(rng2, len(tape_corpus))
+                let (mut_cs, rng4) = pbt_mutate.mutate_choices(tape_corpus[ci], tape_corpus[di], rng3)
+                rng = rng4
+                draw_res = Prop.draw(gen, Prop.tape_from_choices(mut_cs))
+            }
+            match draw_res {
+                Result.Err(_) => continue,
+                Result.Ok(pair) => {
+                    let valid_json = pbt_gen.json_encode(pair.0)
+                    let rec_choices = Prop.tape_choices(pair.1)
+                    let (do_corrupt, rng_c) = pbt_mutate.rng_chance(rng, spec.corrupt_rate)
+                    rng = rng_c
+                    var payload = valid_json
+                    var was_corrupted = false
+                    if do_corrupt {
+                        let (bad_j, rng_b) = pbt_mutate.corrupt_json(valid_json, rng)
+                        rng = rng_b
+                        payload = bad_j
+                        was_corrupted = true
+                    }
+                    let (verdict, cov, obs) = _eval_fuzz_payload!(spec, worker_opt, payload, true)
+                    let exec_us = Time.monotonic_us!() - t_exec0
+                    match verdict {
+                        Prop.Verdict.Fail(msg) => {
+                            var best_cs = rec_choices
+                            var best_payload = payload
+                            var n_shrinks = 0
+                            if spec.shrink_crashes && !was_corrupted && len(rec_choices) > 0 {
+                                let (scs, ns) = shrink_tape_io!(rec_choices, pair.1.spans, 80, |cs| {
+                                    match Prop.draw(gen, Prop.tape_from_choices(cs)) {
+                                        Result.Ok(p2) => match _eval_fuzz_payload!(spec, worker_opt, pbt_gen.json_encode(p2.0), true).0 {
+                                            Prop.Verdict.Fail(_) => Option.Some((Prop.tape_choices(p2.1), p2.1.spans)),
+                                            _ => Option.None,
+                                        },
+                                        Result.Err(_) => Option.None,
+                                    }
+                                })
+                                best_cs = scs
+                                n_shrinks = ns
+                                match Prop.draw(gen, Prop.tape_from_choices(best_cs)) {
+                                    Result.Ok(pf) => {
+                                        best_payload = pbt_gen.json_encode(pf.0)
+                                    },
+                                    Result.Err(_) => {},
+                                }
+                            }
+                            let fid = pbt_store.save_failure!(store, spec.name, "fuzz", seed, n_shrinks, msg, best_cs, best_payload, if was_corrupted {
+                                best_payload
+                            } else {
+                                ""
+                            })
+                            let dur = Time.now_ms!() - started
+                            pbt_store.record_run!(store, spec.name, "fuzz", started, dur, runs, "fail", seed)
+                            return TargetReport {
+                                name: spec.name,
+                                kind: "fuzz",
+                                passed: false,
+                                cases_run: runs,
+                                duration_ms: dur,
+                                regressions_ok: regs_ok,
+                                regressions_fixed: regs_fixed,
+                                failure_id: fid,
+                                seed: seed,
+                                shrinks: n_shrinks,
+                                message: msg,
+                                counterexample: best_payload,
+                                cov_edges: len(tracker.seen_edges),
+                                corpus_size: len(tape_corpus),
+                            }
+                        },
+                        _ => {
+                            let (tr2, interesting, new_e) = pbt_mutate.tracker_record(tracker, cov, obs)
+                            tracker = tr2
+                            if interesting && !was_corrupted && len(rec_choices) > 0 {
+                                tape_corpus = push(tape_corpus, rec_choices)
+                                pbt_store.save_corpus_entry!(store, spec.name, rec_choices, "", new_e, exec_us)
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+    let dur = Time.now_ms!() - started
+    let csz = if spec.raw_mode {
+        len(raw_corpus)
+    } else {
+        len(tape_corpus)
+    }
+    pbt_store.record_run!(store, spec.name, "fuzz", started, dur, runs, "pass", seed)
+    return TargetReport {
+        name: spec.name,
+        kind: "fuzz",
+        passed: true,
+        cases_run: runs,
+        duration_ms: dur,
+        regressions_ok: regs_ok,
+        regressions_fixed: regs_fixed,
+        failure_id: 0,
+        seed: seed,
+        shrinks: 0,
+        message: "",
+        counterexample: "",
+        cov_edges: len(tracker.seen_edges),
+        corpus_size: csz,
+    }
+}
+
+// ==================== REPLAY BY FAILURE ID ====================
+pub fn replay_saved_failure!(store: pbt_store.PbtStore, suite: pbt_spec.DewTestSuite, id: i64) -> Result<TargetReport, str> {
+    let rf = match pbt_store.load_failure_by_id!(store, id) {
+        Option.Some(f) => f,
+        Option.None => return Result.Err("no saved failure #${id} in .dew/pbt.db"),
+    }
+    let started = Time.now_ms!()
+    for sp in suite.pbts {
+        if sp.name == rf.target {
+            let w_opt = match sp.transport {
+                pbt_spec.Transport.Worker(argv) => Option.Some(_worker_new!(argv, sp.timeout_ms)),
+                _ => Option.None,
+            }
+            defer {
+                match w_opt {
+                    Option.Some(w) => _worker_kill!(w),
+                    Option.None => {},
+                }
+            }
+            let gen = pbt_gen.compile_gen_with_dict(sp.input, sp.dict)
+            let v = match sp.mode {
+                pbt_spec.WorkerMode.Tape => match w_opt {
+                    Option.Some(w) => match _worker_call!(w, pbt_wire.encode_run_tape_replay(sp.target, rf.choices, 1)) {
+                        Result.Ok(r) => r.verdict,
+                        Result.Err(e) => Prop.Verdict.Fail(e),
+                    },
+                    Option.None => Prop.Verdict.Fail("missing worker"),
+                },
+                pbt_spec.WorkerMode.Schema => match Prop.draw(gen, Prop.tape_from_choices(rf.choices)) {
+                    Result.Ok(p) => _eval_pbt_val!(sp, w_opt, p.0),
+                    Result.Err(_) => Prop.Verdict.Fail("could not replay choices against current generator schema"),
+                },
+            }
+            let dur = Time.now_ms!() - started
+            return match v {
+                Prop.Verdict.Fail(msg) => Result.Ok(TargetReport {
+                    name: sp.name,
+                    kind: "pbt",
+                    passed: false,
+                    cases_run: 1,
+                    duration_ms: dur,
+                    regressions_ok: 0,
+                    regressions_fixed: 0,
+                    failure_id: rf.id,
+                    seed: rf.seed,
+                    shrinks: rf.shrinks,
+                    message: msg,
+                    counterexample: rf.input_json,
+                    cov_edges: 0,
+                    corpus_size: 0,
+                }),
+                _ => {
+                    pbt_store.mark_failure_status!(store, rf.id, "regression")
+                    Result.Ok(TargetReport {
+                        name: sp.name,
+                        kind: "pbt",
+                        passed: true,
+                        cases_run: 1,
+                        duration_ms: dur,
+                        regressions_ok: 1,
+                        regressions_fixed: 1,
+                        failure_id: rf.id,
+                        seed: rf.seed,
+                        shrinks: rf.shrinks,
+                        message: "failure #${rf.id} now passes (marked regression)",
+                        counterexample: rf.input_json,
+                        cov_edges: 0,
+                        corpus_size: 0,
+                    })
+                },
+            }
+        }
+    }
+    for sp in suite.mbts {
+        if sp.name == rf.target {
+            let w = _worker_new!(sp.worker, sp.timeout_ms)
+            defer _worker_kill!(w)
+            let max_steps = if sp.max_steps > 0 {
+                sp.max_steps
+            } else {
+                25
+            }
+            let v = match sp.mode {
+                pbt_spec.WorkerMode.Tape => match _worker_call!(w, pbt_wire.encode_run_tape_replay(sp.target, rf.choices, max_steps)) {
+                    Result.Ok(r) => r.verdict,
+                    Result.Err(e) => Prop.Verdict.Fail(e),
+                },
+                pbt_spec.WorkerMode.Schema => {
+                    let action_gen = _compile_mbt_action_gen(sp.actions)
+                    let model_io = Prop.ModelIO {
+                        init: || {
+                            let init_v = match _worker_call!(w, pbt_wire.encode_reset(sp.target, rf.seed)) {
+                                Result.Ok(r) if r.ok => Prop.Verdict.Pass,
+                                Result.Ok(r) => r.verdict,
+                                Result.Err(e) => Prop.Verdict.Fail("reset failed: ${e}"),
+                            }
+                            (0, MbtSutState {
+                                last_verdict: init_v,
+                                step_count: 0,
+                            })
+                        },
+                        gen_cmd: |_| action_gen,
+                        precond: |_, _| true,
+                        step_model: |m, _| m + 1,
+                        step_sut: |sut, cmd| {
+                            match sut.last_verdict {
+                                Prop.Verdict.Fail(_) => return sut,
+                                _ => {},
+                            }
+                            let step_v = match _worker_call!(w, pbt_wire.encode_step(sp.target, cmd.cmd, cmd.args_json)) {
+                                Result.Ok(rep) => rep.verdict,
+                                Result.Err(e) => Prop.Verdict.Fail(e),
+                            }
+                            match step_v {
+                                Prop.Verdict.Fail(_) => return MbtSutState {
+                                    last_verdict: step_v,
+                                    step_count: sut.step_count + 1,
+                                },
+                                _ => {},
+                            }
+                            if sp.check_snapshot {
+                                let snap_v = match _worker_call!(w, pbt_wire.encode_snapshot_check(sp.target)) {
+                                    Result.Ok(sr) => sr.verdict,
+                                    Result.Err(e) => Prop.Verdict.Fail("snapshot_check: ${e}"),
+                                }
+                                return MbtSutState {
+                                    last_verdict: snap_v,
+                                    step_count: sut.step_count + 1,
+                                }
+                            }
+                            MbtSutState {
+                                last_verdict: step_v,
+                                step_count: sut.step_count + 1,
+                            }
+                        },
+                        check: |_, sut, _| sut.last_verdict,
+                    }
+                    Prop.fuzz_model_io!(model_io, Prop.tape_from_choices(rf.choices), max_steps)
+                },
+            }
+            let dur = Time.now_ms!() - started
+            return match v {
+                Prop.Verdict.Fail(msg) => Result.Ok(TargetReport {
+                    name: sp.name,
+                    kind: "mbt",
+                    passed: false,
+                    cases_run: 1,
+                    duration_ms: dur,
+                    regressions_ok: 0,
+                    regressions_fixed: 0,
+                    failure_id: rf.id,
+                    seed: rf.seed,
+                    shrinks: rf.shrinks,
+                    message: msg,
+                    counterexample: rf.input_json,
+                    cov_edges: 0,
+                    corpus_size: 0,
+                }),
+                _ => {
+                    pbt_store.mark_failure_status!(store, rf.id, "regression")
+                    Result.Ok(TargetReport {
+                        name: sp.name,
+                        kind: "mbt",
+                        passed: true,
+                        cases_run: 1,
+                        duration_ms: dur,
+                        regressions_ok: 1,
+                        regressions_fixed: 1,
+                        failure_id: rf.id,
+                        seed: rf.seed,
+                        shrinks: rf.shrinks,
+                        message: "failure #${rf.id} now passes (marked regression)",
+                        counterexample: rf.input_json,
+                        cov_edges: 0,
+                        corpus_size: 0,
+                    })
+                },
+            }
+        }
+    }
+    for sp in suite.fuzzes {
+        if sp.name == rf.target {
+            let w_opt = match sp.transport {
+                pbt_spec.Transport.Worker(argv) => Option.Some(_worker_new!(argv, sp.timeout_ms)),
+                _ => Option.None,
+            }
+            defer {
+                match w_opt {
+                    Option.Some(w) => _worker_kill!(w),
+                    Option.None => {},
+                }
+            }
+            let gen = pbt_gen.compile_gen_with_dict(sp.input, sp.dict)
+            let v = if sp.tape_mode {
+                match w_opt {
+                    Option.Some(w) => match _worker_call!(w, pbt_wire.encode_run_tape_replay(sp.target, rf.choices, 30)) {
+                        Result.Ok(r) => r.verdict,
+                        Result.Err(e) => Prop.Verdict.Fail(e),
+                    },
+                    Option.None => Prop.Verdict.Fail("missing worker"),
+                }
+            } else if sp.raw_mode || rf.raw_payload != "" {
+                _eval_fuzz_payload!(sp, w_opt, rf.raw_payload, !sp.raw_mode).0
+            } else {
+                match Prop.draw(gen, Prop.tape_from_choices(rf.choices)) {
+                    Result.Ok(p) => _eval_fuzz_payload!(sp, w_opt, pbt_gen.json_encode(p.0), true).0,
+                    Result.Err(_) => Prop.Verdict.Fail("could not replay choices against current fuzz schema"),
+                }
+            }
+            let dur = Time.now_ms!() - started
+            return match v {
+                Prop.Verdict.Fail(msg) => Result.Ok(TargetReport {
+                    name: sp.name,
+                    kind: "fuzz",
+                    passed: false,
+                    cases_run: 1,
+                    duration_ms: dur,
+                    regressions_ok: 0,
+                    regressions_fixed: 0,
+                    failure_id: rf.id,
+                    seed: rf.seed,
+                    shrinks: rf.shrinks,
+                    message: msg,
+                    counterexample: if rf.input_json != "" {
+                        rf.input_json
+                    } else {
+                        rf.raw_payload
+                    },
+                    cov_edges: 0,
+                    corpus_size: 0,
+                }),
+                _ => {
+                    pbt_store.mark_failure_status!(store, rf.id, "regression")
+                    Result.Ok(TargetReport {
+                        name: sp.name,
+                        kind: "fuzz",
+                        passed: true,
+                        cases_run: 1,
+                        duration_ms: dur,
+                        regressions_ok: 1,
+                        regressions_fixed: 1,
+                        failure_id: rf.id,
+                        seed: rf.seed,
+                        shrinks: rf.shrinks,
+                        message: "failure #${rf.id} now passes (marked regression)",
+                        counterexample: rf.input_json,
+                        cov_edges: 0,
+                        corpus_size: 0,
+                    })
+                },
+            }
+        }
+    }
+    return Result.Err("target '${rf.target}' from failure #${id} not found in dew.toml")
+}
+
+// ==================== --changed GIT + AST IMPACT FILTER ====================
+pub fn find_changed_files!(root_dir: str) -> [str] {
+    var seen: Set<str> = Set.new()
+    var out: [str] = []
+    match Os.exec!("git", ["-C", root_dir, "status", "--porcelain"]) {
+        Result.Ok(res) if res.status == 0 => {
+            for line in Str.lines(res.stdout) {
+                if len(line) > 3 {
+                    let p = Str.trim(Str.substr(line, 3, len(line) - 3))
+                    if p != "" && !Set.has(seen, p) {
+                        seen = Set.add(seen, p)
+                        out = push(out, p)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    // Expand impacted caller files via .dew/index.db v_callers if index exists
+    let db_path = ast_db.index_db_path(root_dir)
+    if Fs.is_file!(db_path) && len(out) > 0 {
+        match Db.open!(db_path) {
+            Result.Ok(db) => {
+                for cf in out {
+                    let stmt = taza_db_prepare!(db, "SELECT DISTINCT c.caller_path FROM v_callers c JOIN v_decls d ON d.name = c.callee WHERE d.path = ?1")
+                    taza_db_bind_str!(stmt, 1, cf)
+                    while taza_db_step!(stmt) == 1 {
+                        let cp = taza_db_col_str(stmt, 0)
+                        if cp != "" && !Set.has(seen, cp) {
+                            seen = Set.add(seen, cp)
+                            out = push(out, cp)
+                        }
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return out
+}
+
+pub fn spec_matches_changed(files_glob: str, changed_files: [str]) -> bool {
+    if len(changed_files) == 0 {
+        return false
+    }
+    for cf in changed_files {
+        if rules_parse.glob_match(files_glob, cf) {
+            return true
+        }
+    }
+    return false
+}
+
+// ==================== AST-ASSISTED SCAFFOLDING (`dew pbt/mbt init`) ====================
+fn _read_span_header!(full_path: str, start_line: i64, end_line: i64) -> str {
+    match Fs.read_file!(full_path) {
+        Result.Ok(content) => {
+            let lines = Str.lines(content)
+            var acc: [str] = []
+            var ln = start_line
+            let max_ln = if end_line < start_line + 5 {
+                end_line
+            } else {
+                start_line + 5
+            }
+            while ln <= max_ln && ln >= 1 && ln <= len(lines) {
+                let l = lines[ln - 1]
+                acc = push(acc, l)
+                if Str.contains(l, ")") {
+                    break
+                }
+                ln += 1
+            }
+            Str.join(acc, " ")
+        },
+        Result.Err(_) => "",
+    }
+}
+
+fn _find_child_methods!(root_dir: str, rel_path: str, start_line: i64, end_line: i64, parent_sym: str) -> [pbt_scaffold.MethodSig] {
+    let db_path = ast_db.index_db_path(root_dir)
+    if !Fs.is_file!(db_path) {
+        return []
+    }
+    let full = ast_db.full_path(rel_path, root_dir)
+    var out: [pbt_scaffold.MethodSig] = []
+    match Db.open!(db_path) {
+        Result.Ok(db) => {
+            let stmt = taza_db_prepare!(db, "SELECT name, start_line, end_line FROM v_decls WHERE path = ?1 AND start_line > ?2 AND end_line <= ?3 AND (kind LIKE '%function%' OR kind LIKE '%method%') ORDER BY start_line")
+            taza_db_bind_str!(stmt, 1, rel_path)
+            taza_db_bind_i64!(stmt, 2, start_line)
+            taza_db_bind_i64!(stmt, 3, end_line)
+            while taza_db_step!(stmt) == 1 {
+                let mname = taza_db_col_str(stmt, 0)
+                let sl = taza_db_col_i64(stmt, 1)
+                let el = taza_db_col_i64(stmt, 2)
+                if mname == "" || mname == parent_sym || mname == "__init__" || mname == "constructor" || mname == "new" || Str.starts_with(mname, "_") {
+                    continue
+                }
+                let hdr = _read_span_header!(full, sl, el)
+                out = push(out, pbt_scaffold.MethodSig {
+                    name: mname,
+                    params: pbt_scaffold.extract_param_list(hdr),
+                })
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+pub fn run_init_scaffold!(root_dir: str, is_mbt: bool, target_str: str, tape_mode: bool, to_stdout: bool, force: bool) -> Result<str, str> {
+    let tgt = apply_parse.parse_target(target_str)
+    if tgt.symbol == "" {
+        return Result.Err("expected target like 'src/file.py::my_func' or 'my_func'")
+    }
+    // Ensure .dew/index.db is fresh via dew-ts if available
+    match ts_client.start!(root_dir) {
+        Option.Some(tc) => {
+            defer ts_client.shutdown!(Option.Some(tc))
+            let _ = ts_client.index_workspace_sync!(tc, false)
+        },
+        Option.None => {},
+    }
+    let spans = ast_db.find_symbol_decl_spans!(root_dir, tgt.file, tgt.symbol)
+    if len(spans) == 0 {
+        return Result.Err("symbol '${target_str}' not found in .dew/index.db (try indexing with 'dew check --reindex')")
+    }
+    let sp = spans[0]
+    let full = ast_db.full_path(sp.path, root_dir)
+    let lang = ts_client.detect_ts_language(sp.path)
+    let (worker_rel, _) = pbt_scaffold.default_worker_info(lang)
+    var toml_block = ""
+    var worker_code = ""
+    if is_mbt {
+        let methods = _find_child_methods!(root_dir, sp.path, sp.start_line, sp.end_line, sp.name)
+        toml_block = pbt_scaffold.render_mbt_toml_block(lang, sp.path, sp.name, methods, tape_mode)
+        worker_code = pbt_scaffold.render_mbt_worker_stub(lang, sp.path, sp.name, methods)
+    } else {
+        let hdr = _read_span_header!(full, sp.start_line, sp.end_line)
+        let params = pbt_scaffold.extract_param_list(hdr)
+        toml_block = pbt_scaffold.render_pbt_toml_block(lang, sp.path, sp.name, params, tape_mode)
+        worker_code = pbt_scaffold.render_pbt_worker_stub(lang, sp.path, sp.name, params)
+    }
+    if to_stdout {
+        return Result.Ok("# --- dew.toml snippet ---\n${toml_block}\n# --- ${worker_rel} ---\n${worker_code}")
+    }
+    let clean = oil.strip_trailing_slash(root_dir)
+    let toml_path = if clean == "" || clean == "/" {
+        "/dew.toml"
+    } else {
+        "${clean}/dew.toml"
+    }
+    let existing_toml = if Fs.is_file!(toml_path) {
+        match Fs.read_file!(toml_path) {
+            Result.Ok(s) => s,
+            Result.Err(_) => "",
+        }
+    } else {
+        ""
+    }
+    let new_toml = if existing_toml == "" {
+        toml_block
+    } else {
+        existing_toml + "\n" + toml_block
+    }
+    let _ = Fs.write_file!(toml_path, new_toml)?
+    let worker_full = ast_db.full_path(worker_rel, root_dir)
+    var worker_msg = ""
+    if !Fs.exists!(worker_full) || force {
+        let wdir = if clean == "" || clean == "/" {
+            "/tests"
+        } else {
+            "${clean}/tests"
+        }
+        let _ = Fs.mkdir_all!(wdir)
+        let _ = Fs.write_file!(worker_full, worker_code)?
+        worker_msg = " + wrote ${worker_rel}"
+    } else {
+        worker_msg = " (${worker_rel} already exists; pass --force to overwrite or --stdout to preview)"
+    }
+    let kind_s = if is_mbt {
+        "mbt"
+    } else {
+        "pbt"
+    }
+    return Result.Ok("dew ${kind_s} init: appended [[${kind_s}]] '${kind_s}-${sp.name}' to dew.toml${worker_msg}")
+}
+
+// ==================== END-TO-END TESTS ====================
+fn test_pbt_mbt_fuzz_e2e_python_and_cli!() -> void {
+    match Os.which!("python3") {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-pbt-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let worker_py = "import json, sys\nstate = {}\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    req = json.loads(line)\n    op, t = req.get('op'), req.get('target')\n    if op == 'run' and t == 'ok_math':\n        x = req['input']['x']\n        print(json.dumps({'verdict': 'pass' if x * x >= 0 else 'fail', 'msg': 'neg square'}), flush=True)\n    elif op == 'run' and t == 'bug_gt5':\n        x = req['input']['x']\n        ok = x <= 5\n        print(json.dumps({'verdict': 'pass'} if ok else {'verdict': 'fail', 'msg': f'x={x} > 5'}), flush=True)\n    elif op == 'run' and t == 'fuzz_json':\n        q = req['input']['q']\n        n = req['input']['n']\n        cov = [1 if n < 0 else 2, 10 + (len(q) % 3)]\n        print(json.dumps({'verdict': 'pass', 'cov': cov, 'obs_hash': f'n{n<0}'}), flush=True)\n    elif op == 'reset' and t == 'kv_bug':\n        state = {'n': 0, 'bug': False}\n        print(json.dumps({'ok': True}), flush=True)\n    elif op == 'step' and t == 'kv_bug':\n        cmd = req['cmd']\n        if cmd == 'inc':\n            state['n'] += 1\n        elif cmd == 'boom' and state['n'] >= 2:\n            print(json.dumps({'verdict': 'fail', 'msg': 'boom at n>=2'}), flush=True)\n            continue\n        print(json.dumps({'verdict': 'pass'}), flush=True)\n"
+    let wpath = "${tmp}/worker.py"
+    let _ = Fs.write_file!(wpath, worker_py)
+    let toml = "[[pbt]]\nname = \"cli-cat-idem\"\ncmd = [\"cat\"]\ninput = \"str_ascii(0..24)\"\noracle = \"idempotent\"\ncases = 15\n\n[[pbt]]\nname = \"py-ok\"\nworker = [\"python3\", \"${wpath}\"]\ntarget = \"ok_math\"\ncases = 20\n[pbt.input]\nx = \"int(-50..50)\"\n\n[[pbt]]\nname = \"py-bug-shrink\"\nworker = [\"python3\", \"${wpath}\"]\ntarget = \"bug_gt5\"\ncases = 40\nseed = 42\n[pbt.input]\nx = \"int(0..100)\"\n\n[[mbt]]\nname = \"py-mbt-shrink\"\nworker = [\"python3\", \"${wpath}\"]\ntarget = \"kv_bug\"\ncases = 40\nseed = 42\nmax_steps = 12\n[mbt.actions]\ninc = { weight = 3 }\nboom = { weight = 2 }\nnoop = { weight = 2 }\n\n[[fuzz]]\nname = \"py-schema-fuzz\"\nworker = [\"python3\", \"${wpath}\"]\ntarget = \"fuzz_json\"\nmax_runs = 25\n[fuzz.input]\nq = \"str_lower(0..8)\"\nn = \"int(-5..5)\"\n"
+    let suite = match pbt_spec.parse_dew_test_suite(toml) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            Test.fail!("parse_dew_test_suite failed: ${e}")
+            return
+        },
+    }
+    let store = match pbt_store.open!(tmp) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            Test.fail!("pbt_store.open! failed: ${e}")
+            return
+        },
+    }
+    // 1. CLI idempotence PBT passes
+    let r_cli = run_pbt_spec!(store, suite.pbts[0], 0, 0)
+    Test.assert_true!(r_cli.passed, "CLI idempotent PBT passed")
+    // 2. Passing Python worker PBT
+    let r_ok = run_pbt_spec!(store, suite.pbts[1], 0, 0)
+    Test.assert_true!(r_ok.passed, "Python worker passing PBT passed")
+    // 3. Failing Python worker PBT shrinks x>5 down to x=6 & persists failure in .dew/pbt.db
+    let r_bug = run_pbt_spec!(store, suite.pbts[2], 0, 0)
+    Test.assert_true!(!r_bug.passed, "Python worker buggy PBT failed as expected")
+    Test.assert_true!(r_bug.failure_id > 0, "failure persisted to .dew/pbt.db")
+    Test.assert_eq_str!(r_bug.counterexample, "{\"x\":6}", "Tape shrinker minimized x>5 to exact minimal counterexample x=6")
+    // 4. Failing Python worker MBT shrinks to minimal [inc, inc, boom] trace
+    let r_mbt = run_mbt_spec!(store, suite.mbts[0], 0, 0)
+    Test.assert_true!(!r_mbt.passed, "Python worker MBT caught stateful bug")
+    Test.assert_contains!(r_mbt.counterexample, "inc(", "MBT trace includes inc")
+    Test.assert_contains!(r_mbt.counterexample, "boom(", "MBT trace includes boom")
+    // 5. Schema-guided JSON fuzzing collects coverage edges & corpus entries cleanly
+    let r_fuzz = run_fuzz_spec!(store, suite.fuzzes[0], 0, 0, 42)
+    Test.assert_true!(r_fuzz.passed, "schema-guided JSON fuzzing passed")
+    Test.assert_true!(r_fuzz.cov_edges >= 2, "coverage feedback recorded discovered edge IDs")
+    Test.assert_true!(r_fuzz.corpus_size >= 1, "corpus saved interesting tapes")
+}

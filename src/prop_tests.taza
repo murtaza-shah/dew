@@ -10,12 +10,18 @@ import core.git_hunks
 import core.highlight
 import core.modal
 import core.oil
+import core.pbt_gen
+import core.pbt_mutate
+import core.pbt_scaffold
+import core.pbt_spec
+import core.pbt_wire
 import core.render
 import core.rules_parse
 import core.sym_locks
 import core.types
 import core.var_lifecycle
 import std.Array
+import std.Json
 import std.Map
 import std.Prop
 import std.Str
@@ -23,1187 +29,1302 @@ import std.Term
 import std.Test
 
 // ==================== core.buffer PROPERTIES ====================
-
 fn test_prop_buffer_text_roundtrip!() -> void {
-	let g_lines = Prop.array_of(Prop.str_ascii(0, 24), 1, 8)
-	Prop.for_all!("buffer save/reload round-trip: from_text(to_text(b)) preserves exact lines", g_lines, |lines| {
-		let b1 = buffer.from_text("prop.taza", Str.join(lines, "\n") + "\n")
-		let b2 = buffer.from_text("prop.taza", buffer.to_text(b1))
-		b2.lines == b1.lines && b1.lines == lines
-	})
+    let g_lines = Prop.array_of(Prop.str_ascii(0, 24), 1, 8)
+    Prop.for_all!("buffer save/reload round-trip: from_text(to_text(b)) preserves exact lines", g_lines, |lines| {
+        let b1 = buffer.from_text("prop.taza", Str.join(lines, "\n") + "\n")
+        let b2 = buffer.from_text("prop.taza", buffer.to_text(b1))
+        b2.lines == b1.lines && b1.lines == lines
+    })
 }
 
 fn test_prop_buffer_json_roundtrip!() -> void {
-	let g = Prop.zip3(
-		Prop.array_of(Prop.str_ascii(0, 16), 1, 6),
-		Prop.int_range(-2, 10),
-		Prop.int_range(-2, 20),
-	)
-	Prop.for_all!("buffer JSON round-trip preserves lines & clamped cursor", g, |t| {
-		let b0 = buffer.from_text("j.taza", Str.join(t.0, "\n"))
-		let b = buffer.move_to(b0, t.1, t.2, false)
-		match from_json<buffer.Buffer>(to_json(b)) {
-			Result.Ok(b2) => b2 == b,
-			Result.Err(_) => false,
-		}
-	})
+    let g = Prop.zip3(Prop.array_of(Prop.str_ascii(0, 16), 1, 6), Prop.int_range(-2, 10), Prop.int_range(-2, 20))
+    Prop.for_all!("buffer JSON round-trip preserves lines & clamped cursor", g, |t| {
+        let b0 = buffer.from_text("j.taza", Str.join(t.0, "\n"))
+        let b = buffer.move_to(b0, t.1, t.2, false)
+        match from_json<buffer.Buffer>(to_json(b)) {
+            Result.Ok(b2) => b2 == b,
+            Result.Err(_) => false,
+        }
+    })
 }
 
 fn test_prop_buffer_insert_backspace_inverse!() -> void {
-	let g = Prop.zip3(
-		Prop.array_of(Prop.str_ascii(0, 18), 1, 6),
-		Prop.int_range(0, 10),
-		Prop.char_ascii(),
-	)
-	Prop.for_all!("insert single ASCII char then backspace restores exact buffer", g, |t| {
-		let b0 = buffer.from_text("inv.taza", Str.join(t.0, "\n"))
-		let row = t.1 % buffer.line_count(b0)
-		let line = buffer.line_at(b0, row)
-		let col = if len(line) > 0 { t.1 % (len(line) + 1) } else { 0 }
-		let b1 = buffer.move_to(b0, row, col, true)
-		let b2 = buffer.insert_str(b1, t.2)
-		let b3 = buffer.backspace(b2)
-		b3.lines == b1.lines && b3.cursor == b1.cursor
-	})
+    let g = Prop.zip3(Prop.array_of(Prop.str_ascii(0, 18), 1, 6), Prop.int_range(0, 10), Prop.char_ascii())
+    Prop.for_all!("insert single ASCII char then backspace restores exact buffer", g, |t| {
+        let b0 = buffer.from_text("inv.taza", Str.join(t.0, "\n"))
+        let row = t.1 % buffer.line_count(b0)
+        let line = buffer.line_at(b0, row)
+        let col = if len(line) > 0 {
+            t.1 % (len(line) + 1)
+        } else {
+            0
+        }
+        let b1 = buffer.move_to(b0, row, col, true)
+        let b2 = buffer.insert_str(b1, t.2)
+        let b3 = buffer.backspace(b2)
+        b3.lines == b1.lines && b3.cursor == b1.cursor
+    })
 }
 
 fn test_prop_buffer_newline_backspace_inverse!() -> void {
-	let g = Prop.zip3(
-		Prop.array_of(Prop.str_ascii(0, 18), 1, 6),
-		Prop.int_range(0, 10),
-		Prop.int_range(0, 20),
-	)
-	Prop.for_all!("insert_newline then backspace restores exact lines & cursor", g, |t| {
-		let b0 = buffer.from_text("nl.taza", Str.join(t.0, "\n"))
-		let row = t.1 % buffer.line_count(b0)
-		let line = buffer.line_at(b0, row)
-		let col = t.2 % (len(line) + 1)
-		let b1 = buffer.move_to(b0, row, col, true)
-		let b2 = buffer.insert_newline(b1)
-		let b3 = buffer.backspace(b2)
-		b3.lines == b1.lines && b3.cursor == b1.cursor
-	})
+    let g = Prop.zip3(Prop.array_of(Prop.str_ascii(0, 18), 1, 6), Prop.int_range(0, 10), Prop.int_range(0, 20))
+    Prop.for_all!("insert_newline then backspace restores exact lines & cursor", g, |t| {
+        let b0 = buffer.from_text("nl.taza", Str.join(t.0, "\n"))
+        let row = t.1 % buffer.line_count(b0)
+        let line = buffer.line_at(b0, row)
+        let col = t.2 % (len(line) + 1)
+        let b1 = buffer.move_to(b0, row, col, true)
+        let b2 = buffer.insert_newline(b1)
+        let b3 = buffer.backspace(b2)
+        b3.lines == b1.lines && b3.cursor == b1.cursor
+    })
 }
 
 fn test_prop_buffer_visual_col_roundtrip!() -> void {
-	let g_ch = Prop.frequency([
-		(6, Prop.char_ascii()),
-		(2, Prop.just("\t")),
-		(2, Prop.char_utf8()),
-	])
-	let g = Prop.zip3(Prop.str_of(g_ch, 0, 24), Prop.int_range(0, 24), Prop.int_range(1, 8))
-	Prop.for_all!("byte_to_visual_col is non-negative, monotonic, and visual_to_byte_col stays in bounds", g, |t| {
-		let line = t.0
-		let n = len(line)
-		let tabstop = t.2
-		let bcol = if n == 0 { 0 } else { t.1 % (n + 1) }
-		let vcol = buffer.byte_to_visual_col(line, bcol, tabstop)
-		let back = buffer.visual_to_byte_col(line, vcol, tabstop)
-		let v_end = buffer.byte_to_visual_col(line, n, tabstop)
-		vcol >= 0 && vcol <= v_end && back >= 0 && back <= n
-	})
+    let g_ch = Prop.frequency([(6, Prop.char_ascii()), (2, Prop.just("\t")), (2, Prop.char_utf8())])
+    let g = Prop.zip3(Prop.str_of(g_ch, 0, 24), Prop.int_range(0, 24), Prop.int_range(1, 8))
+    Prop.for_all!("byte_to_visual_col is non-negative, monotonic, and visual_to_byte_col stays in bounds", g, |t| {
+        let line = t.0
+        let n = len(line)
+        let tabstop = t.2
+        let bcol = if n == 0 {
+            0
+        } else {
+            t.1 % (n + 1)
+        }
+        let vcol = buffer.byte_to_visual_col(line, bcol, tabstop)
+        let back = buffer.visual_to_byte_col(line, vcol, tabstop)
+        let v_end = buffer.byte_to_visual_col(line, n, tabstop)
+        vcol >= 0 && vcol <= v_end && back >= 0 && back <= n
+    })
 }
 
 // ==================== core.highlight PROPERTIES ====================
-
 fn test_prop_highlight_spans_valid!() -> void {
-	let g = Prop.one_of([Prop.str_ascii(0, 80), Prop.str_utf8(0, 48)])
-	Prop.for_all!("highlight_line spans are strictly sorted, non-overlapping, and in [0, len(line)]", g, |line| {
-		let spans = highlight.highlight_line(line, true)
-		let n = len(line)
-		var prev_end = 0
-		for sp in spans {
-			if sp.start < prev_end || sp.start >= sp.end || sp.end > n {
-				return false
-			}
-			prev_end = sp.end
-		}
-		true
-	})
+    let g = Prop.one_of([Prop.str_ascii(0, 80), Prop.str_utf8(0, 48)])
+    Prop.for_all!("highlight_line spans are strictly sorted, non-overlapping, and in [0, len(line)]", g, |line| {
+        let spans = highlight.highlight_line(line, true)
+        let n = len(line)
+        var prev_end = 0
+        for sp in spans {
+            if sp.start < prev_end || sp.start >= sp.end || sp.end > n {
+                return false
+            }
+            prev_end = sp.end
+        }
+        true
+    })
 }
 
 // ==================== core.rules_parse PROPERTIES ====================
-
 fn test_prop_glob_reflexive_and_wildcards!() -> void {
-	let g_seg = Prop.str_lower(1, 8)
-	let g = Prop.array_of(g_seg, 2, 5)
-	Prop.for_all!("glob_match is reflexive on literal paths and matches dir/** + **/* patterns", g, |segs| {
-		let path = Str.join(segs, "/")
-		let exact = rules_parse.glob_match(path, path)
-		let all_star = rules_parse.glob_match("**", path)
-		let prefix_glob = rules_parse.glob_match("${segs[0]}/**", path)
-		let suffix_glob = rules_parse.glob_match("**/${segs[len(segs) - 1]}", path)
-		exact && all_star && prefix_glob && suffix_glob
-	})
+    let g_seg = Prop.str_lower(1, 8)
+    let g = Prop.array_of(g_seg, 2, 5)
+    Prop.for_all!("glob_match is reflexive on literal paths and matches dir/** + **/* patterns", g, |segs| {
+        let path = Str.join(segs, "/")
+        let exact = rules_parse.glob_match(path, path)
+        let all_star = rules_parse.glob_match("**", path)
+        let prefix_glob = rules_parse.glob_match("${segs[0]}/**", path)
+        let suffix_glob = rules_parse.glob_match("**/${segs[len(segs) - 1]}", path)
+        exact && all_star && prefix_glob && suffix_glob
+    })
 }
 
 fn test_prop_readonly_sql_rejects_writes!() -> void {
-	let bad_kws = Prop.one_of_vals(["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE", "ATTACH", "DETACH", "PRAGMA", "VACUUM"])
-	let g = Prop.zip2(bad_kws, Prop.str_lower(1, 10))
-	Prop.for_all!("validate_readonly_sql always rejects write/DDL keywords and stacked statements", g, |t| {
-		let q1 = "${t.0} TABLE ${t.1}"
-		let q2 = "SELECT * FROM ts_nodes; ${t.0} FROM ${t.1}"
-		let r1 = match rules_parse.validate_readonly_sql(q1) {
-			Result.Ok(_) => false,
-			Result.Err(_) => true,
-		}
-		let r2 = match rules_parse.validate_readonly_sql(q2) {
-			Result.Ok(_) => false,
-			Result.Err(_) => true,
-		}
-		r1 && r2
-	})
+    let bad_kws = Prop.one_of_vals(["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE", "ATTACH", "DETACH", "PRAGMA", "VACUUM"])
+    let g = Prop.zip2(bad_kws, Prop.str_lower(1, 10))
+    Prop.for_all!("validate_readonly_sql always rejects write/DDL keywords and stacked statements", g, |t| {
+        let q1 = "${t.0} TABLE ${t.1}"
+        let q2 = "SELECT * FROM ts_nodes; ${t.0} FROM ${t.1}"
+        let r1 = match rules_parse.validate_readonly_sql(q1) {
+            Result.Ok(_) => false,
+            Result.Err(_) => true,
+        }
+        let r2 = match rules_parse.validate_readonly_sql(q2) {
+            Result.Ok(_) => false,
+            Result.Err(_) => true,
+        }
+        r1 && r2
+    })
 }
 
 fn test_prop_parse_dew_toml_total!() -> void {
-	let g_tok = Prop.one_of_vals([
-		"[[rule]]\n",
-		"[other]\n",
-		"name = \"r\"\n",
-		"files = \"src/**\"\n",
-		"forbid_import = \"fs\"\n",
-		"max_fn_lines = 40\n",
-		"max_fn_lines = bad\n",
-		"sql = \"\"\"\nSELECT 1\n\"\"\"\n",
-		"sql = \"\"\"\nunterminated\n",
-		"# comment\n",
-	])
-	let g = Prop.one_of([
-		Prop.str_ascii(0, 96),
-		Prop.map(Prop.array_of(g_tok, 0, 8), |xs| Str.join(xs, "")),
-	])
-	Prop.for_all!("parse_dew_toml never panics and assigns non-empty names to all parsed rules", g, |raw| {
-		match rules_parse.parse_dew_toml(raw) {
-			Result.Ok(rs) => {
-				for r in rs {
-					if r.name == "" {
-						return false
-					}
-				}
-				true
-			},
-			Result.Err(_) => true,
-		}
-	})
+    let g_tok = Prop.one_of_vals(["[[rule]]\n", "[other]\n", "name = \"r\"\n", "files = \"src/**\"\n", "forbid_import = \"fs\"\n", "max_fn_lines = 40\n", "max_fn_lines = bad\n", "sql = \"\"\"\nSELECT 1\n\"\"\"\n", "sql = \"\"\"\nunterminated\n", "# comment\n"])
+    let g = Prop.one_of([Prop.str_ascii(0, 96), Prop.map(Prop.array_of(g_tok, 0, 8), |xs| Str.join(xs, ""))])
+    Prop.for_all!("parse_dew_toml never panics and assigns non-empty names to all parsed rules", g, |raw| {
+        match rules_parse.parse_dew_toml(raw) {
+            Result.Ok(rs) => {
+                for r in rs {
+                    if r.name == "" {
+                        return false
+                    }
+                }
+                true
+            },
+            Result.Err(_) => true,
+        }
+    })
 }
 
 // ==================== core.config PROPERTIES ====================
-
 fn test_prop_config_bool_toggle_involution!() -> void {
-	let bool_keys = Prop.one_of_vals(["number", "relativenumber", "expandtab", "syntax", "live_preview", "provenance", "mouse"])
-	Prop.for_all!("toggling any boolean Config option twice returns original Config + JSON round-trip", bool_keys, |k| {
-		let c0 = config.default_config()
-		let c1 = match config.apply_set(c0, "${k}!") {
-			Result.Ok(res) => res.0,
-			Result.Err(_) => return false,
-		}
-		let c2 = match config.apply_set(c1, "${k}!") {
-			Result.Ok(res) => res.0,
-			Result.Err(_) => return false,
-		}
-		let rt = match from_json<config.Config>(to_json(c1)) {
-			Result.Ok(d) => d == c1,
-			Result.Err(_) => false,
-		}
-		c1 != c0 && c2 == c0 && rt
-	})
+    let bool_keys = Prop.one_of_vals(["number", "relativenumber", "expandtab", "syntax", "live_preview", "provenance", "mouse"])
+    Prop.for_all!("toggling any boolean Config option twice returns original Config + JSON round-trip", bool_keys, |k| {
+        let c0 = config.default_config()
+        let c1 = match config.apply_set(c0, "${k}!") {
+            Result.Ok(res) => res.0,
+            Result.Err(_) => return false,
+        }
+        let c2 = match config.apply_set(c1, "${k}!") {
+            Result.Ok(res) => res.0,
+            Result.Err(_) => return false,
+        }
+        let rt = match from_json<config.Config>(to_json(c1)) {
+            Result.Ok(d) => d == c1,
+            Result.Err(_) => false,
+        }
+        c1 != c0 && c2 == c0 && rt
+    })
 }
 
 // ==================== core.oil PROPERTIES ====================
-
 fn test_prop_oil_identity_and_totality!() -> void {
-	let g_name = Prop.map(Prop.zip2(Prop.str_lower(1, 8), Prop.bool()), |p| if p.1 { "${p.0}/" } else { p.0 })
-	let g = Prop.zip2(Prop.array_of(g_name, 0, 8), Prop.array_of(g_name, 0, 8))
-	Prop.for_all!("oil diff_dir_buffer(xs, xs) is empty and arbitrary edits never panic", g, |pair| {
-		let id_ok = match oil.diff_dir_buffer(pair.0, pair.0) {
-			Result.Ok(ops) => len(ops) == 0,
-			Result.Err(_) => true, // duplicate entries in generated orig are legitimately rejected
-		}
-		let _ = oil.diff_dir_buffer(pair.0, pair.1)
-		id_ok
-	})
+    let g_name = Prop.map(Prop.zip2(Prop.str_lower(1, 8), Prop.bool()), |p| if p.1 {
+        "${p.0}/"
+    } else {
+        p.0
+    })
+    let g = Prop.zip2(Prop.array_of(g_name, 0, 8), Prop.array_of(g_name, 0, 8))
+    Prop.for_all!("oil diff_dir_buffer(xs, xs) is empty and arbitrary edits never panic", g, |pair| {
+        let id_ok = match oil.diff_dir_buffer(pair.0, pair.0) {
+            Result.Ok(ops) => len(ops) == 0,
+            Result.Err(_) => true, // duplicate entries in generated orig are legitimately rejected
+        }
+        let _ = oil.diff_dir_buffer(pair.0, pair.1)
+        id_ok
+    })
 }
 
 // ==================== core.types & modal.parse_sub_cmd PROPERTIES ====================
-
 fn test_prop_fuzzy_picker_invariants!() -> void {
-	let g_item = Prop.map(Prop.str_lower(1, 14), |s| types.PickerItem {
-		title: s,
-		subtitle: "",
-		path: s,
-		line: 1,
-		col: 0,
-	})
-	let g = Prop.zip3(Prop.array_of(g_item, 0, 16), Prop.str_lower(0, 6), Prop.int_range(0, 10))
-	Prop.for_all!("filter_picker_items respects max_items and fuzzy_score is reflexive", g, |t| {
-		let out = types.filter_picker_items(t.0, t.1, t.2)
-		let bound_ok = len(out) <= t.2 && len(out) <= len(t.0)
-		let refl_ok = types.fuzzy_score(t.1, t.1) >= 1
-		bound_ok && refl_ok
-	})
+    let g_item = Prop.map(Prop.str_lower(1, 14), |s| types.PickerItem {
+        title: s,
+        subtitle: "",
+        path: s,
+        line: 1,
+        col: 0,
+    })
+    let g = Prop.zip3(Prop.array_of(g_item, 0, 16), Prop.str_lower(0, 6), Prop.int_range(0, 10))
+    Prop.for_all!("filter_picker_items respects max_items and fuzzy_score is reflexive", g, |t| {
+        let out = types.filter_picker_items(t.0, t.1, t.2)
+        let bound_ok = len(out) <= t.2 && len(out) <= len(t.0)
+        let refl_ok = types.fuzzy_score(t.1, t.1) >= 1
+        bound_ok && refl_ok
+    })
 }
 
 fn test_prop_parse_sub_cmd_total!() -> void {
-	let g = Prop.one_of([
-		Prop.str_ascii(0, 40),
-		Prop.map(Prop.zip3(Prop.str_lower(1, 6), Prop.str_lower(0, 6), Prop.bool()), |t| {
-			let pfx = if t.2 { "%s" } else { "s" }
-			"${pfx}/${t.0}/${t.1}/g"
-		}),
-	])
-	Prop.for_all!("parse_sub_cmd never panics and parses valid s/pat/repl/g forms", g, |raw| {
-		let _ = modal.parse_sub_cmd(raw)
-		true
-	})
+    let g = Prop.one_of([Prop.str_ascii(0, 40), Prop.map(Prop.zip3(Prop.str_lower(1, 6), Prop.str_lower(0, 6), Prop.bool()), |t| {
+        let pfx = if t.2 {
+            "%s"
+        } else {
+            "s"
+        }
+        "${pfx}/${t.0}/${t.1}/g"
+    })])
+    Prop.for_all!("parse_sub_cmd never panics and parses valid s/pat/repl/g forms", g, |raw| {
+        let _ = modal.parse_sub_cmd(raw)
+        true
+    })
 }
 
 // ==================== SEMANTIC VIM VISUAL / CHANGE PROPERTIES ====================
-
 fn test_prop_visual_line_change_vc!() -> void {
-	let g = Prop.zip3(
-		Prop.array_of(Prop.str_lower(1, 14), 1, 8),
-		Prop.int_range(0, 10),
-		Prop.str_lower(1, 8),
-	)
-	Prop.for_all!("V then c highlights full row, erases line, enters Insert, and replaces row on typing", g, |t| {
-		let lines = t.0
-		let row = t.1 % len(lines)
-		let repl = t.2
-		let b0 = buffer.move_to(buffer.from_text("v.taza", Str.join(lines, "\n") + "\n"), row, 0, false)
-		let ed0 = modal.make_editor(b0, 80, 24)
-
-		// Step 1: V enters VisualLine and highlights the entire row across the viewport
-		let in_v = match modal.replay_keys(ed0, "V") {
-			Result.Ok(e) => e,
-			Result.Err(_) => return false,
-		}
-		let v_ok = match in_v.state {
-			modal.EditorState.VisualLine(ar) => ar == row,
-			_ => false,
-		}
-		let fr = render.render_editor(in_v, 80, 24, Map.new())
-		let cell_after_eol = fr.lines[row][70]
-		let full_row_hl = cell_after_eol.style.bg == Term.Color.Ansi256(60)
-
-		// Step 2: c erases the selected row, yanks old line, and enters Insert mode
-		let in_ins = match modal.replay_keys(in_v, "c") {
-			Result.Ok(e) => e,
-			Result.Err(_) => return false,
-		}
-		let ins_ok = match in_ins.state {
-			modal.EditorState.Insert => true,
-			_ => false,
-		}
-		let erased_ok = in_ins.ctx.buf.lines[row] == "" && len(in_ins.ctx.buf.lines) == len(lines) && in_ins.ctx.register == lines[row]
-
-		// Step 3: typing replacement text + Esc replaces only that row
-		let done = match modal.replay_keys(in_ins, "${repl}\x1b") {
-			Result.Ok(e) => e,
-			Result.Err(_) => return false,
-		}
-		let expected = Array.set(lines, row, repl)
-		v_ok && full_row_hl && ins_ok && erased_ok && done.ctx.buf.lines == expected
-	})
+    let g = Prop.zip3(Prop.array_of(Prop.str_lower(1, 14), 1, 8), Prop.int_range(0, 10), Prop.str_lower(1, 8))
+    Prop.for_all!("V then c highlights full row, erases line, enters Insert, and replaces row on typing", g, |t| {
+        let lines = t.0
+        let row = t.1 % len(lines)
+        let repl = t.2
+        let b0 = buffer.move_to(buffer.from_text("v.taza", Str.join(lines, "\n") + "\n"), row, 0, false)
+        let ed0 = modal.make_editor(b0, 80, 24)
+        // Step 1: V enters VisualLine and highlights the entire row across the viewport
+        let in_v = match modal.replay_keys(ed0, "V") {
+            Result.Ok(e) => e,
+            Result.Err(_) => return false,
+        }
+        let v_ok = match in_v.state {
+            modal.EditorState.VisualLine(ar) => ar == row,
+            _ => false,
+        }
+        let fr = render.render_editor(in_v, 80, 24, Map.new())
+        let cell_after_eol = fr.lines[row][70]
+        let full_row_hl = cell_after_eol.style.bg == Term.Color.Ansi256(60)
+        // Step 2: c erases the selected row, yanks old line, and enters Insert mode
+        let in_ins = match modal.replay_keys(in_v, "c") {
+            Result.Ok(e) => e,
+            Result.Err(_) => return false,
+        }
+        let ins_ok = match in_ins.state {
+            modal.EditorState.Insert => true,
+            _ => false,
+        }
+        let erased_ok = in_ins.ctx.buf.lines[row] == "" && len(in_ins.ctx.buf.lines) == len(lines) && in_ins.ctx.register == lines[row]
+        // Step 3: typing replacement text + Esc replaces only that row
+        let done = match modal.replay_keys(in_ins, "${repl}\x1b") {
+            Result.Ok(e) => e,
+            Result.Err(_) => return false,
+        }
+        let expected = Array.set(lines, row, repl)
+        v_ok && full_row_hl && ins_ok && erased_ok && done.ctx.buf.lines == expected
+    })
 }
 
 fn test_prop_visual_line_multi_row_change_vjc!() -> void {
-	let g = Prop.zip3(
-		Prop.array_of(Prop.str_lower(1, 10), 2, 8),
-		Prop.int_range(0, 10),
-		Prop.str_lower(1, 8),
-	)
-	Prop.for_all!("V j c collapses 2 selected rows into 1 empty row in Insert mode and replaces them", g, |t| {
-		let lines = t.0
-		let row = t.1 % (len(lines) - 1)
-		let repl = t.2
-		let b0 = buffer.move_to(buffer.from_text("vj.taza", Str.join(lines, "\n") + "\n"), row, 0, false)
-		let ed0 = modal.make_editor(b0, 80, 24)
-		let done = match modal.replay_keys(ed0, "Vjc${repl}\x1b") {
-			Result.Ok(e) => e,
-			Result.Err(_) => return false,
-		}
-		let expected = Array.take(lines, row) + [repl] + Array.drop(lines, row + 2)
-		done.ctx.buf.lines == expected && done.ctx.register == "${lines[row]}\n${lines[row + 1]}"
-	})
+    let g = Prop.zip3(Prop.array_of(Prop.str_lower(1, 10), 2, 8), Prop.int_range(0, 10), Prop.str_lower(1, 8))
+    Prop.for_all!("V j c collapses 2 selected rows into 1 empty row in Insert mode and replaces them", g, |t| {
+        let lines = t.0
+        let row = t.1 % (len(lines) - 1)
+        let repl = t.2
+        let b0 = buffer.move_to(buffer.from_text("vj.taza", Str.join(lines, "\n") + "\n"), row, 0, false)
+        let ed0 = modal.make_editor(b0, 80, 24)
+        let done = match modal.replay_keys(ed0, "Vjc${repl}\x1b") {
+            Result.Ok(e) => e,
+            Result.Err(_) => return false,
+        }
+        let expected = Array.take(lines, row) + [repl] + Array.drop(lines, row + 2)
+        done.ctx.buf.lines == expected && done.ctx.register == "${lines[row]}\n${lines[row + 1]}"
+    })
 }
 
 fn test_prop_normal_S_C_D_semantics!() -> void {
-	let g = Prop.zip2(Prop.str_lower(2, 14), Prop.str_lower(1, 6))
-	Prop.for_all!("Normal S (replace line), C (change to EOL), and D (delete to EOL) work accurately", g, |t| {
-		let orig = t.0
-		let repl = t.1
-		let ed0 = modal.make_editor(buffer.from_text("n.taza", orig + "\n"), 80, 24)
-
-		let after_S = match modal.replay_keys(ed0, "S${repl}\x1b") {
-			Result.Ok(e) => e.ctx.buf.lines[0] == repl,
-			Result.Err(_) => false,
-		}
-		let after_C = match modal.replay_keys(ed0, "lC${repl}\x1b") {
-			Result.Ok(e) => e.ctx.buf.lines[0] == Str.substr(orig, 0, 1) + repl,
-			Result.Err(_) => false,
-		}
-		let after_D = match modal.replay_keys(ed0, "lD") {
-			Result.Ok(e) => e.ctx.buf.lines[0] == Str.substr(orig, 0, 1),
-			Result.Err(_) => false,
-		}
-		after_S && after_C && after_D
-	})
+    let g = Prop.zip2(Prop.str_lower(2, 14), Prop.str_lower(1, 6))
+    Prop.for_all!("Normal S (replace line), C (change to EOL), and D (delete to EOL) work accurately", g, |t| {
+        let orig = t.0
+        let repl = t.1
+        let ed0 = modal.make_editor(buffer.from_text("n.taza", orig + "\n"), 80, 24)
+        let after_S = match modal.replay_keys(ed0, "S${repl}\x1b") {
+            Result.Ok(e) => e.ctx.buf.lines[0] == repl,
+            Result.Err(_) => false,
+        }
+        let after_C = match modal.replay_keys(ed0, "lC${repl}\x1b") {
+            Result.Ok(e) => e.ctx.buf.lines[0] == Str.substr(orig, 0, 1) + repl,
+            Result.Err(_) => false,
+        }
+        let after_D = match modal.replay_keys(ed0, "lD") {
+            Result.Ok(e) => e.ctx.buf.lines[0] == Str.substr(orig, 0, 1),
+            Result.Err(_) => false,
+        }
+        after_S && after_C && after_D
+    })
 }
 
 fn test_prop_base64_length_and_vectors!() -> void {
-	Test.assert_eq_str!(types.base64_encode(""), "", "b64 empty")
-	Test.assert_eq_str!(types.base64_encode("f"), "Zg==", "b64 f")
-	Test.assert_eq_str!(types.base64_encode("fo"), "Zm8=", "b64 fo")
-	Test.assert_eq_str!(types.base64_encode("foo"), "Zm9v", "b64 foo")
-	Test.assert_eq_str!(types.base64_encode("foobar"), "Zm9vYmFy", "b64 foobar")
-	Prop.for_all!("base64_encode length equals ceil(n/3)*4", Prop.str_ascii(0, 40), |s| {
-		let n = len(s)
-		let expected_len = if n == 0 { 0 } else { ((n + 2) / 3) * 4 }
-		len(types.base64_encode(s)) == expected_len
-	})
+    Test.assert_eq_str!(types.base64_encode(""), "", "b64 empty")
+    Test.assert_eq_str!(types.base64_encode("f"), "Zg==", "b64 f")
+    Test.assert_eq_str!(types.base64_encode("fo"), "Zm8=", "b64 fo")
+    Test.assert_eq_str!(types.base64_encode("foo"), "Zm9v", "b64 foo")
+    Test.assert_eq_str!(types.base64_encode("foobar"), "Zm9vYmFy", "b64 foobar")
+    Prop.for_all!("base64_encode length equals ceil(n/3)*4", Prop.str_ascii(0, 40), |s| {
+        let n = len(s)
+        let expected_len = if n == 0 {
+            0
+        } else {
+            ((n + 2) / 3) * 4
+        }
+        len(types.base64_encode(s)) == expected_len
+    })
 }
 
 fn test_prop_indent_dedent_and_replace_and_bracket!() -> void {
-	let g = Prop.zip2(Prop.str_lower(2, 12), Prop.char_lower())
-	Prop.for_all_with!(">><<, r<c>, %%, da\", P semantics", Prop.default_config(), g, |t| {
-		let word = t.0
-		let ch = t.1
-		let ed0 = modal.make_editor(buffer.from_text("id.taza", "${word}\n"), 80, 24)
-		let ind_ok = match modal.replay_keys(ed0, ">><<") {
-			Result.Ok(e) => e.ctx.buf.lines[0] == word,
-			Result.Err(_) => false,
-		}
-		if !ind_ok {
-			return Prop.Verdict.Fail("ind_ok failed")
-		}
-		let rep_ok = match modal.replay_keys(ed0, "r${ch}") {
-			Result.Ok(e) => e.ctx.buf.lines[0] == ch + Str.substr(word, 1, len(word) - 1),
-			Result.Err(_) => false,
-		}
-		if !rep_ok {
-			return Prop.Verdict.Fail("rep_ok failed")
-		}
-		let ed_br = modal.make_editor(buffer.from_text("b.taza", "fn f(${word}) {\n\treturn 1\n}\n"), 80, 24)
-		let br_ok = match modal.replay_keys(ed_br, "%") {
-			Result.Ok(e1) => match modal.replay_keys(e1, "%") {
-				Result.Ok(e2) => e1.ctx.buf.cursor.col > 4 && e2.ctx.buf.cursor.col == 4,
-				Result.Err(_) => false,
-			},
-			Result.Err(_) => false,
-		}
-		if !br_ok {
-			return Prop.Verdict.Fail("br_ok failed")
-		}
-		let ed_q = modal.make_editor(buffer.from_text("q.taza", "x=\"${word}\"!\n"), 80, 24)
-		let daq_ok = match modal.replay_keys(ed_q, "lllda\"") {
-			Result.Ok(e) => e.ctx.buf.lines[0] == "x=!",
-			Result.Err(_) => false,
-		}
-		if !daq_ok {
-			return Prop.Verdict.Fail("daq_ok failed")
-		}
-		let ed_p = modal.make_editor(buffer.from_text("p.taza", "first\n${word}\n"), 80, 24)
-		let paste_above_ok = match modal.replay_keys(ed_p, "jyykP") {
-			Result.Ok(e) => len(e.ctx.buf.lines) == 3 && e.ctx.buf.lines[0] == word && e.ctx.buf.lines[1] == "first",
-			Result.Err(_) => false,
-		}
-		if !paste_above_ok {
-			return Prop.Verdict.Fail("paste_above_ok failed")
-		}
-		Prop.Verdict.Pass
-	})
+    let g = Prop.zip2(Prop.str_lower(2, 12), Prop.char_lower())
+    Prop.for_all_with!(">><<, r<c>, %%, da\", P semantics", Prop.default_config(), g, |t| {
+        let word = t.0
+        let ch = t.1
+        let ed0 = modal.make_editor(buffer.from_text("id.taza", "${word}\n"), 80, 24)
+        let ind_ok = match modal.replay_keys(ed0, ">><<") {
+            Result.Ok(e) => e.ctx.buf.lines[0] == word,
+            Result.Err(_) => false,
+        }
+        if !ind_ok {
+            return Prop.Verdict.Fail("ind_ok failed")
+        }
+        let rep_ok = match modal.replay_keys(ed0, "r${ch}") {
+            Result.Ok(e) => e.ctx.buf.lines[0] == ch + Str.substr(word, 1, len(word) - 1),
+            Result.Err(_) => false,
+        }
+        if !rep_ok {
+            return Prop.Verdict.Fail("rep_ok failed")
+        }
+        let ed_br = modal.make_editor(buffer.from_text("b.taza", "fn f(${word}) {\n\treturn 1\n}\n"), 80, 24)
+        let br_ok = match modal.replay_keys(ed_br, "%") {
+            Result.Ok(e1) => match modal.replay_keys(e1, "%") {
+                Result.Ok(e2) => e1.ctx.buf.cursor.col > 4 && e2.ctx.buf.cursor.col == 4,
+                Result.Err(_) => false,
+            },
+            Result.Err(_) => false,
+        }
+        if !br_ok {
+            return Prop.Verdict.Fail("br_ok failed")
+        }
+        let ed_q = modal.make_editor(buffer.from_text("q.taza", "x=\"${word}\"!\n"), 80, 24)
+        let daq_ok = match modal.replay_keys(ed_q, "lllda\"") {
+            Result.Ok(e) => e.ctx.buf.lines[0] == "x=!",
+            Result.Err(_) => false,
+        }
+        if !daq_ok {
+            return Prop.Verdict.Fail("daq_ok failed")
+        }
+        let ed_p = modal.make_editor(buffer.from_text("p.taza", "first\n${word}\n"), 80, 24)
+        let paste_above_ok = match modal.replay_keys(ed_p, "jyykP") {
+            Result.Ok(e) => len(e.ctx.buf.lines) == 3 && e.ctx.buf.lines[0] == word && e.ctx.buf.lines[1] == "first",
+            Result.Err(_) => false,
+        }
+        if !paste_above_ok {
+            return Prop.Verdict.Fail("paste_above_ok failed")
+        }
+        Prop.Verdict.Pass
+    })
 }
 
 fn test_prop_completion_and_rename_edits!() -> void {
-	let ed0 = modal.make_editor(buffer.from_text("c.taza", "let alpha = 1\nlet b = alpha + alpha\n"), 80, 24)
-	// Test Insert completion popup: type "al", show completions, Tab to 2nd item, Enter accepts & replaces prefix
-	let in_ins = match modal.replay_keys(ed0, "oal") {
-		Result.Ok(e) => e,
-		Result.Err(_) => {
-			Test.fail!("replay oal failed")
-			return
-		},
-	}
-	let items = [
-		types.CompletionItem { label: "align", insert_text: "align", detail: "fn", kind: "fn" },
-		types.CompletionItem { label: "alpha_value", insert_text: "alpha_value", detail: "i64", kind: "var" },
-	]
-	let with_comp = match modal.Editor.send(in_ins, modal.EditorEvent.ShowCompletions(items)) {
-		Result.Ok(e) => e,
-		Result.Err(_) => {
-			Test.fail!("ShowCompletions failed")
-			return
-		},
-	}
-	let fr_comp = render.render_editor(modal.set_breadcrumb(with_comp, "fn main"), 80, 24, Map.new())
-	let ansi_comp = Term.render(fr_comp)
-	Test.assert_contains!(ansi_comp, "alpha_value", "completion popup renders candidate")
-	Test.assert_contains!(ansi_comp, "fn main", "status bar renders AST breadcrumb")
-
-	let accepted = match modal.replay_keys(with_comp, "\t\r\x1b") {
-		Result.Ok(e) => e,
-		Result.Err(_) => {
-			Test.fail!("accept completion failed")
-			return
-		},
-	}
-	Test.assert_eq_str!(accepted.ctx.buf.lines[1], "alpha_value", "completion replaced partial prefix")
-
-	// Test bottom-to-top workspace rename edits on multiple occurrences on the same line
-	let edits = [
-		(buffer.Span { start: buffer.Pos { row: 0, col: 4 }, end: buffer.Pos { row: 0, col: 9 } }, "omega"),
-		(buffer.Span { start: buffer.Pos { row: 1, col: 8 }, end: buffer.Pos { row: 1, col: 13 } }, "omega"),
-		(buffer.Span { start: buffer.Pos { row: 1, col: 16 }, end: buffer.Pos { row: 1, col: 21 } }, "omega"),
-	]
-	let renamed = buffer.apply_text_edits(ed0.ctx.buf, edits)
-	Test.assert_eq_str!(renamed.lines[0], "let omega = 1", "rename line 0")
-	Test.assert_eq_str!(renamed.lines[1], "let b = omega + omega", "rename both occurrences on line 1")
+    let ed0 = modal.make_editor(buffer.from_text("c.taza", "let alpha = 1\nlet b = alpha + alpha\n"), 80, 24)
+    // Test Insert completion popup: type "al", show completions, Tab to 2nd item, Enter accepts & replaces prefix
+    let in_ins = match modal.replay_keys(ed0, "oal") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("replay oal failed")
+            return
+        },
+    }
+    let items = [types.CompletionItem {
+        label: "align",
+        insert_text: "align",
+        detail: "fn",
+        kind: "fn",
+    }, types.CompletionItem {
+        label: "alpha_value",
+        insert_text: "alpha_value",
+        detail: "i64",
+        kind: "var",
+    }]
+    let with_comp = match modal.Editor.send(in_ins, modal.EditorEvent.ShowCompletions(items)) {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("ShowCompletions failed")
+            return
+        },
+    }
+    let fr_comp = render.render_editor(modal.set_breadcrumb(with_comp, "fn main"), 80, 24, Map.new())
+    let ansi_comp = Term.render(fr_comp)
+    Test.assert_contains!(ansi_comp, "alpha_value", "completion popup renders candidate")
+    Test.assert_contains!(ansi_comp, "fn main", "status bar renders AST breadcrumb")
+    let accepted = match modal.replay_keys(with_comp, "\t\r\x1b") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("accept completion failed")
+            return
+        },
+    }
+    Test.assert_eq_str!(accepted.ctx.buf.lines[1], "alpha_value", "completion replaced partial prefix")
+    // Test bottom-to-top workspace rename edits on multiple occurrences on the same line
+    let edits = [(buffer.Span {
+        start: buffer.Pos {
+            row: 0,
+            col: 4,
+        },
+        end: buffer.Pos {
+            row: 0,
+            col: 9,
+        },
+    }, "omega"), (buffer.Span {
+        start: buffer.Pos {
+            row: 1,
+            col: 8,
+        },
+        end: buffer.Pos {
+            row: 1,
+            col: 13,
+        },
+    }, "omega"), (buffer.Span {
+        start: buffer.Pos {
+            row: 1,
+            col: 16,
+        },
+        end: buffer.Pos {
+            row: 1,
+            col: 21,
+        },
+    }, "omega")]
+    let renamed = buffer.apply_text_edits(ed0.ctx.buf, edits)
+    Test.assert_eq_str!(renamed.lines[0], "let omega = 1", "rename line 0")
+    Test.assert_eq_str!(renamed.lines[1], "let b = omega + omega", "rename both occurrences on line 1")
 }
 
 // ==================== PICKER TRUNCATION & PREVIEW PROPERTIES ====================
-
 fn test_prop_picker_truncation_invariants!() -> void {
-	let g_mode = Prop.one_of_vals([types.PickerTruncMode.End, types.PickerTruncMode.Middle, types.PickerTruncMode.Start])
-	let g_str = Prop.one_of([Prop.str_ascii(0, 64), Prop.str_utf8(0, 36)])
-	let g = Prop.zip3(g_str, Prop.int_range(-2, 48), g_mode)
-	Prop.for_all!("truncate_for_picker respects width bounds, identity, and edge/middle anchoring", g, |t| {
-		let s = t.0
-		let mw = t.1
-		let mode = t.2
-		let out = types.truncate_for_picker(s, mw, mode)
-		let in_w = types.utf8_char_count(s)
-		let out_w = types.utf8_char_count(out)
-		if mw <= 0 {
-			return out == ""
-		}
-		if out_w > mw {
-			return false
-		}
-		if in_w <= mw {
-			return out == s
-		}
-		if mw == 1 {
-			return out == "…"
-		}
-		match mode {
-			types.PickerTruncMode.End => Str.ends_with(out, "…") && out_w == mw,
-			types.PickerTruncMode.Start => Str.starts_with(out, "…") && out_w == mw,
-			types.PickerTruncMode.Middle => Str.contains(out, "…") && out_w == mw && !Str.starts_with(out, "…"),
-		}
-	})
-
-	// Period-3 cycle invariant for Tab toggle
-	let m0 = types.PickerTruncMode.End
-	let m1 = types.next_trunc_mode(m0)
-	let m2 = types.next_trunc_mode(m1)
-	let m3 = types.next_trunc_mode(m2)
-	Test.assert_true!(m1 == types.PickerTruncMode.Middle && m2 == types.PickerTruncMode.Start && m3 == m0, "Tab trunc cycle is End -> Middle -> Start -> End")
+    let g_mode = Prop.one_of_vals([types.PickerTruncMode.End, types.PickerTruncMode.Middle, types.PickerTruncMode.Start])
+    let g_str = Prop.one_of([Prop.str_ascii(0, 64), Prop.str_utf8(0, 36)])
+    let g = Prop.zip3(g_str, Prop.int_range(-2, 48), g_mode)
+    Prop.for_all!("truncate_for_picker respects width bounds, identity, and edge/middle anchoring", g, |t| {
+        let s = t.0
+        let mw = t.1
+        let mode = t.2
+        let out = types.truncate_for_picker(s, mw, mode)
+        let in_w = types.utf8_char_count(s)
+        let out_w = types.utf8_char_count(out)
+        if mw <= 0 {
+            return out == ""
+        }
+        if out_w > mw {
+            return false
+        }
+        if in_w <= mw {
+            return out == s
+        }
+        if mw == 1 {
+            return out == "…"
+        }
+        match mode {
+            types.PickerTruncMode.End => Str.ends_with(out, "…") && out_w == mw,
+            types.PickerTruncMode.Start => Str.starts_with(out, "…") && out_w == mw,
+            types.PickerTruncMode.Middle => Str.contains(out, "…") && out_w == mw && !Str.starts_with(out, "…"),
+        }
+    })
+    // Period-3 cycle invariant for Tab toggle
+    let m0 = types.PickerTruncMode.End
+    let m1 = types.next_trunc_mode(m0)
+    let m2 = types.next_trunc_mode(m1)
+    let m3 = types.next_trunc_mode(m2)
+    Test.assert_true!(m1 == types.PickerTruncMode.Middle && m2 == types.PickerTruncMode.Start && m3 == m0, "Tab trunc cycle is End -> Middle -> Start -> End")
 }
 
 fn test_prop_format_picker_row_width_bounds!() -> void {
-	let g_mode = Prop.one_of_vals([types.PickerTruncMode.End, types.PickerTruncMode.Middle, types.PickerTruncMode.Start])
-	let g = Prop.zip2(Prop.zip2(Prop.str_ascii(0, 50), Prop.str_ascii(0, 50)), Prop.zip2(Prop.int_range(0, 72), g_mode))
-	Prop.for_all!("format_picker_row fits within avail_w across all truncation modes", g, |t| {
-		let pair_str = t.0
-		let pair_cfg = t.1
-		let title = pair_str.0
-		let sub = pair_str.1
-		let avail = pair_cfg.0
-		let mode = pair_cfg.1
-		let (to, so) = render.format_picker_row(title, sub, avail, mode)
-		let tw = types.utf8_char_count(to)
-		let sw = types.utf8_char_count(so)
-		if avail <= 0 {
-			return to == "" && so == ""
-		}
-		if so == "" {
-			return tw <= avail
-		}
-		tw + 2 + sw <= avail
-	})
+    let g_mode = Prop.one_of_vals([types.PickerTruncMode.End, types.PickerTruncMode.Middle, types.PickerTruncMode.Start])
+    let g = Prop.zip2(Prop.zip2(Prop.str_ascii(0, 50), Prop.str_ascii(0, 50)), Prop.zip2(Prop.int_range(0, 72), g_mode))
+    Prop.for_all!("format_picker_row fits within avail_w across all truncation modes", g, |t| {
+        let pair_str = t.0
+        let pair_cfg = t.1
+        let title = pair_str.0
+        let sub = pair_str.1
+        let avail = pair_cfg.0
+        let mode = pair_cfg.1
+        let (to, so) = render.format_picker_row(title, sub, avail, mode)
+        let tw = types.utf8_char_count(to)
+        let sw = types.utf8_char_count(so)
+        if avail <= 0 {
+            return to == "" && so == ""
+        }
+        if so == "" {
+            return tw <= avail
+        }
+        tw + 2 + sw <= avail
+    })
 }
 
 fn _frame_plain_text(fr: Term.Frame) -> str {
-	var rows: [str] = []
-	for line in fr.lines {
-		var cs: [str] = []
-		for cell in line {
-			cs = push(cs, cell.ch)
-		}
-		rows = push(rows, Str.join(cs, ""))
-	}
-	return Str.join(rows, "\n")
+    var rows: [str] = []
+    for line in fr.lines {
+        var cs: [str] = []
+        for cell in line {
+            cs = push(cs, cell.ch)
+        }
+        rows = push(rows, Str.join(cs, ""))
+    }
+    return Str.join(rows, "\n")
 }
 
 fn test_prop_picker_preview_and_tab_toggle_render!() -> void {
-	let ed0 = modal.make_editor(buffer.from_text("src/main.taza", "fn main() {}\n"), 110, 24)
-	let items = [
-		types.PickerItem {
-			title: "→ callee: compute_very_long_function_name",
-			subtitle: "src/deep/nested/modules/math_kernel.c:4",
-			path: "/work/src/deep/nested/modules/math_kernel.c",
-			line: 4,
-			col: 0,
-		},
-	]
-	let ed1 = match modal.Editor.send(ed0, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees", items, false)) {
-		Result.Ok(e) => e,
-		Result.Err(_) => {
-			Test.fail!("OpenPicker failed")
-			return
-		},
-	}
-	let pv = types.PickerPreview {
-		path: "/work/src/deep/nested/modules/math_kernel.c",
-		display_path: "src/deep/nested/modules/math_kernel.c",
-		target_line: 4,
-		start_line: 1,
-		lines: [
-			"// vector dot product",
-			"int compute_very_long_function_name(int a, int b) {",
-			"    int acc = a * b;",
-			"    return acc + 42;",
-			"}",
-		],
-	}
-	let ed_pv = modal.set_picker_preview(ed1, Option.Some(pv))
-
-	// Render with wide screen (split preview active) -> must include preview target line, context & Tab:end badge
-	let fr_end = render.render_editor(ed_pv, 110, 24, Map.new())
-	let plain_end = _frame_plain_text(fr_end)
-	Test.assert_contains!(plain_end, "[Tab:end]", "picker header shows Tab:end mode")
-	Test.assert_contains!(plain_end, "4▸", "preview pane marks target line 4")
-	Test.assert_contains!(plain_end, "return acc + 42;", "preview pane renders hovered target line")
-	Test.assert_contains!(plain_end, "vector dot product", "preview pane renders surrounding context")
-
-	// Press Tab -> switches to Middle truncation without losing selection or preview
-	let ed_mid = match modal.Editor.send(ed_pv, modal.EditorEvent.Key(Term.KeyEvent { key: Term.Key.Tab, mods: Term.Mods { ctrl: false, alt: false, shift: false } })) {
-		Result.Ok(e) => e,
-		Result.Err(_) => {
-			Test.fail!("Tab in picker failed")
-			return
-		},
-	}
-	Test.assert_true!(ed_mid.ctx.picker_trunc == types.PickerTruncMode.Middle, "Tab cycled to Middle")
-	let plain_mid = _frame_plain_text(render.render_editor(ed_mid, 110, 24, Map.new()))
-	Test.assert_contains!(plain_mid, "[Tab:mid]", "picker header shows Tab:mid mode")
-	Test.assert_contains!(plain_mid, "return acc + 42;", "preview stays live across Tab toggle")
-
-	// Press Tab again -> switches to Start truncation (preserving tail of deep file paths!)
-	let ed_start = match modal.Editor.send(ed_mid, modal.EditorEvent.Key(Term.KeyEvent { key: Term.Key.Tab, mods: Term.Mods { ctrl: false, alt: false, shift: false } })) {
-		Result.Ok(e) => e,
-		Result.Err(_) => {
-			Test.fail!("second Tab in picker failed")
-			return
-		},
-	}
-	Test.assert_true!(ed_start.ctx.picker_trunc == types.PickerTruncMode.Start, "second Tab cycled to Start")
-	let plain_start = _frame_plain_text(render.render_editor(ed_start, 110, 24, Map.new()))
-	Test.assert_contains!(plain_start, "[Tab:start]", "picker header shows Tab:start mode")
-	Test.assert_contains!(plain_start, "math_kernel.c:4", "Start truncation keeps filename tail visible")
-
-	// Narrow screen renders cleanly without panicking (gracefully hides preview pane)
-	let fr_narrow = render.render_editor(ed_start, 44, 14, Map.new())
-	Test.assert_eq_i64!(fr_narrow.cols, 44, "narrow picker frame width")
+    let ed0 = modal.make_editor(buffer.from_text("src/main.taza", "fn main() {}\n"), 110, 24)
+    let items = [types.PickerItem {
+        title: "→ callee: compute_very_long_function_name",
+        subtitle: "src/deep/nested/modules/math_kernel.c:4",
+        path: "/work/src/deep/nested/modules/math_kernel.c",
+        line: 4,
+        col: 0,
+    }]
+    let ed1 = match modal.Editor.send(ed0, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees", items, false)) {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("OpenPicker failed")
+            return
+        },
+    }
+    let pv = types.PickerPreview {
+        path: "/work/src/deep/nested/modules/math_kernel.c",
+        display_path: "src/deep/nested/modules/math_kernel.c",
+        target_line: 4,
+        start_line: 1,
+        lines: ["// vector dot product", "int compute_very_long_function_name(int a, int b) {", "    int acc = a * b;", "    return acc + 42;", "}"],
+    }
+    let ed_pv = modal.set_picker_preview(ed1, Option.Some(pv))
+    // Render with wide screen (split preview active) -> must include preview target line, context & Tab:end badge
+    let fr_end = render.render_editor(ed_pv, 110, 24, Map.new())
+    let plain_end = _frame_plain_text(fr_end)
+    Test.assert_contains!(plain_end, "[Tab:end]", "picker header shows Tab:end mode")
+    Test.assert_contains!(plain_end, "4▸", "preview pane marks target line 4")
+    Test.assert_contains!(plain_end, "return acc + 42;", "preview pane renders hovered target line")
+    Test.assert_contains!(plain_end, "vector dot product", "preview pane renders surrounding context")
+    // Press Tab -> switches to Middle truncation without losing selection or preview
+    let ed_mid = match modal.Editor.send(ed_pv, modal.EditorEvent.Key(Term.KeyEvent {
+        key: Term.Key.Tab,
+        mods: Term.Mods {
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+    })) {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("Tab in picker failed")
+            return
+        },
+    }
+    Test.assert_true!(ed_mid.ctx.picker_trunc == types.PickerTruncMode.Middle, "Tab cycled to Middle")
+    let plain_mid = _frame_plain_text(render.render_editor(ed_mid, 110, 24, Map.new()))
+    Test.assert_contains!(plain_mid, "[Tab:mid]", "picker header shows Tab:mid mode")
+    Test.assert_contains!(plain_mid, "return acc + 42;", "preview stays live across Tab toggle")
+    // Press Tab again -> switches to Start truncation (preserving tail of deep file paths!)
+    let ed_start = match modal.Editor.send(ed_mid, modal.EditorEvent.Key(Term.KeyEvent {
+        key: Term.Key.Tab,
+        mods: Term.Mods {
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+    })) {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("second Tab in picker failed")
+            return
+        },
+    }
+    Test.assert_true!(ed_start.ctx.picker_trunc == types.PickerTruncMode.Start, "second Tab cycled to Start")
+    let plain_start = _frame_plain_text(render.render_editor(ed_start, 110, 24, Map.new()))
+    Test.assert_contains!(plain_start, "[Tab:start]", "picker header shows Tab:start mode")
+    Test.assert_contains!(plain_start, "math_kernel.c:4", "Start truncation keeps filename tail visible")
+    // Narrow screen renders cleanly without panicking (gracefully hides preview pane)
+    let fr_narrow = render.render_editor(ed_start, 44, 14, Map.new())
+    Test.assert_eq_i64!(fr_narrow.cols, 44, "narrow picker frame width")
 }
 
 // ==================== core.apply_parse & core.ast_graph PROPERTIES ====================
-
 fn test_prop_apply_parse_targets_and_reversibility!() -> void {
-	let g_tgt = Prop.zip2(Prop.str_lower(1, 10), Prop.str_lower(1, 10))
-	Prop.for_all!("parse_target splits path::sym and keeps bare sym cleanly", g_tgt, |p| {
-		let qualified = "src/${p.0}.c::${p.1}"
-		let t1 = apply_parse.parse_target(qualified)
-		let t2 = apply_parse.parse_target(p.1)
-		t1.file == "src/${p.0}.c" && t1.symbol == p.1 && t2.file == "" && t2.symbol == p.1
-	})
-
-	let g_body = Prop.zip2(Prop.str_lower(1, 12), Prop.str_lower(1, 12))
-	Prop.for_all!("plan_replace_edit is reversible and plan_delete_edit respects keep_doc", g_body, |p| {
-		let doc_line = "// doc for ${p.0}"
-		let orig_fn = "int ${p.0}(void) { return 1; }"
-		let new_fn = "int ${p.0}(void) { return ${len(p.1)}; }"
-		let src = "${doc_line}\n${orig_fn}\n\nint tail(void) { return 0; }\n"
-		let b0 = buffer.from_text("t.c", src)
-		let decl = apply_parse.DeclSpan {
-			path: "t.c",
-			name: p.0,
-			kind: "function_definition",
-			start_line: 2,
-			start_col: 0,
-			end_line: 2,
-			end_col: len(orig_fn),
-			doc_start_line: 1,
-		}
-		// Replace then replace back restores exact original buffer
-		let (sp1, r1) = apply_parse.plan_replace_edit(b0, decl, new_fn, false)
-		let b1 = buffer.apply_text_edits(b0, [(sp1, r1)])
-		let decl2 = apply_parse.DeclSpan { ..decl, end_col: len(new_fn) }
-		let (sp2, r2) = apply_parse.plan_replace_edit(b1, decl2, orig_fn, false)
-		let b2 = buffer.apply_text_edits(b1, [(sp2, r2)])
-		if b2.lines != b0.lines {
-			return false
-		}
-		// Delete with keep_doc=false removes doc + fn; keep_doc=true keeps doc!
-		let (sd1, rd1) = apply_parse.plan_delete_edit(b0, decl, false)
-		let bd_all = buffer.to_text(buffer.apply_text_edits(b0, [(sd1, rd1)]))
-		let (sd2, rd2) = apply_parse.plan_delete_edit(b0, decl, true)
-		let bd_keep = buffer.to_text(buffer.apply_text_edits(b0, [(sd2, rd2)]))
-		!Str.contains(bd_all, doc_line) && !Str.contains(bd_all, orig_fn) && Str.contains(bd_keep, doc_line) && !Str.contains(bd_keep, orig_fn) && Str.contains(bd_all, "tail") && Str.contains(bd_keep, "tail")
-	})
+    let g_tgt = Prop.zip2(Prop.str_lower(1, 10), Prop.str_lower(1, 10))
+    Prop.for_all!("parse_target splits path::sym and keeps bare sym cleanly", g_tgt, |p| {
+        let qualified = "src/${p.0}.c::${p.1}"
+        let t1 = apply_parse.parse_target(qualified)
+        let t2 = apply_parse.parse_target(p.1)
+        t1.file == "src/${p.0}.c" && t1.symbol == p.1 && t2.file == "" && t2.symbol == p.1
+    })
+    let g_body = Prop.zip2(Prop.str_lower(1, 12), Prop.str_lower(1, 12))
+    Prop.for_all!("plan_replace_edit is reversible and plan_delete_edit respects keep_doc", g_body, |p| {
+        let doc_line = "// doc for ${p.0}"
+        let orig_fn = "int ${p.0}(void) { return 1; }"
+        let new_fn = "int ${p.0}(void) { return ${len(p.1)}; }"
+        let src = "${doc_line}\n${orig_fn}\n\nint tail(void) { return 0; }\n"
+        let b0 = buffer.from_text("t.c", src)
+        let decl = apply_parse.DeclSpan {
+            path: "t.c",
+            name: p.0,
+            kind: "function_definition",
+            start_line: 2,
+            start_col: 0,
+            end_line: 2,
+            end_col: len(orig_fn),
+            doc_start_line: 1,
+        }
+        // Replace then replace back restores exact original buffer
+        let (sp1, r1) = apply_parse.plan_replace_edit(b0, decl, new_fn, false)
+        let b1 = buffer.apply_text_edits(b0, [(sp1, r1)])
+        let decl2 = apply_parse.DeclSpan {
+            ..decl,
+            end_col: len(new_fn),
+        }
+        let (sp2, r2) = apply_parse.plan_replace_edit(b1, decl2, orig_fn, false)
+        let b2 = buffer.apply_text_edits(b1, [(sp2, r2)])
+        if b2.lines != b0.lines {
+            return false
+        }
+        // Delete with keep_doc=false removes doc + fn; keep_doc=true keeps doc!
+        let (sd1, rd1) = apply_parse.plan_delete_edit(b0, decl, false)
+        let bd_all = buffer.to_text(buffer.apply_text_edits(b0, [(sd1, rd1)]))
+        let (sd2, rd2) = apply_parse.plan_delete_edit(b0, decl, true)
+        let bd_keep = buffer.to_text(buffer.apply_text_edits(b0, [(sd2, rd2)]))
+        !Str.contains(bd_all, doc_line) && !Str.contains(bd_all, orig_fn) && Str.contains(bd_keep, doc_line) && !Str.contains(bd_keep, orig_fn) && Str.contains(bd_all, "tail") && Str.contains(bd_keep, "tail")
+    })
 }
 
 fn test_prop_ast_graph_impact_cycles_and_dupes!() -> void {
-	// Generate arbitrary directed graphs over 6 nodes (including cycles & self-loops)
-	let g_edge = Prop.zip2(Prop.int_range(0, 5), Prop.int_range(0, 5))
-	let g_graph = Prop.zip3(Prop.array_of(g_edge, 0, 14), Prop.int_range(0, 5), Prop.int_range(1, 6))
-	Prop.for_all!("compute_impact terminates on cyclic graphs, has unique callers, never returns target, respects max_depth", g_graph, |t| {
-		let names = ["f0", "f1", "f2", "f3", "f4", "f5"]
-		var edges: [ast_graph.CallEdgeRef] = []
-		var idx = 1
-		for e in t.0 {
-			edges = push(edges, ast_graph.CallEdgeRef {
-				caller: names[e.0],
-				caller_path: "g.c",
-				callee: names[e.1],
-				line: idx,
-				dst_raw: names[e.1],
-			})
-			idx += 1
-		}
-		let target = names[t.1]
-		let max_d = t.2
-		let hits = ast_graph.compute_impact(edges, target, max_d)
-		var seen: Map<str, i64> = Map.new()
-		for h in hits {
-			if h.caller == target || h.depth < 1 || h.depth > max_d {
-				return false
-			}
-			let key = "${h.caller_path}::${h.caller}"
-			match Map.get(seen, key) {
-				Option.Some(_) => return false,
-				Option.None => {
-					seen = Map.set(seen, key, 1)
-				},
-			}
-		}
-		true
-	})
-
-	// Duplicate groups property: adding a duplicate copy of non-empty body_hash appears in find_duplicate_groups
-	let g_hashes = Prop.array_of(Prop.one_of_vals(["", "h1", "h2", "h3"]), 0, 8)
-	Prop.for_all!("find_duplicate_groups only groups non-empty hashes with count >= 2", g_hashes, |hs| {
-		var decls: [ast_graph.DeclDigest] = []
-		var i = 0
-		for h in hs {
-			decls = push(decls, ast_graph.DeclDigest {
-				path: "f${i}.c",
-				kind: "function_definition",
-				name: "fn_${i}",
-				start_line: 1,
-				end_line: 3,
-				body_hash: h,
-			})
-			i += 1
-		}
-		let grps = ast_graph.find_duplicate_groups(decls)
-		for g0 in grps {
-			if g0.0 == "" || len(g0.1) < 2 {
-				return false
-			}
-		}
-		true
-	})
+    // Generate arbitrary directed graphs over 6 nodes (including cycles & self-loops)
+    let g_edge = Prop.zip2(Prop.int_range(0, 5), Prop.int_range(0, 5))
+    let g_graph = Prop.zip3(Prop.array_of(g_edge, 0, 14), Prop.int_range(0, 5), Prop.int_range(1, 6))
+    Prop.for_all!("compute_impact terminates on cyclic graphs, has unique callers, never returns target, respects max_depth", g_graph, |t| {
+        let names = ["f0", "f1", "f2", "f3", "f4", "f5"]
+        var edges: [ast_graph.CallEdgeRef] = []
+        var idx = 1
+        for e in t.0 {
+            edges = push(edges, ast_graph.CallEdgeRef {
+                caller: names[e.0],
+                caller_path: "g.c",
+                callee: names[e.1],
+                line: idx,
+                dst_raw: names[e.1],
+            })
+            idx += 1
+        }
+        let target = names[t.1]
+        let max_d = t.2
+        let hits = ast_graph.compute_impact(edges, target, max_d)
+        var seen: Map<str, i64> = Map.new()
+        for h in hits {
+            if h.caller == target || h.depth < 1 || h.depth > max_d {
+                return false
+            }
+            let key = "${h.caller_path}::${h.caller}"
+            match Map.get(seen, key) {
+                Option.Some(_) => return false,
+                Option.None => {
+                    seen = Map.set(seen, key, 1)
+                },
+            }
+        }
+        true
+    })
+    // Duplicate groups property: adding a duplicate copy of non-empty body_hash appears in find_duplicate_groups
+    let g_hashes = Prop.array_of(Prop.one_of_vals(["", "h1", "h2", "h3"]), 0, 8)
+    Prop.for_all!("find_duplicate_groups only groups non-empty hashes with count >= 2", g_hashes, |hs| {
+        var decls: [ast_graph.DeclDigest] = []
+        var i = 0
+        for h in hs {
+            decls = push(decls, ast_graph.DeclDigest {
+                path: "f${i}.c",
+                kind: "function_definition",
+                name: "fn_${i}",
+                start_line: 1,
+                end_line: 3,
+                body_hash: h,
+            })
+            i += 1
+        }
+        let grps = ast_graph.find_duplicate_groups(decls)
+        for g0 in grps {
+            if g0.0 == "" || len(g0.1) < 2 {
+                return false
+            }
+        }
+        true
+    })
 }
 
 // ==================== core.ast_diff SEMANTIC DIFF, SLICE & CYCLES PROPERTIES ====================
-
 fn test_prop_semantic_diff_algebra!() -> void {
-	let g_decl = Prop.zip3(
-		Prop.one_of_vals(["a.c", "b.c"]),
-		Prop.one_of_vals(["f0", "f1", "f2", "f3"]),
-		Prop.zip2(Prop.one_of_vals(["s1", "s2"]), Prop.one_of_vals(["b1", "b2"])),
-	)
-	let g_pair = Prop.zip2(Prop.array_of(g_decl, 0, 6), Prop.array_of(g_decl, 0, 6))
-	Prop.for_all!("semantic diff is reflexive, line-shift invariant, symmetric on add/del, and sig_only omits BodyChanged", g_pair, |p| {
-		var before: [ast_diff.DeclSnap] = []
-		var shifted: [ast_diff.DeclSnap] = []
-		var i = 1
-		for d in p.0 {
-			let hh = d.2
-			before = push(before, ast_diff.DeclSnap {
-				path: d.0,
-				kind: "function_definition",
-				name: d.1,
-				start_line: i,
-				end_line: i + 2,
-				sig_hash: hh.0,
-				body_hash: hh.1,
-			})
-			shifted = push(shifted, ast_diff.DeclSnap {
-				path: d.0,
-				kind: "function_definition",
-				name: d.1,
-				start_line: i + 50,
-				end_line: i + 60,
-				sig_hash: hh.0,
-				body_hash: hh.1,
-			})
-			i += 4
-		}
-		var after: [ast_diff.DeclSnap] = []
-		var j = 1
-		for d in p.1 {
-			let hh = d.2
-			after = push(after, ast_diff.DeclSnap {
-				path: d.0,
-				kind: "function_definition",
-				name: d.1,
-				start_line: j,
-				end_line: j + 2,
-				sig_hash: hh.0,
-				body_hash: hh.1,
-			})
-			j += 4
-		}
-
-		// 1. Reflexivity & line-shift invariance
-		if len(ast_diff.compute_semantic_diff(before, before, false)) != 0 {
-			return false
-		}
-		if len(ast_diff.compute_semantic_diff(before, shifted, false)) != 0 {
-			return false
-		}
-
-		// 2. Symmetry: Added(A, B) == Deleted(B, A) and SigChanged(A, B) == SigChanged(B, A)
-		let fwd = ast_diff.compute_semantic_diff(before, after, false)
-		let rev = ast_diff.compute_semantic_diff(after, before, false)
-		var f_add = 0
-		var f_del = 0
-		var f_sig = 0
-		for it in fwd {
-			match it.kind {
-				ast_diff.DiffKind.Added => { f_add += 1 },
-				ast_diff.DiffKind.Deleted => { f_del += 1 },
-				ast_diff.DiffKind.SigChanged => { f_sig += 1 },
-				_ => {},
-			}
-		}
-		var r_add = 0
-		var r_del = 0
-		var r_sig = 0
-		for it in rev {
-			match it.kind {
-				ast_diff.DiffKind.Added => { r_add += 1 },
-				ast_diff.DiffKind.Deleted => { r_del += 1 },
-				ast_diff.DiffKind.SigChanged => { r_sig += 1 },
-				_ => {},
-			}
-		}
-		if f_add != r_del || f_del != r_add || f_sig != r_sig {
-			return false
-		}
-
-		// 3. sig_only never emits BodyChanged
-		let sig_only_items = ast_diff.compute_semantic_diff(before, after, true)
-		for it in sig_only_items {
-			if it.kind == ast_diff.DiffKind.BodyChanged {
-				return false
-			}
-		}
-		true
-	})
+    let g_decl = Prop.zip3(Prop.one_of_vals(["a.c", "b.c"]), Prop.one_of_vals(["f0", "f1", "f2", "f3"]), Prop.zip2(Prop.one_of_vals(["s1", "s2"]), Prop.one_of_vals(["b1", "b2"])))
+    let g_pair = Prop.zip2(Prop.array_of(g_decl, 0, 6), Prop.array_of(g_decl, 0, 6))
+    Prop.for_all!("semantic diff is reflexive, line-shift invariant, symmetric on add/del, and sig_only omits BodyChanged", g_pair, |p| {
+        var before: [ast_diff.DeclSnap] = []
+        var shifted: [ast_diff.DeclSnap] = []
+        var i = 1
+        for d in p.0 {
+            let hh = d.2
+            before = push(before, ast_diff.DeclSnap {
+                path: d.0,
+                kind: "function_definition",
+                name: d.1,
+                start_line: i,
+                end_line: i + 2,
+                sig_hash: hh.0,
+                body_hash: hh.1,
+            })
+            shifted = push(shifted, ast_diff.DeclSnap {
+                path: d.0,
+                kind: "function_definition",
+                name: d.1,
+                start_line: i + 50,
+                end_line: i + 60,
+                sig_hash: hh.0,
+                body_hash: hh.1,
+            })
+            i += 4
+        }
+        var after: [ast_diff.DeclSnap] = []
+        var j = 1
+        for d in p.1 {
+            let hh = d.2
+            after = push(after, ast_diff.DeclSnap {
+                path: d.0,
+                kind: "function_definition",
+                name: d.1,
+                start_line: j,
+                end_line: j + 2,
+                sig_hash: hh.0,
+                body_hash: hh.1,
+            })
+            j += 4
+        }
+        // 1. Reflexivity & line-shift invariance
+        if len(ast_diff.compute_semantic_diff(before, before, false)) != 0 {
+            return false
+        }
+        if len(ast_diff.compute_semantic_diff(before, shifted, false)) != 0 {
+            return false
+        }
+        // 2. Symmetry: Added(A, B) == Deleted(B, A) and SigChanged(A, B) == SigChanged(B, A)
+        let fwd = ast_diff.compute_semantic_diff(before, after, false)
+        let rev = ast_diff.compute_semantic_diff(after, before, false)
+        var f_add = 0
+        var f_del = 0
+        var f_sig = 0
+        for it in fwd {
+            match it.kind {
+                ast_diff.DiffKind.Added => {
+                    f_add += 1
+                },
+                ast_diff.DiffKind.Deleted => {
+                    f_del += 1
+                },
+                ast_diff.DiffKind.SigChanged => {
+                    f_sig += 1
+                },
+                _ => {},
+            }
+        }
+        var r_add = 0
+        var r_del = 0
+        var r_sig = 0
+        for it in rev {
+            match it.kind {
+                ast_diff.DiffKind.Added => {
+                    r_add += 1
+                },
+                ast_diff.DiffKind.Deleted => {
+                    r_del += 1
+                },
+                ast_diff.DiffKind.SigChanged => {
+                    r_sig += 1
+                },
+                _ => {},
+            }
+        }
+        if f_add != r_del || f_del != r_add || f_sig != r_sig {
+            return false
+        }
+        // 3. sig_only never emits BodyChanged
+        let sig_only_items = ast_diff.compute_semantic_diff(before, after, true)
+        for it in sig_only_items {
+            if it.kind == ast_diff.DiffKind.BodyChanged {
+                return false
+            }
+        }
+        true
+    })
 }
 
 fn test_prop_slice_bfs_and_import_cycles!() -> void {
-	let g_edge = Prop.zip2(Prop.int_range(0, 5), Prop.int_range(0, 5))
-	let g = Prop.zip3(Prop.array_of(g_edge, 0, 14), Prop.int_range(0, 5), Prop.int_range(0, 5))
-	Prop.for_all!("compute_slice_order terminates on cycles, starts at root depth 0, unique & within max_depth", g, |t| {
-		let names = ["f0", "f1", "f2", "f3", "f4", "f5"]
-		var edges: [ast_graph.CallEdgeRef] = []
-		var ln = 1
-		for e in t.0 {
-			edges = push(edges, ast_graph.CallEdgeRef {
-				caller: names[e.0],
-				caller_path: "s.c",
-				callee: names[e.1],
-				line: ln,
-				dst_raw: names[e.1],
-			})
-			ln += 1
-		}
-		let root = names[t.1]
-		let max_d = t.2
-		let ord = ast_diff.compute_slice_order(edges, root, max_d)
-		if len(ord) == 0 || ord[0].0 != root || ord[0].1 != 0 {
-			return false
-		}
-		var seen: Map<str, i64> = Map.new()
-		for pair in ord {
-			if pair.1 < 0 || pair.1 > max_d {
-				return false
-			}
-			match Map.get(seen, pair.0) {
-				Option.Some(_) => return false,
-				Option.None => {
-					seen = Map.set(seen, pair.0, 1)
-				},
-			}
-		}
-		true
-	})
-
-	// Strict DAGs always have 0 cycles; injecting any back-edge always creates >= 1 cycle!
-	let g_dag = Prop.array_of(Prop.zip2(Prop.int_range(0, 5), Prop.int_range(0, 5)), 1, 10)
-	Prop.for_all!("find_import_cycles returns 0 on DAGs and >=1 after adding a back-edge", g_dag, |raw_edges| {
-		let mods = ["m0.c", "m1.c", "m2.c", "m3.c", "m4.c", "m5.c"]
-		var dag_edges: [(str, str)] = []
-		var back_pair: Option<(str, str)> = Option.None
-		for e in raw_edges {
-			if e.0 < e.1 {
-				dag_edges = push(dag_edges, (mods[e.0], mods[e.1]))
-				back_pair = Option.Some((mods[e.1], mods[e.0]))
-			}
-		}
-		if len(ast_diff.find_import_cycles(dag_edges)) != 0 {
-			return false
-		}
-		match back_pair {
-			Option.Some(bp) => {
-				let with_cyc = push(dag_edges, bp)
-				len(ast_diff.find_import_cycles(with_cyc)) >= 1
-			},
-			Option.None => true,
-		}
-	})
+    let g_edge = Prop.zip2(Prop.int_range(0, 5), Prop.int_range(0, 5))
+    let g = Prop.zip3(Prop.array_of(g_edge, 0, 14), Prop.int_range(0, 5), Prop.int_range(0, 5))
+    Prop.for_all!("compute_slice_order terminates on cycles, starts at root depth 0, unique & within max_depth", g, |t| {
+        let names = ["f0", "f1", "f2", "f3", "f4", "f5"]
+        var edges: [ast_graph.CallEdgeRef] = []
+        var ln = 1
+        for e in t.0 {
+            edges = push(edges, ast_graph.CallEdgeRef {
+                caller: names[e.0],
+                caller_path: "s.c",
+                callee: names[e.1],
+                line: ln,
+                dst_raw: names[e.1],
+            })
+            ln += 1
+        }
+        let root = names[t.1]
+        let max_d = t.2
+        let ord = ast_diff.compute_slice_order(edges, root, max_d)
+        if len(ord) == 0 || ord[0].0 != root || ord[0].1 != 0 {
+            return false
+        }
+        var seen: Map<str, i64> = Map.new()
+        for pair in ord {
+            if pair.1 < 0 || pair.1 > max_d {
+                return false
+            }
+            match Map.get(seen, pair.0) {
+                Option.Some(_) => return false,
+                Option.None => {
+                    seen = Map.set(seen, pair.0, 1)
+                },
+            }
+        }
+        true
+    })
+    // Strict DAGs always have 0 cycles; injecting any back-edge always creates >= 1 cycle!
+    let g_dag = Prop.array_of(Prop.zip2(Prop.int_range(0, 5), Prop.int_range(0, 5)), 1, 10)
+    Prop.for_all!("find_import_cycles returns 0 on DAGs and >=1 after adding a back-edge", g_dag, |raw_edges| {
+        let mods = ["m0.c", "m1.c", "m2.c", "m3.c", "m4.c", "m5.c"]
+        var dag_edges: [(str, str)] = []
+        var back_pair: Option<(str, str)> = Option.None
+        for e in raw_edges {
+            if e.0 < e.1 {
+                dag_edges = push(dag_edges, (mods[e.0], mods[e.1]))
+                back_pair = Option.Some((mods[e.1], mods[e.0]))
+            }
+        }
+        if len(ast_diff.find_import_cycles(dag_edges)) != 0 {
+            return false
+        }
+        match back_pair {
+            Option.Some(bp) => {
+                let with_cyc = push(dag_edges, bp)
+                len(ast_diff.find_import_cycles(with_cyc)) >= 1
+            },
+            Option.None => true,
+        }
+    })
 }
 
 // ==================== core.var_lifecycle PROPERTIES ====================
-
 fn test_prop_var_lifecycle_versioning_and_scopes!() -> void {
-	let g_ev = Prop.zip2(
-		Prop.zip3(
-			Prop.int_range(0, 3),
-			Prop.one_of_vals(["x", "y", "acc"]),
-			Prop.one_of_vals(["init", "assign", "field_assign"]),
-		),
-		Prop.zip2(Prop.int_range(1, 80), Prop.int_range(0, 20)),
-	)
-	let g = Prop.zip2(Prop.array_of(g_ev, 0, 24), Prop.int_range(0, 5))
-	Prop.for_all!("var_lifecycle numbers versions 0..k-1 per (scope, name), isolates scopes, and counts reassignments accurately", g, |pair| {
-		var raw: [var_lifecycle.RawVarEvent] = []
-		for item in pair.0 {
-			let a = item.0
-			let b = item.1
-			raw = push(raw, var_lifecycle.RawVarEvent {
-				scope_id: a.0,
-				name: a.1,
-				kind: a.2,
-				line: b.0,
-				col: b.1,
-			})
-		}
-		let max_w = pair.1
-		let numbered = var_lifecycle.number_var_events(raw)
-		if len(numbered) != len(raw) {
-			return false
-		}
-		// Verify monotonic sorting and strict 0, 1, 2... versioning per (scope_id, name)
-		var expected_ver: Map<str, i64> = Map.new()
-		var expected_writes: Map<str, i64> = Map.new()
-		var prev_line = 0
-		for ev in numbered {
-			if ev.line < prev_line {
-				return false
-			}
-			prev_line = ev.line
-			let k = "${ev.scope_id}::${ev.name}"
-			let want = Map.get_or(expected_ver, k, 0)
-			if ev.version != want || ev.ordinal != want {
-				return false
-			}
-			// First plain assign in a scope must be promoted to init
-			if want == 0 && ev.kind == "assign" {
-				return false
-			}
-			expected_ver = Map.set(expected_ver, k, want + 1)
-			if ev.kind == "assign" || ev.kind == "field_assign" {
-				expected_writes = Map.set(expected_writes, k, Map.get_or(expected_writes, k, 0) + 1)
-			}
-		}
-
-		// Verify summarize_reassignments & find_excessive_reassignments match exact write counts
-		let sums = var_lifecycle.summarize_reassignments(numbered)
-		for s in sums {
-			let k = "${s.scope_id}::${s.name}"
-			if Map.get_or(expected_writes, k, 0) != s.writes {
-				return false
-			}
-		}
-		let excess = var_lifecycle.find_excessive_reassignments(numbered, max_w)
-		for ex in excess {
-			if ex.writes <= max_w {
-				return false
-			}
-		}
-		true
-	})
+    let g_ev = Prop.zip2(Prop.zip3(Prop.int_range(0, 3), Prop.one_of_vals(["x", "y", "acc"]), Prop.one_of_vals(["init", "assign", "field_assign"])), Prop.zip2(Prop.int_range(1, 80), Prop.int_range(0, 20)))
+    let g = Prop.zip2(Prop.array_of(g_ev, 0, 24), Prop.int_range(0, 5))
+    Prop.for_all!("var_lifecycle numbers versions 0..k-1 per (scope, name), isolates scopes, and counts reassignments accurately", g, |pair| {
+        var raw: [var_lifecycle.RawVarEvent] = []
+        for item in pair.0 {
+            let a = item.0
+            let b = item.1
+            raw = push(raw, var_lifecycle.RawVarEvent {
+                scope_id: a.0,
+                name: a.1,
+                kind: a.2,
+                line: b.0,
+                col: b.1,
+            })
+        }
+        let max_w = pair.1
+        let numbered = var_lifecycle.number_var_events(raw)
+        if len(numbered) != len(raw) {
+            return false
+        }
+        // Verify monotonic sorting and strict 0, 1, 2... versioning per (scope_id, name)
+        var expected_ver: Map<str, i64> = Map.new()
+        var expected_writes: Map<str, i64> = Map.new()
+        var prev_line = 0
+        for ev in numbered {
+            if ev.line < prev_line {
+                return false
+            }
+            prev_line = ev.line
+            let k = "${ev.scope_id}::${ev.name}"
+            let want = Map.get_or(expected_ver, k, 0)
+            if ev.version != want || ev.ordinal != want {
+                return false
+            }
+            // First plain assign in a scope must be promoted to init
+            if want == 0 && ev.kind == "assign" {
+                return false
+            }
+            expected_ver = Map.set(expected_ver, k, want + 1)
+            if ev.kind == "assign" || ev.kind == "field_assign" {
+                expected_writes = Map.set(expected_writes, k, Map.get_or(expected_writes, k, 0) + 1)
+            }
+        }
+        // Verify summarize_reassignments & find_excessive_reassignments match exact write counts
+        let sums = var_lifecycle.summarize_reassignments(numbered)
+        for s in sums {
+            let k = "${s.scope_id}::${s.name}"
+            if Map.get_or(expected_writes, k, 0) != s.writes {
+                return false
+            }
+        }
+        let excess = var_lifecycle.find_excessive_reassignments(numbered, max_w)
+        for ex in excess {
+            if ex.writes <= max_w {
+                return false
+            }
+        }
+        true
+    })
 }
 
 // ==================== PILLAR 2: AST TEXT OBJECTS, SPLITS & REVIEW PROPERTIES ====================
-
 fn test_prop_ast_textobj_and_review_ranking!() -> void {
-	// Property: dif inner span is always strictly contained within daf outer span, preserving signature & closing brace
-	let g_fn = Prop.zip2(Prop.str_lower(2, 10), Prop.str_lower(2, 12))
-	Prop.for_all!("dif is contained within daf and preserves signature + braces", g_fn, |p| {
-		let src = "int ${p.0}(int x) {\n    return x + ${len(p.1)};\n}\n"
-		let b = buffer.from_text("t.c", src)
-		let chain = [
-			types.AstRange { kind: "translation_unit", name: "", start_line: 1, start_col: 0, end_line: 3, end_col: 1 },
-			types.AstRange { kind: "function_definition", name: p.0, start_line: 1, start_col: 0, end_line: 3, end_col: 1 },
-		]
-		match ast_textobj.find_ast_text_object(b, chain, ast_textobj.AstObjKind.Func, true) {
-			Option.Some(af) => match ast_textobj.find_ast_text_object(b, chain, ast_textobj.AstObjKind.Func, false) {
-				Option.Some(inf) => {
-					let inside = buffer.pos_cmp(af.start, inf.start) <= 0 && buffer.pos_cmp(inf.end, af.end) <= 0
-					let after_dif = buffer.to_text(buffer.delete_span(b, inf).0)
-					inside && Str.contains(after_dif, "int ${p.0}(int x) {") && Str.contains(after_dif, "}")
-				},
-				Option.None => false,
-			},
-			Option.None => false,
-		}
-	})
-
-	// Property: rank_review_items always places [SIG] ahead of [BODY], and higher impact ahead of lower impact
-	let g_imp = Prop.zip2(Prop.int_range(0, 20), Prop.int_range(0, 20))
-	Prop.for_all!("rank_review_items orders by risk_score descending", g_imp, |p| {
-		let items = [
-			ast_diff.DiffItem { kind: ast_diff.DiffKind.BodyChanged, name: "b_fn", decl_kind: "fn", old_path: "a.c", new_path: "a.c", old_line: 1, new_line: 1, detail: "body" },
-			ast_diff.DiffItem { kind: ast_diff.DiffKind.SigChanged, name: "s_fn", decl_kind: "fn", old_path: "a.c", new_path: "a.c", old_line: 5, new_line: 5, detail: "sig" },
-		]
-		var imps: Map<str, i64> = Map.new()
-		imps = Map.set(imps, "b_fn", p.0)
-		imps = Map.set(imps, "s_fn", p.1)
-		let ranked = ast_diff.rank_review_items(items, imps)
-		len(ranked) == 2 && ranked[0].risk_score >= ranked[1].risk_score
-	})
-
-	// Render verification for vertical & horizontal splits + Ctrl+W w focus swap + Ctrl+W q close
-	let ed0 = modal.make_editor(buffer.from_text("src/left.c", "int left(void) { return 1; }\n"), 100, 24)
-	let ed1 = match modal.Editor.send(ed0, modal.EditorEvent.OpenOrSwitchBuffer(buffer.from_text("src/right.c", "int right(void) { return 2; }\n"), 0, 0, "opened")) {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("open second buffer"); return },
-	}
-	let ed_vsplit = match modal.replay_keys(ed1, "\x17v") {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("Ctrl+W v failed"); return },
-	}
-	let plain_v = _frame_plain_text(render.render_editor(ed_vsplit, 100, 24, Map.new()))
-	Test.assert_contains!(plain_v, "[pane 2]", "vertical split renders secondary pane header")
-	Test.assert_contains!(plain_v, "int left(void)", "vertical split renders secondary pane content")
-	Test.assert_contains!(plain_v, "int right(void)", "vertical split renders active pane content")
-
-	let ed_swapped = match modal.replay_keys(ed_vsplit, "\x17w") {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("Ctrl+W w failed"); return },
-	}
-	Test.assert_eq_str!(ed_swapped.ctx.buf.path, "src/left.c", "Ctrl+W w swaps focus to left.c")
-
-	let ed_hsplit = match modal.replay_keys(ed_swapped, "\x17s") {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("Ctrl+W s failed"); return },
-	}
-	let plain_h = _frame_plain_text(render.render_editor(ed_hsplit, 100, 24, Map.new()))
-	Test.assert_contains!(plain_h, "[pane 2]", "horizontal split renders secondary pane divider")
-
-	let ed_closed = match modal.replay_keys(ed_hsplit, "\x17q") {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("Ctrl+W q failed"); return },
-	}
-	Test.assert_true!(ed_closed.ctx.split == Option.None, "Ctrl+W q closes split")
+    // Property: dif inner span is always strictly contained within daf outer span, preserving signature & closing brace
+    let g_fn = Prop.zip2(Prop.str_lower(2, 10), Prop.str_lower(2, 12))
+    Prop.for_all!("dif is contained within daf and preserves signature + braces", g_fn, |p| {
+        let src = "int ${p.0}(int x) {\n    return x + ${len(p.1)};\n}\n"
+        let b = buffer.from_text("t.c", src)
+        let chain = [types.AstRange {
+            kind: "translation_unit",
+            name: "",
+            start_line: 1,
+            start_col: 0,
+            end_line: 3,
+            end_col: 1,
+        }, types.AstRange {
+            kind: "function_definition",
+            name: p.0,
+            start_line: 1,
+            start_col: 0,
+            end_line: 3,
+            end_col: 1,
+        }]
+        match ast_textobj.find_ast_text_object(b, chain, ast_textobj.AstObjKind.Func, true) {
+            Option.Some(af) => match ast_textobj.find_ast_text_object(b, chain, ast_textobj.AstObjKind.Func, false) {
+                Option.Some(inf) => {
+                    let inside = buffer.pos_cmp(af.start, inf.start) <= 0 && buffer.pos_cmp(inf.end, af.end) <= 0
+                    let after_dif = buffer.to_text(buffer.delete_span(b, inf).0)
+                    inside && Str.contains(after_dif, "int ${p.0}(int x) {") && Str.contains(after_dif, "}")
+                },
+                Option.None => false,
+            },
+            Option.None => false,
+        }
+    })
+    // Property: rank_review_items always places [SIG] ahead of [BODY], and higher impact ahead of lower impact
+    let g_imp = Prop.zip2(Prop.int_range(0, 20), Prop.int_range(0, 20))
+    Prop.for_all!("rank_review_items orders by risk_score descending", g_imp, |p| {
+        let items = [ast_diff.DiffItem {
+            kind: ast_diff.DiffKind.BodyChanged,
+            name: "b_fn",
+            decl_kind: "fn",
+            old_path: "a.c",
+            new_path: "a.c",
+            old_line: 1,
+            new_line: 1,
+            detail: "body",
+        }, ast_diff.DiffItem {
+            kind: ast_diff.DiffKind.SigChanged,
+            name: "s_fn",
+            decl_kind: "fn",
+            old_path: "a.c",
+            new_path: "a.c",
+            old_line: 5,
+            new_line: 5,
+            detail: "sig",
+        }]
+        var imps: Map<str, i64> = Map.new()
+        imps = Map.set(imps, "b_fn", p.0)
+        imps = Map.set(imps, "s_fn", p.1)
+        let ranked = ast_diff.rank_review_items(items, imps)
+        len(ranked) == 2 && ranked[0].risk_score >= ranked[1].risk_score
+    })
+    // Render verification for vertical & horizontal splits + Ctrl+W w focus swap + Ctrl+W q close
+    let ed0 = modal.make_editor(buffer.from_text("src/left.c", "int left(void) { return 1; }\n"), 100, 24)
+    let ed1 = match modal.Editor.send(ed0, modal.EditorEvent.OpenOrSwitchBuffer(buffer.from_text("src/right.c", "int right(void) { return 2; }\n"), 0, 0, "opened")) {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("open second buffer")
+            return
+        },
+    }
+    let ed_vsplit = match modal.replay_keys(ed1, "\x17v") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("Ctrl+W v failed")
+            return
+        },
+    }
+    let plain_v = _frame_plain_text(render.render_editor(ed_vsplit, 100, 24, Map.new()))
+    Test.assert_contains!(plain_v, "[pane 2]", "vertical split renders secondary pane header")
+    Test.assert_contains!(plain_v, "int left(void)", "vertical split renders secondary pane content")
+    Test.assert_contains!(plain_v, "int right(void)", "vertical split renders active pane content")
+    let ed_swapped = match modal.replay_keys(ed_vsplit, "\x17w") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("Ctrl+W w failed")
+            return
+        },
+    }
+    Test.assert_eq_str!(ed_swapped.ctx.buf.path, "src/left.c", "Ctrl+W w swaps focus to left.c")
+    let ed_hsplit = match modal.replay_keys(ed_swapped, "\x17s") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("Ctrl+W s failed")
+            return
+        },
+    }
+    let plain_h = _frame_plain_text(render.render_editor(ed_hsplit, 100, 24, Map.new()))
+    Test.assert_contains!(plain_h, "[pane 2]", "horizontal split renders secondary pane divider")
+    let ed_closed = match modal.replay_keys(ed_hsplit, "\x17q") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("Ctrl+W q failed")
+            return
+        },
+    }
+    Test.assert_true!(ed_closed.ctx.split == Option.None, "Ctrl+W q closes split")
 }
 
 // ==================== PILLAR 3: AST SYMBOL LOCKS PROPERTIES ====================
-
 fn test_prop_sym_locks_verify_and_expiry!() -> void {
-	let g = Prop.zip2(
-		Prop.zip3(Prop.one_of_vals([true, false]), Prop.one_of_vals(["s1", "s2"]), Prop.one_of_vals(["b1", "b2"])),
-		Prop.zip2(Prop.int_range(0, 5000), Prop.int_range(0, 5000)),
-	)
-	Prop.for_all!("verify_symbol_lock respects sig_only, line-shift invariance, and --for expiry", g, |t| {
-		let a = t.0
-		let b = t.1
-		let sig_only = a.0
-		let cur_sh = a.1
-		let cur_bh = a.2
-		let until = b.0
-		let now = b.1
-		let lk = sym_locks.SymLock {
-			rel_path: "src/auth.c",
-			symbol: "verify",
-			kind: "function_definition",
-			sig_hash: "s1",
-			body_hash: "b1",
-			sig_only: sig_only,
-			unlock_until_ms: until,
-			reason: "invariant",
-			locked_at: 0,
-		}
-		let snap = ast_diff.DeclSnap {
-			path: "src/auth.c",
-			kind: "function_definition",
-			name: "verify",
-			start_line: 99,
-			end_line: 120,
-			sig_hash: cur_sh,
-			body_hash: cur_bh,
-		}
-		let st = sym_locks.verify_symbol_lock(lk, Option.Some(snap), now)
-		if until > 0 && now < until {
-			return match st {
-				sym_locks.SymVerifyState.TempUnlocked(_) => true,
-				_ => false,
-			}
-		}
-		if cur_sh != "s1" {
-			return st == sym_locks.SymVerifyState.SigTampered
-		}
-		if !sig_only && cur_bh != "b1" {
-			return st == sym_locks.SymVerifyState.BodyTampered
-		}
-		st == sym_locks.SymVerifyState.Ok
-	})
+    let g = Prop.zip2(Prop.zip3(Prop.one_of_vals([true, false]), Prop.one_of_vals(["s1", "s2"]), Prop.one_of_vals(["b1", "b2"])), Prop.zip2(Prop.int_range(0, 5000), Prop.int_range(0, 5000)))
+    Prop.for_all!("verify_symbol_lock respects sig_only, line-shift invariance, and --for expiry", g, |t| {
+        let a = t.0
+        let b = t.1
+        let sig_only = a.0
+        let cur_sh = a.1
+        let cur_bh = a.2
+        let until = b.0
+        let now = b.1
+        let lk = sym_locks.SymLock {
+            rel_path: "src/auth.c",
+            symbol: "verify",
+            kind: "function_definition",
+            sig_hash: "s1",
+            body_hash: "b1",
+            sig_only: sig_only,
+            unlock_until_ms: until,
+            reason: "invariant",
+            locked_at: 0,
+        }
+        let snap = ast_diff.DeclSnap {
+            path: "src/auth.c",
+            kind: "function_definition",
+            name: "verify",
+            start_line: 99,
+            end_line: 120,
+            sig_hash: cur_sh,
+            body_hash: cur_bh,
+        }
+        let st = sym_locks.verify_symbol_lock(lk, Option.Some(snap), now)
+        if until > 0 && now < until {
+            return match st {
+                sym_locks.SymVerifyState.TempUnlocked(_) => true,
+                _ => false,
+            }
+        }
+        if cur_sh != "s1" {
+            return st == sym_locks.SymVerifyState.SigTampered
+        }
+        if !sig_only && cur_bh != "b1" {
+            return st == sym_locks.SymVerifyState.BodyTampered
+        }
+        st == sym_locks.SymVerifyState.Ok
+    })
 }
 
 // ==================== NEOVIM QOL: COMMENT, FLASH, GITSIGNS, WHICH-KEY, STICKY CONTEXT ====================
-
 fn test_prop_comment_toggle_involution!() -> void {
-	let g_ext = Prop.one_of_vals(["a.taza", "a.py", "a.lua", "a.clj"])
-	let g_body = Prop.array_of(Prop.str_lower(1, 14), 1, 5)
-	let g = Prop.zip2(g_ext, g_body)
-	Prop.for_all!("comment.toggle_lines is an exact involution on uncommented code across languages", g, |p| {
-		var lines: [str] = []
-		for l in p.1 {
-			lines = push(lines, "    " + l)
-		}
-		let b0 = buffer.from_text(p.0, Str.join(lines, "\n") + "\n")
-		let b1 = comment.toggle_lines(b0, 0, len(lines) - 1)
-		let b2 = comment.toggle_lines(b1, 0, len(lines) - 1)
-		let pfx = comment.prefix_for_path(p.0)
-		Str.contains(b1.lines[0], pfx) && b2.lines == b0.lines
-	})
+    let g_ext = Prop.one_of_vals(["a.taza", "a.py", "a.lua", "a.clj"])
+    let g_body = Prop.array_of(Prop.str_lower(1, 14), 1, 5)
+    let g = Prop.zip2(g_ext, g_body)
+    Prop.for_all!("comment.toggle_lines is an exact involution on uncommented code across languages", g, |p| {
+        var lines: [str] = []
+        for l in p.1 {
+            lines = push(lines, "    " + l)
+        }
+        let b0 = buffer.from_text(p.0, Str.join(lines, "\n") + "\n")
+        let b1 = comment.toggle_lines(b0, 0, len(lines) - 1)
+        let b2 = comment.toggle_lines(b1, 0, len(lines) - 1)
+        let pfx = comment.prefix_for_path(p.0)
+        Str.contains(b1.lines[0], pfx) && b2.lines == b0.lines
+    })
 }
 
 fn test_prop_flash_labels_and_bounds!() -> void {
-	let g = Prop.zip2(Prop.array_of(Prop.str_lower(4, 18), 2, 8), Prop.str_lower(1, 2))
-	Prop.for_all!("flash targets have unique labels, stay inside viewport, and match query case-insensitively", g, |p| {
-		let b = buffer.from_text("fl.taza", Str.join(p.0, "\n") + "\n")
-		let q = p.1
-		let ts = flash.compute_flash_targets(b, 0, len(p.0), q)
-		var seen: Map<str, i64> = Map.new()
-		for t in ts {
-			if t.row < 0 || t.row >= len(p.0) || t.col < 0 || t.col + t.match_len > len(b.lines[t.row]) {
-				return false
-			}
-			let sub = Str.lower(Str.substr(b.lines[t.row], t.col, t.match_len))
-			if sub != Str.lower(q) {
-				return false
-			}
-			match Map.get(seen, t.label) {
-				Option.Some(_) => return false,
-				Option.None => {
-					seen = Map.set(seen, t.label, 1)
-				},
-			}
-		}
-		true
-	})
+    let g = Prop.zip2(Prop.array_of(Prop.str_lower(4, 18), 2, 8), Prop.str_lower(1, 2))
+    Prop.for_all!("flash targets have unique labels, stay inside viewport, and match query case-insensitively", g, |p| {
+        let b = buffer.from_text("fl.taza", Str.join(p.0, "\n") + "\n")
+        let q = p.1
+        let ts = flash.compute_flash_targets(b, 0, len(p.0), q)
+        var seen: Map<str, i64> = Map.new()
+        for t in ts {
+            if t.row < 0 || t.row >= len(p.0) || t.col < 0 || t.col + t.match_len > len(b.lines[t.row]) {
+                return false
+            }
+            let sub = Str.lower(Str.substr(b.lines[t.row], t.col, t.match_len))
+            if sub != Str.lower(q) {
+                return false
+            }
+            match Map.get(seen, t.label) {
+                Option.Some(_) => return false,
+                Option.None => {
+                    seen = Map.set(seen, t.label, 1)
+                },
+            }
+        }
+        true
+    })
 }
 
 fn test_prop_git_hunks_reflexive_and_reset_convergence!() -> void {
-	let g_lines = Prop.array_of(Prop.one_of_vals(["a", "b", "c", "d", "e"]), 1, 7)
-	let g = Prop.zip2(g_lines, g_lines)
-	Prop.for_all!("compute_hunks is reflexive and resetting every hunk converges buffer back to HEAD", g, |p| {
-		let base = p.0
-		let cur = p.1
-		if len(git_hunks.compute_hunks(base, base).hunks) != 0 {
-			return false
-		}
-		var b = buffer.from_text("g.taza", Str.join(cur, "\n") + "\n")
-		var guard = 0
-		while guard < 16 {
-			let s = git_hunks.compute_hunks(base, b.lines)
-			if len(s.hunks) == 0 {
-				break
-			}
-			b = git_hunks.reset_hunk_buffer(b, s.hunks[0])
-			guard += 1
-		}
-		b.lines == base
-	})
+    let g_lines = Prop.array_of(Prop.one_of_vals(["a", "b", "c", "d", "e"]), 1, 7)
+    let g = Prop.zip2(g_lines, g_lines)
+    Prop.for_all!("compute_hunks is reflexive and resetting every hunk converges buffer back to HEAD", g, |p| {
+        let base = p.0
+        let cur = p.1
+        if len(git_hunks.compute_hunks(base, base).hunks) != 0 {
+            return false
+        }
+        var b = buffer.from_text("g.taza", Str.join(cur, "\n") + "\n")
+        var guard = 0
+        while guard < 16 {
+            let s = git_hunks.compute_hunks(base, b.lines)
+            if len(s.hunks) == 0 {
+                break
+            }
+            b = git_hunks.reset_hunk_buffer(b, s.hunks[0])
+            guard += 1
+        }
+        b.lines == base
+    })
 }
 
 fn test_which_key_flash_gitsigns_sticky_render!() -> void {
-	let b = buffer.from_text("demo.taza", "fn alpha() {\n    let x = 1\n    let y = 2\n    return x + y\n}\n")
-	var ed = modal.make_editor(b, 90, 20)
-	ed = modal.set_git_base(ed, Option.Some(["fn alpha() {", "    let x = 0", "    return x", "}"]))
-	ed = modal.set_sticky_lines(ed, [types.StickyLine { line1: 1, text: "fn alpha() {" }])
+    let b = buffer.from_text("demo.taza", "fn alpha() {\n    let x = 1\n    let y = 2\n    return x + y\n}\n")
+    var ed = modal.make_editor(b, 90, 20)
+    ed = modal.set_git_base(ed, Option.Some(["fn alpha() {", "    let x = 0", "    return x", "}"]))
+    ed = modal.set_sticky_lines(ed, [types.StickyLine {
+        line1: 1,
+        text: "fn alpha() {",
+    }])
+    // 1. Gitsigns gutter renders modified/added bars without panicking
+    let plain_git = _frame_plain_text(render.render_editor(ed, 90, 20, Map.new()))
+    Test.assert_contains!(plain_git, "▎", "gitsigns gutter renders diff bar")
+    // 2. Which-key popup appears immediately on <Space> (LeaderPending)
+    let ed_space = match modal.replay_keys(ed, " ") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("space failed")
+            return
+        },
+    }
+    let plain_wk = _frame_plain_text(render.render_editor(ed_space, 90, 20, Map.new()))
+    Test.assert_contains!(plain_wk, "<Space> Leader", "which-key header renders immediately on Space")
+    Test.assert_contains!(plain_wk, "flash jump", "which-key lists flash jump")
+    // 3. gcc comments and uncomments cleanly + Visual gc works
+    let ed_cc = match modal.replay_keys(ed, "jgcc") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("jgcc failed")
+            return
+        },
+    }
+    Test.assert_eq_str!(ed_cc.ctx.buf.lines[1], "    // let x = 1", "gcc commented line 2 at indentation")
+    let ed_un = match modal.replay_keys(ed_cc, "gcc") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("second gcc failed")
+            return
+        },
+    }
+    Test.assert_eq_str!(ed_un.ctx.buf.lines[1], "    let x = 1", "second gcc uncommented line 2")
+    // 4. Flash mode (gs + "le") renders labels & jumps cleanly!
+    let ed_fl = match modal.replay_keys(ed, "gsle") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("gsle failed")
+            return
+        },
+    }
+    let plain_fl = _frame_plain_text(render.render_editor(ed_fl, 90, 20, Map.new()))
+    Test.assert_contains!(plain_fl, "flash: le", "flash prompt renders")
+    // 5. Sticky context renders when cursor is below top rows
+    let ed_sc = modal.Editor {
+        state: ed.state,
+        ctx: modal.EditorCtx {
+            ..ed.ctx,
+            buf: buffer.move_to(ed.ctx.buf, 3, 0, false),
+        },
+    }
+    let plain_st = _frame_plain_text(render.render_editor(ed_sc, 90, 20, Map.new()))
+    Test.assert_contains!(plain_st, "fn alpha() {", "sticky context header renders")
+    // 6. Live `/` incsearch preview + Ctrl+S switching seamlessly into Flash jump labels
+    let ed_srch = match modal.replay_keys(ed, "/let") {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("/let failed")
+            return
+        },
+    }
+    let plain_srch = _frame_plain_text(render.render_editor(ed_srch, 90, 20, Map.new()))
+    Test.assert_contains!(plain_srch, "[2 visible", "live incsearch shows visible match count")
+    Test.assert_contains!(plain_srch, "Ctrl+S flash labels", "incsearch advertises Ctrl+S flash labels")
+    let ed_srch_flash = match modal.Editor.send(ed_srch, modal.EditorEvent.Key(Term.KeyEvent {
+        key: Term.Key.Char("s"),
+        mods: Term.Mods {
+            ctrl: true,
+            alt: false,
+            shift: false,
+        },
+    })) {
+        Result.Ok(e) => e,
+        Result.Err(_) => {
+            Test.fail!("Ctrl+S in search failed")
+            return
+        },
+    }
+    let plain_sf = _frame_plain_text(render.render_editor(ed_srch_flash, 90, 20, Map.new()))
+    Test.assert_contains!(plain_sf, "flash: let", "Ctrl+S transitions / search straight into Flash with existing query")
+}
 
-	// 1. Gitsigns gutter renders modified/added bars without panicking
-	let plain_git = _frame_plain_text(render.render_editor(ed, 90, 20, Map.new()))
-	Test.assert_contains!(plain_git, "▎", "gitsigns gutter renders diff bar")
+// ==================== POLYGLOT PBT / MBT / FUZZ CORE PROPERTIES ====================
+fn test_prop_pbt_gen_replay_and_valid_json!() -> void {
+    let g_expr = Prop.one_of_vals(["bool", "int(-50..50)", "nat(20)", "float(-10.0..10.0)", "str_ascii(0..12)", "str_lower(1..8)", "str_utf8(0..12)", "bytes(0..12)", "option(int(0..10))", "array(int(0..5), 0..5)", "map(str_lower(1..4), int(0..5), 0..4)", "{ a = int(0..10), b = option(one_of(['x', 'y', 'z'])), xs = array(bool, 0..3) }", "tagged({ Put = { k = str_lower(1..4), v = int(0..9) }, Clear = null })"])
+    let g = Prop.zip2(g_expr, Prop.int_range(1, 5000))
+    Prop.for_all!("pbt_gen compiles every DSL form to valid JSON and replays identically from recorded choices", g, |pair| {
+        match pbt_gen.parse_gen_expr(pair.0) {
+            Result.Err(_) => false,
+            Result.Ok(expr) => {
+                let compiled = pbt_gen.compile_gen(expr)
+                match Prop.draw(compiled, Prop.tape_from_seed(pair.1)) {
+                    Result.Err(_) => false,
+                    Result.Ok(d1) => {
+                        let j1 = pbt_gen.json_encode(d1.0)
+                        let valid = match Json.parse(j1) {
+                            Result.Ok(_) => true,
+                            Result.Err(_) => false,
+                        }
+                        if !valid {
+                            return false
+                        }
+                        match Prop.draw(compiled, Prop.tape_from_choices(Prop.tape_choices(d1.1))) {
+                            Result.Ok(d2) => pbt_gen.json_encode(d2.0) == j1,
+                            Result.Err(_) => false,
+                        }
+                    },
+                }
+            },
+        }
+    })
+}
 
-	// 2. Which-key popup appears immediately on <Space> (LeaderPending)
-	let ed_space = match modal.replay_keys(ed, " ") {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("space failed"); return },
-	}
-	let plain_wk = _frame_plain_text(render.render_editor(ed_space, 90, 20, Map.new()))
-	Test.assert_contains!(plain_wk, "<Space> Leader", "which-key header renders immediately on Space")
-	Test.assert_contains!(plain_wk, "flash jump", "which-key lists flash jump")
-
-	// 3. gcc comments and uncomments cleanly + Visual gc works
-	let ed_cc = match modal.replay_keys(ed, "jgcc") {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("jgcc failed"); return },
-	}
-	Test.assert_eq_str!(ed_cc.ctx.buf.lines[1], "    // let x = 1", "gcc commented line 2 at indentation")
-	let ed_un = match modal.replay_keys(ed_cc, "gcc") {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("second gcc failed"); return },
-	}
-	Test.assert_eq_str!(ed_un.ctx.buf.lines[1], "    let x = 1", "second gcc uncommented line 2")
-
-	// 4. Flash mode (gs + "le") renders labels & jumps cleanly!
-	let ed_fl = match modal.replay_keys(ed, "gsle") {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("gsle failed"); return },
-	}
-	let plain_fl = _frame_plain_text(render.render_editor(ed_fl, 90, 20, Map.new()))
-	Test.assert_contains!(plain_fl, "flash: le", "flash prompt renders")
-
-	// 5. Sticky context renders when cursor is below top rows
-	let ed_sc = modal.Editor {
-		state: ed.state,
-		ctx: modal.EditorCtx { ..ed.ctx, buf: buffer.move_to(ed.ctx.buf, 3, 0, false) },
-	}
-	let plain_st = _frame_plain_text(render.render_editor(ed_sc, 90, 20, Map.new()))
-	Test.assert_contains!(plain_st, "fn alpha() {", "sticky context header renders")
-
-	// 6. Live `/` incsearch preview + Ctrl+S switching seamlessly into Flash jump labels
-	let ed_srch = match modal.replay_keys(ed, "/let") {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("/let failed"); return },
-	}
-	let plain_srch = _frame_plain_text(render.render_editor(ed_srch, 90, 20, Map.new()))
-	Test.assert_contains!(plain_srch, "[2 visible", "live incsearch shows visible match count")
-	Test.assert_contains!(plain_srch, "Ctrl+S flash labels", "incsearch advertises Ctrl+S flash labels")
-
-	let ed_srch_flash = match modal.Editor.send(ed_srch, modal.EditorEvent.Key(Term.KeyEvent { key: Term.Key.Char("s"), mods: Term.Mods { ctrl: true, alt: false, shift: false } })) {
-		Result.Ok(e) => e,
-		Result.Err(_) => { Test.fail!("Ctrl+S in search failed"); return },
-	}
-	let plain_sf = _frame_plain_text(render.render_editor(ed_srch_flash, 90, 20, Map.new()))
-	Test.assert_contains!(plain_sf, "flash: let", "Ctrl+S transitions / search straight into Flash with existing query")
+fn test_prop_pbt_wire_and_mutate_invariants!() -> void {
+    let g_cs = Prop.array_of(Prop.int_range(0, 200), 0, 20)
+    Prop.for_all!("pbt_wire choices JSON round-trips and mutate_choices is deterministic & non-negative", Prop.zip2(g_cs, Prop.int_range(1, 500)), |pair| {
+        let cs = pair.0
+        let seed = pair.1
+        let rt_ok = match pbt_wire.decode_choices_json(pbt_wire.encode_choices_json(cs)) {
+            Result.Ok(out) => out == cs,
+            Result.Err(_) => false,
+        }
+        let (m1, _) = pbt_mutate.mutate_choices(cs, cs, pbt_mutate.rng_new(seed))
+        let (m2, _) = pbt_mutate.mutate_choices(cs, cs, pbt_mutate.rng_new(seed))
+        var nonneg = true
+        for c in m1 {
+            if c < 0 {
+                nonneg = false
+            }
+        }
+        rt_ok && m1 == m2 && nonneg
+    })
+    let g_sym = Prop.zip2(Prop.one_of_vals(["python", "typescript", "go"]), Prop.str_lower(2, 10))
+    Prop.for_all!("pbt_scaffold renders valid dew.toml parseable by pbt_spec", g_sym, |pair| {
+        let params = [pbt_scaffold.ParamInfo {
+            name: "x",
+            raw_type: "int",
+            gen_expr: "int(-100..100)",
+            inferred: true,
+        }, pbt_scaffold.ParamInfo {
+            name: "name",
+            raw_type: "str",
+            gen_expr: "str_utf8(0..32)",
+            inferred: true,
+        }]
+        let toml = pbt_scaffold.render_pbt_toml_block(pair.0, "src/mod.py", pair.1, params, false)
+        match pbt_spec.parse_dew_test_suite(toml) {
+            Result.Ok(s) => len(s.pbts) == 1 && s.pbts[0].name == "pbt-${pair.1}",
+            Result.Err(_) => false,
+        }
+    })
 }

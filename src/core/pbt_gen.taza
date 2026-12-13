@@ -1,0 +1,916 @@
+import std.Array
+import std.Base64
+import std.Conv
+import std.Json
+import std.Map
+import std.Prop
+import std.Str
+import std.Toml
+
+// Pure JSON value representation produced by Dew's declarative PBT/MBT/Fuzz generators.
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Bytes(str),
+    Arr([JsonVal]),
+    Obj([(str, JsonVal)]),
+}
+
+// Declarative generator AST parsed from dew.toml strings or tables.
+// Recursive child expressions are boxed inside arrays so the enum has finite value size.
+pub enum GenExpr {
+    Bool,
+    IntRange((i64, i64)),
+    Nat(i64),
+    FloatRange((f64, f64)),
+    StrAscii((i64, i64)),
+    StrLower((i64, i64)),
+    StrUtf8((i64, i64)),
+    Bytes((i64, i64)),
+    Const(JsonVal),
+    OneOf([GenExpr]),
+    Freq([(i64, GenExpr)]),
+    Opt([GenExpr]),
+    Arr(([GenExpr], i64, i64)),
+    MapOf(([GenExpr], i64, i64)),
+    Obj([(str, GenExpr)]),
+    Tagged([(str, GenExpr)]),
+}
+
+pub fn json_encode(v: JsonVal) -> str {
+    return match v {
+        JsonVal.Null => "null",
+        JsonVal.Bool(b) => Json.encode_bool(b),
+        JsonVal.Int(n) => Json.encode_i64(n),
+        JsonVal.Float(f) => Json.encode_f64(f),
+        JsonVal.Str(s) => Json.encode_str(s),
+        JsonVal.Bytes(raw) => Json.encode_str(Base64.encode(raw)),
+        JsonVal.Arr(xs) => {
+            var parts: [str] = []
+            for x in xs {
+                parts = push(parts, json_encode(x))
+            }
+            Json.array(parts)
+        },
+        JsonVal.Obj(kvs) => {
+            var entries: [Json.Entry] = []
+            for kv in kvs {
+                entries = push(entries, Json.entry(kv.0, json_encode(kv.1)))
+            }
+            Json.object(entries)
+        },
+    }
+}
+
+// Payload delivered directly to CLI stdin or raw HTTP bodies:
+// Str and Bytes pass through raw without JSON quoting; structured values serialize to JSON.
+pub fn raw_payload(v: JsonVal) -> str {
+    return match v {
+        JsonVal.Str(s) => s,
+        JsonVal.Bytes(raw) => raw,
+        _ => json_encode(v),
+    }
+}
+
+pub fn json_val_to_str(v: JsonVal) -> str {
+    return match v {
+        JsonVal.Str(s) => s,
+        JsonVal.Bytes(raw) => raw,
+        JsonVal.Int(n) => Conv.i64_to_str(n),
+        JsonVal.Float(f) => Conv.f64_to_str(f),
+        JsonVal.Bool(b) => Conv.bool_to_str(b),
+        JsonVal.Null => "null",
+        _ => json_encode(v),
+    }
+}
+
+// ==================== LEXER & PARSER FOR GENERATOR DSL ====================
+enum TokKind {
+    Ident(str),
+    Str(str),
+    Int(i64),
+    Float(f64),
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Eq,
+    DotDot,
+    Eof,
+}
+
+fn _is_ident_start(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn _is_ident_cont(b: i64) -> bool {
+    return _is_ident_start(b) || (b >= 48 && b <= 57) || b == 45
+}
+
+fn _is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57
+}
+
+fn _is_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn _unescape_str(raw: str) -> str {
+    let n = len(raw)
+    var out: [str] = []
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(raw, i)
+        if b == 92 && i + 1 < n {
+            let nb = Str.byte_at(raw, i + 1)
+            if nb == 110 {
+                out = push(out, "\n")
+            } else if nb == 114 {
+                out = push(out, "\r")
+            } else if nb == 116 {
+                out = push(out, "\t")
+            } else if nb == 48 {
+                out = push(out, "\0")
+            } else if nb == 92 {
+                out = push(out, "\\")
+            } else if nb == 34 {
+                out = push(out, "\"")
+            } else if nb == 39 {
+                out = push(out, "'")
+            } else {
+                out = push(out, Str.substr(raw, i + 1, 1))
+            }
+            i += 2
+        } else {
+            out = push(out, Str.substr(raw, i, 1))
+            i += 1
+        }
+    }
+    return Str.join(out, "")
+}
+
+fn _tokenize(src: str) -> Result<[TokKind], str> {
+    var toks: [TokKind] = []
+    let n = len(src)
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(src, i)
+        if _is_ws(b) {
+            i += 1
+            continue
+        }
+        if b == 40 {
+            toks = push(toks, TokKind.LParen)
+            i += 1
+        } else if b == 41 {
+            toks = push(toks, TokKind.RParen)
+            i += 1
+        } else if b == 91 {
+            toks = push(toks, TokKind.LBracket)
+            i += 1
+        } else if b == 93 {
+            toks = push(toks, TokKind.RBracket)
+            i += 1
+        } else if b == 123 {
+            toks = push(toks, TokKind.LBrace)
+            i += 1
+        } else if b == 125 {
+            toks = push(toks, TokKind.RBrace)
+            i += 1
+        } else if b == 44 {
+            toks = push(toks, TokKind.Comma)
+            i += 1
+        } else if b == 61 || b == 58 {
+            toks = push(toks, TokKind.Eq)
+            i += 1
+        } else if b == 46 && i + 1 < n && Str.byte_at(src, i + 1) == 46 {
+            toks = push(toks, TokKind.DotDot)
+            i += 2
+        } else if b == 34 || b == 39 {
+            let quote = b
+            i += 1
+            let start = i
+            var esc = false
+            var closed = false
+            while i < n {
+                let cb = Str.byte_at(src, i)
+                if esc {
+                    esc = false
+                    i += 1
+                    continue
+                }
+                if cb == 92 && quote == 34 {
+                    esc = true
+                    i += 1
+                    continue
+                }
+                if cb == quote {
+                    let inner = Str.substr(src, start, i - start)
+                    let s = if quote == 34 {
+                        _unescape_str(inner)
+                    } else {
+                        inner
+                    }
+                    toks = push(toks, TokKind.Str(s))
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                return Result.Err("unterminated string literal in generator expression")
+            }
+        } else if _is_digit(b) || (b == 45 && i + 1 < n && _is_digit(Str.byte_at(src, i + 1))) {
+            let start = i
+            if b == 45 {
+                i += 1
+            }
+            while i < n && _is_digit(Str.byte_at(src, i)) {
+                i += 1
+            }
+            // Check for decimal point (NOT `..` range operator!)
+            var is_fl = false
+            if i < n && Str.byte_at(src, i) == 46 && (i + 1 >= n || Str.byte_at(src, i + 1) != 46) {
+                is_fl = true
+                i += 1
+                while i < n && _is_digit(Str.byte_at(src, i)) {
+                    i += 1
+                }
+            }
+            let slice = Str.substr(src, start, i - start)
+            if is_fl {
+                let fv = Conv.parse_f64(slice)?
+                toks = push(toks, TokKind.Float(fv))
+            } else {
+                let iv = Conv.parse_i64(slice)?
+                toks = push(toks, TokKind.Int(iv))
+            }
+        } else if _is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && _is_ident_cont(Str.byte_at(src, i)) {
+                i += 1
+            }
+            toks = push(toks, TokKind.Ident(Str.substr(src, start, i - start)))
+        } else {
+            return Result.Err("unexpected character '${Str.substr(src, i, 1)}' at offset ${i} in generator '${src}'")
+        }
+    }
+    toks = push(toks, TokKind.Eof)
+    return Result.Ok(toks)
+}
+
+fn _peek(toks: [TokKind], pos: i64) -> TokKind {
+    return if pos < len(toks) {
+        toks[pos]
+    } else {
+        TokKind.Eof
+    }
+}
+
+fn _expect_rparen(toks: [TokKind], pos: i64, ctx: str) -> Result<i64, str> {
+    return match _peek(toks, pos) {
+        TokKind.RParen => Result.Ok(pos + 1),
+        _ => Result.Err("expected ')' in ${ctx}"),
+    }
+}
+
+fn _parse_int_tok(toks: [TokKind], pos: i64, ctx: str) -> Result<(i64, i64), str> {
+    return match _peek(toks, pos) {
+        TokKind.Int(n) => Result.Ok((n, pos + 1)),
+        _ => Result.Err("expected integer in ${ctx}"),
+    }
+}
+
+fn _parse_num_as_f64(toks: [TokKind], pos: i64, ctx: str) -> Result<(f64, i64), str> {
+    return match _peek(toks, pos) {
+        TokKind.Float(f) => Result.Ok((f, pos + 1)),
+        TokKind.Int(n) => {
+            let f = Conv.parse_f64("${n}.0")?
+            Result.Ok((f, pos + 1))
+        },
+        _ => Result.Err("expected number in ${ctx}"),
+    }
+}
+
+// Parse `lo..hi` or `lo, hi` inside parentheses.
+fn _parse_int_range_args(toks: [TokKind], pos0: i64, ctx: str) -> Result<(i64, i64, i64), str> {
+    let (lo, p1) = _parse_int_tok(toks, pos0, ctx)?
+    let p2 = match _peek(toks, p1) {
+        TokKind.DotDot => p1 + 1,
+        TokKind.Comma => p1 + 1,
+        _ => return Result.Err("expected '..' or ',' between bounds in ${ctx}"),
+    }
+    let (hi, p3) = _parse_int_tok(toks, p2, ctx)?
+    if hi < lo {
+        return Result.Err("invalid range ${lo}..${hi} in ${ctx} (upper bound < lower bound)")
+    }
+    return Result.Ok((lo, hi, p3))
+}
+
+fn _parse_obj_fields(toks: [TokKind], pos0: i64) -> Result<([(str, GenExpr)], i64), str> {
+    var fields: [(str, GenExpr)] = []
+    var p = pos0
+    while true {
+        match _peek(toks, p) {
+            TokKind.RBrace => return Result.Ok((fields, p + 1)),
+            TokKind.Eof => return Result.Err("unterminated '{ ... }' object generator"),
+            _ => {},
+        }
+        let key = match _peek(toks, p) {
+            TokKind.Ident(k) => k,
+            TokKind.Str(k) => k,
+            _ => return Result.Err("expected field name in '{ ... }' object generator"),
+        }
+        p += 1
+        p = match _peek(toks, p) {
+            TokKind.Eq => p + 1,
+            _ => return Result.Err("expected '=' or ':' after field '${key}'"),
+        }
+        let (val_expr, p2) = _parse_expr(toks, p)?
+        fields = push(fields, (key, val_expr))
+        p = p2
+        match _peek(toks, p) {
+            TokKind.Comma => {
+                p += 1
+            },
+            TokKind.RBrace => {},
+            _ => return Result.Err("expected ',' or '}' after field '${key}'"),
+        }
+    }
+    return Result.Ok((fields, p))
+}
+
+fn _parse_expr_list(toks: [TokKind], pos0: i64) -> Result<([GenExpr], i64), str> {
+    var items: [GenExpr] = []
+    var p = pos0
+    while true {
+        match _peek(toks, p) {
+            TokKind.RBracket => return Result.Ok((items, p + 1)),
+            TokKind.Eof => return Result.Err("unterminated '[ ... ]' list in generator"),
+            _ => {},
+        }
+        let (e, p2) = _parse_expr(toks, p)?
+        items = push(items, e)
+        p = p2
+        match _peek(toks, p) {
+            TokKind.Comma => {
+                p += 1
+            },
+            TokKind.RBracket => {},
+            _ => return Result.Err("expected ',' or ']' in list generator"),
+        }
+    }
+    return Result.Ok((items, p))
+}
+
+fn _parse_expr(toks: [TokKind], pos0: i64) -> Result<(GenExpr, i64), str> {
+    return match _peek(toks, pos0) {
+        TokKind.Str(s) => Result.Ok((GenExpr.Const(JsonVal.Str(s)), pos0 + 1)),
+        TokKind.Int(n) => Result.Ok((GenExpr.Const(JsonVal.Int(n)), pos0 + 1)),
+        TokKind.Float(f) => Result.Ok((GenExpr.Const(JsonVal.Float(f)), pos0 + 1)),
+        TokKind.LBrace => {
+            let (fields, p1) = _parse_obj_fields(toks, pos0 + 1)?
+            Result.Ok((GenExpr.Obj(fields), p1))
+        },
+        TokKind.LBracket => {
+            let (items, p1) = _parse_expr_list(toks, pos0 + 1)?
+            if len(items) == 0 {
+                return Result.Ok((GenExpr.Const(JsonVal.Arr([])), p1))
+            }
+            Result.Ok((GenExpr.OneOf(items), p1))
+        },
+        TokKind.Ident(name) => _parse_ident_expr(name, toks, pos0 + 1),
+        _ => Result.Err("unexpected token in generator expression"),
+    }
+}
+
+fn _parse_ident_expr(name: str, toks: [TokKind], pos0: i64) -> Result<(GenExpr, i64), str> {
+    let low = Str.lower(name)
+    if low == "true" {
+        return Result.Ok((GenExpr.Const(JsonVal.Bool(true)), pos0))
+    }
+    if low == "false" {
+        return Result.Ok((GenExpr.Const(JsonVal.Bool(false)), pos0))
+    }
+    if low == "null" || low == "none" {
+        return Result.Ok((GenExpr.Const(JsonVal.Null), pos0))
+    }
+    if low == "bool" {
+        // Allow optional `bool()`
+        return match _peek(toks, pos0) {
+            TokKind.LParen => {
+                let p1 = _expect_rparen(toks, pos0 + 1, "bool()")?
+                Result.Ok((GenExpr.Bool, p1))
+            },
+            _ => Result.Ok((GenExpr.Bool, pos0)),
+        }
+    }
+    if low == "int" || low == "i64" {
+        return match _peek(toks, pos0) {
+            TokKind.LParen => {
+                let (lo, hi, p1) = _parse_int_range_args(toks, pos0 + 1, "int")?
+                let p2 = _expect_rparen(toks, p1, "int")?
+                Result.Ok((GenExpr.IntRange((lo, hi)), p2))
+            },
+            _ => Result.Ok((GenExpr.IntRange((-1000, 1000)), pos0)),
+        }
+    }
+    if low == "nat" {
+        return match _peek(toks, pos0) {
+            TokKind.LParen => {
+                let (mx, p1) = _parse_int_tok(toks, pos0 + 1, "nat")?
+                if mx < 0 {
+                    return Result.Err("nat(max) requires max >= 0")
+                }
+                let p2 = _expect_rparen(toks, p1, "nat")?
+                Result.Ok((GenExpr.Nat(mx), p2))
+            },
+            _ => Result.Ok((GenExpr.Nat(1000), pos0)),
+        }
+    }
+    if low == "float" || low == "f64" {
+        return match _peek(toks, pos0) {
+            TokKind.LParen => {
+                let (lo, p1) = _parse_num_as_f64(toks, pos0 + 1, "float")?
+                let p2 = match _peek(toks, p1) {
+                    TokKind.DotDot => p1 + 1,
+                    TokKind.Comma => p1 + 1,
+                    _ => return Result.Err("expected '..' or ',' in float(lo..hi)"),
+                }
+                let (hi, p3) = _parse_num_as_f64(toks, p2, "float")?
+                if hi < lo {
+                    return Result.Err("invalid float range (upper < lower)")
+                }
+                let p4 = _expect_rparen(toks, p3, "float")?
+                Result.Ok((GenExpr.FloatRange((lo, hi)), p4))
+            },
+            _ => Result.Ok((GenExpr.FloatRange((-1000.0, 1000.0)), pos0)),
+        }
+    }
+    if low == "str_ascii" || low == "str" || low == "string" {
+        return match _peek(toks, pos0) {
+            TokKind.LParen => {
+                let (lo, hi, p1) = _parse_int_range_args(toks, pos0 + 1, name)?
+                if lo < 0 {
+                    return Result.Err("${name} min length must be >= 0")
+                }
+                let p2 = _expect_rparen(toks, p1, name)?
+                Result.Ok((GenExpr.StrAscii((lo, hi)), p2))
+            },
+            _ => Result.Ok((GenExpr.StrAscii((0, 32)), pos0)),
+        }
+    }
+    if low == "str_lower" || low == "ident" {
+        return match _peek(toks, pos0) {
+            TokKind.LParen => {
+                let (lo, hi, p1) = _parse_int_range_args(toks, pos0 + 1, name)?
+                if lo < 0 {
+                    return Result.Err("${name} min length must be >= 0")
+                }
+                let p2 = _expect_rparen(toks, p1, name)?
+                Result.Ok((GenExpr.StrLower((lo, hi)), p2))
+            },
+            _ => Result.Ok((GenExpr.StrLower((1, 12)), pos0)),
+        }
+    }
+    if low == "str_utf8" || low == "utf8" {
+        return match _peek(toks, pos0) {
+            TokKind.LParen => {
+                let (lo, hi, p1) = _parse_int_range_args(toks, pos0 + 1, name)?
+                if lo < 0 {
+                    return Result.Err("${name} min length must be >= 0")
+                }
+                let p2 = _expect_rparen(toks, p1, name)?
+                Result.Ok((GenExpr.StrUtf8((lo, hi)), p2))
+            },
+            _ => Result.Ok((GenExpr.StrUtf8((0, 48)), pos0)),
+        }
+    }
+    if low == "bytes" {
+        return match _peek(toks, pos0) {
+            TokKind.LParen => {
+                let (lo, hi, p1) = _parse_int_range_args(toks, pos0 + 1, "bytes")?
+                if lo < 0 {
+                    return Result.Err("bytes min length must be >= 0")
+                }
+                let p2 = _expect_rparen(toks, p1, "bytes")?
+                Result.Ok((GenExpr.Bytes((lo, hi)), p2))
+            },
+            _ => Result.Ok((GenExpr.Bytes((0, 256)), pos0)),
+        }
+    }
+    if low == "option" || low == "opt" {
+        let p1 = match _peek(toks, pos0) {
+            TokKind.LParen => pos0 + 1,
+            _ => return Result.Err("option(...) requires '('"),
+        }
+        let (inner, p2) = _parse_expr(toks, p1)?
+        let p3 = _expect_rparen(toks, p2, "option")?
+        return Result.Ok((GenExpr.Opt([inner]), p3))
+    }
+    if low == "one_of" {
+        let p1 = match _peek(toks, pos0) {
+            TokKind.LParen => pos0 + 1,
+            _ => return Result.Err("one_of([...]) requires '('"),
+        }
+        let (items, p2) = match _peek(toks, p1) {
+            TokKind.LBracket => _parse_expr_list(toks, p1 + 1)?,
+            _ => {
+                // Also support variadic one_of(a, b, c)
+                var vs: [GenExpr] = []
+                var q = p1
+                while true {
+                    let (e, q2) = _parse_expr(toks, q)?
+                    vs = push(vs, e)
+                    q = q2
+                    match _peek(toks, q) {
+                        TokKind.Comma => {
+                            q += 1
+                        },
+                        _ => break,
+                    }
+                }
+                (vs, q)
+            },
+        }
+        if len(items) == 0 {
+            return Result.Err("one_of requires at least one choice")
+        }
+        let p3 = _expect_rparen(toks, p2, "one_of")?
+        return Result.Ok((GenExpr.OneOf(items), p3))
+    }
+    if low == "freq" || low == "frequency" {
+        let p1 = match _peek(toks, pos0) {
+            TokKind.LParen => pos0 + 1,
+            _ => return Result.Err("freq([(w, expr), ...]) requires '('"),
+        }
+        var p = match _peek(toks, p1) {
+            TokKind.LBracket => p1 + 1,
+            _ => return Result.Err("freq requires '[' list of (weight, expr) pairs"),
+        }
+        var weighted: [(i64, GenExpr)] = []
+        while true {
+            match _peek(toks, p) {
+                TokKind.RBracket => {
+                    p += 1
+                    break
+                },
+                TokKind.Eof => return Result.Err("unterminated freq([...])"),
+                _ => {},
+            }
+            p = match _peek(toks, p) {
+                TokKind.LParen => p + 1,
+                _ => return Result.Err("each freq entry must be (weight, expr)"),
+            }
+            let (w, pw) = _parse_int_tok(toks, p, "freq weight")?
+            if w <= 0 {
+                return Result.Err("freq weight must be > 0")
+            }
+            let pc = match _peek(toks, pw) {
+                TokKind.Comma => pw + 1,
+                _ => return Result.Err("expected ',' after freq weight"),
+            }
+            let (e, pe) = _parse_expr(toks, pc)?
+            let p_end = _expect_rparen(toks, pe, "freq pair")?
+            weighted = push(weighted, (w, e))
+            p = p_end
+            match _peek(toks, p) {
+                TokKind.Comma => {
+                    p += 1
+                },
+                TokKind.RBracket => {},
+                _ => return Result.Err("expected ',' or ']' in freq list"),
+            }
+        }
+        if len(weighted) == 0 {
+            return Result.Err("freq requires at least one weighted entry")
+        }
+        let pf = _expect_rparen(toks, p, "freq")?
+        return Result.Ok((GenExpr.Freq(weighted), pf))
+    }
+    if low == "array" || low == "list" {
+        let p1 = match _peek(toks, pos0) {
+            TokKind.LParen => pos0 + 1,
+            _ => return Result.Err("array(elem, lo..hi) requires '('"),
+        }
+        let (elem, p2) = _parse_expr(toks, p1)?
+        var lo = 0
+        var hi = 12
+        var p = p2
+        match _peek(toks, p) {
+            TokKind.Comma => {
+                let (rlo, rhi, p3) = _parse_int_range_args(toks, p + 1, "array")?
+                if rlo < 0 {
+                    return Result.Err("array min length must be >= 0")
+                }
+                lo = rlo
+                hi = rhi
+                p = p3
+            },
+            _ => {},
+        }
+        let pf = _expect_rparen(toks, p, "array")?
+        return Result.Ok((GenExpr.Arr(([elem], lo, hi)), pf))
+    }
+    if low == "map" || low == "dict" {
+        let p1 = match _peek(toks, pos0) {
+            TokKind.LParen => pos0 + 1,
+            _ => return Result.Err("map(key_gen, val_gen, lo..hi) requires '('"),
+        }
+        let (g1, p2) = _parse_expr(toks, p1)?
+        var kg = GenExpr.StrLower((1, 8))
+        var vg = g1
+        var lo = 0
+        var hi = 8
+        var p = p2
+        match _peek(toks, p) {
+            TokKind.Comma => {
+                // Could be `map(K, V, lo..hi)` or `map(V, lo..hi)`
+                match _peek(toks, p + 1) {
+                    TokKind.Int(_) => {
+                        let (rlo, rhi, p3) = _parse_int_range_args(toks, p + 1, "map")?
+                        if rlo < 0 {
+                            return Result.Err("map min length must be >= 0")
+                        }
+                        lo = rlo
+                        hi = rhi
+                        p = p3
+                    },
+                    _ => {
+                        kg = g1
+                        let (g2, p3) = _parse_expr(toks, p + 1)?
+                        vg = g2
+                        p = p3
+                        match _peek(toks, p) {
+                            TokKind.Comma => {
+                                let (rlo, rhi, p4) = _parse_int_range_args(toks, p + 1, "map")?
+                                if rlo < 0 {
+                                    return Result.Err("map min length must be >= 0")
+                                }
+                                lo = rlo
+                                hi = rhi
+                                p = p4
+                            },
+                            _ => {},
+                        }
+                    },
+                }
+            },
+            _ => {},
+        }
+        let pf = _expect_rparen(toks, p, "map")?
+        return Result.Ok((GenExpr.MapOf(([kg, vg], lo, hi)), pf))
+    }
+    if low == "tagged" || low == "enum" {
+        let p1 = match _peek(toks, pos0) {
+            TokKind.LParen => pos0 + 1,
+            _ => return Result.Err("tagged({ ... }) requires '('"),
+        }
+        let p2 = match _peek(toks, p1) {
+            TokKind.LBrace => p1 + 1,
+            _ => return Result.Err("tagged({ ... }) requires '{'"),
+        }
+        let (variants, p3) = _parse_obj_fields(toks, p2)?
+        if len(variants) == 0 {
+            return Result.Err("tagged({ ... }) requires at least one variant")
+        }
+        let p4 = _expect_rparen(toks, p3, "tagged")?
+        return Result.Ok((GenExpr.Tagged(variants), p4))
+    }
+    return Result.Err("unknown generator '${name}'")
+}
+
+pub fn parse_gen_expr(src: str) -> Result<GenExpr, str> {
+    let trimmed = Str.trim(src)
+    if trimmed == "" {
+        return Result.Err("empty generator expression")
+    }
+    let toks = _tokenize(trimmed)?
+    let (expr, next_pos) = _parse_expr(toks, 0)?
+    return match _peek(toks, next_pos) {
+        TokKind.Eof => Result.Ok(expr),
+        _ => Result.Err("trailing unexpected tokens in generator '${trimmed}'"),
+    }
+}
+
+// Convert a parsed TOML value (string DSL expression or nested TOML table of fields) into a GenExpr.
+pub fn gen_from_toml(v: Toml.Value) -> Result<GenExpr, str> {
+    return match v {
+        Toml.Value.Str(s) => parse_gen_expr(s),
+        Toml.Value.Int(n) => Result.Ok(GenExpr.Const(JsonVal.Int(n))),
+        Toml.Value.Float(f) => Result.Ok(GenExpr.Const(JsonVal.Float(f))),
+        Toml.Value.Bool(b) => Result.Ok(GenExpr.Const(JsonVal.Bool(b))),
+        Toml.Value.Array(xs) => {
+            if len(xs) == 0 {
+                return Result.Ok(GenExpr.Const(JsonVal.Arr([])))
+            }
+            var out: [GenExpr] = []
+            for item in xs {
+                let g = gen_from_toml(item)?
+                out = push(out, g)
+            }
+            Result.Ok(GenExpr.OneOf(out))
+        },
+        Toml.Value.Table(tbl) => {
+            let ks = Array.sort_str(Map.keys(tbl))
+            var fields: [(str, GenExpr)] = []
+            for k in ks {
+                match Map.get(tbl, k) {
+                    Option.Some(fv) => {
+                        let ge = gen_from_toml(fv)?
+                        fields = push(fields, (k, ge))
+                    },
+                    Option.None => {},
+                }
+            }
+            Result.Ok(GenExpr.Obj(fields))
+        },
+    }
+}
+
+// ==================== COMPILER: GenExpr -> Prop.Gen<JsonVal> ====================
+fn _byte_gen() -> Prop.Gen<str> {
+    return Prop.gen(|t| {
+        let (c, t1) = Prop.draw_choice(t, 255)?
+        // Printable ASCII 0..94 -> 'a'..'~' first so shrinking prefers clean readable bytes.
+        let cp = if c < 95 {
+            32 + ((c + 65) % 95)
+        } else {
+            c - 95
+        }
+        let ch = if cp == 0 {
+            "\0"
+        } else {
+            Str.from_codepoint(cp)
+        }
+        Result.Ok((ch, t1))
+    })
+}
+
+fn _str_gen_with_dict(base: Prop.Gen<str>, dict: [str]) -> Prop.Gen<str> {
+    if len(dict) == 0 {
+        return base
+    }
+    return Prop.frequency([(4, base), (1, Prop.one_of_vals(dict))])
+}
+
+pub fn compile_gen(expr: GenExpr) -> Prop.Gen<JsonVal> {
+    return compile_gen_with_dict(expr, [])
+}
+
+fn _compile_obj_fields(fields: [(str, GenExpr)], dict: [str]) -> [(str, Prop.Gen<JsonVal>)] {
+    var compiled: [(str, Prop.Gen<JsonVal>)] = []
+    for f in fields {
+        compiled = push(compiled, (f.0, compile_gen_with_dict(f.1, dict)))
+    }
+    return compiled
+}
+
+pub fn compile_gen_with_dict(expr: GenExpr, dict: [str]) -> Prop.Gen<JsonVal> {
+    return match expr {
+        GenExpr.Bool => Prop.map(Prop.bool(), |b| JsonVal.Bool(b)),
+        GenExpr.IntRange(r) => Prop.map(Prop.int_range(r.0, r.1), |n| JsonVal.Int(n)),
+        GenExpr.Nat(mx) => Prop.map(Prop.nat(mx), |n| JsonVal.Int(n)),
+        GenExpr.FloatRange(r) => Prop.map(Prop.float_range(r.0, r.1), |f| JsonVal.Float(f)),
+        GenExpr.StrAscii(r) => Prop.map(_str_gen_with_dict(Prop.str_ascii(r.0, r.1), dict), |s| JsonVal.Str(s)),
+        GenExpr.StrLower(r) => Prop.map(_str_gen_with_dict(Prop.str_lower(r.0, r.1), dict), |s| JsonVal.Str(s)),
+        GenExpr.StrUtf8(r) => Prop.map(_str_gen_with_dict(Prop.str_utf8(r.0, r.1), dict), |s| JsonVal.Str(s)),
+        GenExpr.Bytes(r) => Prop.map(_str_gen_with_dict(Prop.str_of(_byte_gen(), r.0, r.1), dict), |s| JsonVal.Bytes(s)),
+        GenExpr.Const(v) => Prop.just(v),
+        GenExpr.OneOf(xs) => {
+            var gs: [Prop.Gen<JsonVal>] = []
+            for x in xs {
+                gs = push(gs, compile_gen_with_dict(x, dict))
+            }
+            Prop.one_of(gs)
+        },
+        GenExpr.Freq(ws) => {
+            var gs: [(i64, Prop.Gen<JsonVal>)] = []
+            for pair in ws {
+                gs = push(gs, (pair.0, compile_gen_with_dict(pair.1, dict)))
+            }
+            Prop.frequency(gs)
+        },
+        GenExpr.Opt(box) => {
+            let inner = compile_gen_with_dict(box[0], dict)
+            Prop.map(Prop.option_of(inner), |o| match o {
+                Option.Some(v) => v,
+                Option.None => JsonVal.Null,
+            })
+        },
+        GenExpr.Arr(spec) => {
+            let elem = compile_gen_with_dict(spec.0[0], dict)
+            Prop.map(Prop.array_of(elem, spec.1, spec.2), |xs| JsonVal.Arr(xs))
+        },
+        GenExpr.MapOf(spec) => {
+            let kg = compile_gen_with_dict(spec.0[0], dict)
+            let vg = compile_gen_with_dict(spec.0[1], dict)
+            let pair_g = Prop.zip2(kg, vg)
+            Prop.map(Prop.array_of(pair_g, spec.1, spec.2), |pairs| {
+                var seen: Map<str, i64> = Map.new()
+                var out: [(str, JsonVal)] = []
+                for p in pairs {
+                    let ks = json_val_to_str(p.0)
+                    match Map.get(seen, ks) {
+                        Option.Some(_) => {},
+                        Option.None => {
+                            seen = Map.set(seen, ks, 1)
+                            out = push(out, (ks, p.1))
+                        },
+                    }
+                }
+                JsonVal.Obj(out)
+            })
+        },
+        GenExpr.Obj(fields) => {
+            let compiled = _compile_obj_fields(fields, dict)
+            Prop.gen(|t0| {
+                var cur = t0
+                var kvs: [(str, JsonVal)] = []
+                for cf in compiled {
+                    let (v, tn) = Prop.span(cur, |ts| Prop.draw(cf.1, ts))?
+                    kvs = push(kvs, (cf.0, v))
+                    cur = tn
+                }
+                Result.Ok((JsonVal.Obj(kvs), cur))
+            })
+        },
+        GenExpr.Tagged(variants) => {
+            var gs: [Prop.Gen<JsonVal>] = []
+            for vr in variants {
+                let vname = vr.0
+                let vg = compile_gen_with_dict(vr.1, dict)
+                gs = push(gs, Prop.map(vg, |v| JsonVal.Obj([("tag", JsonVal.Str(vname)), ("val", v)])))
+            }
+            Prop.one_of(gs)
+        },
+    }
+}
+
+// ==================== INLINE PURE TESTS ====================
+expect {
+    let parsed = parse_gen_expr("{ sku = str_lower(3..8), qty = int(0..50), coupon = option(one_of(['SAVE10', 'HALF'])), tags = array(str_ascii(1..4), 0..3) }")
+    match parsed {
+        Result.Ok(expr) => {
+            let g = compile_gen(expr)
+            match Prop.draw(g, Prop.tape_from_seed(42)) {
+                Result.Ok(pair) => {
+                    let enc = json_encode(pair.0)
+                    // Replay with exact recorded choices produces identical JSON!
+                    match Prop.draw(g, Prop.tape_from_choices(Prop.tape_choices(pair.1))) {
+                        Result.Ok(pair2) => {
+                            let enc2 = json_encode(pair2.0)
+                            let valid_json = match Json.parse(enc) {
+                                Result.Ok(_) => true,
+                                Result.Err(_) => false,
+                            }
+                            valid_json && enc == enc2 && Str.contains(enc, "\"sku\"") && Str.contains(enc, "\"qty\"")
+                        },
+                        Result.Err(_) => false,
+                    }
+                },
+                Result.Err(_) => false,
+            }
+        },
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    let p_tagged = parse_gen_expr("tagged({ Put = { k = str_lower(1..4), v = int(0..10) }, Clear = null })")
+    let p_freq = parse_gen_expr("freq([(4, 'a'), (1, 'b')])")
+    let p_map = parse_gen_expr("map(str_lower(1..4), int(0..5), 0..4)")
+    let ok1 = match p_tagged {
+        Result.Ok(e) => match Prop.draw(compile_gen(e), Prop.tape_from_seed(7)) {
+            Result.Ok(p) => Str.contains(json_encode(p.0), "\"tag\""),
+            Result.Err(_) => false,
+        },
+        Result.Err(_) => false,
+    }
+    let ok2 = match p_freq {
+        Result.Ok(e) => match Prop.draw(compile_gen(e), Prop.tape_from_seed(9)) {
+            Result.Ok(p) => json_encode(p.0) == "\"a\"" || json_encode(p.0) == "\"b\"",
+            Result.Err(_) => false,
+        },
+        Result.Err(_) => false,
+    }
+    let ok3 = match p_map {
+        Result.Ok(e) => match Prop.draw(compile_gen(e), Prop.tape_from_seed(11)) {
+            Result.Ok(p) => match Json.parse(json_encode(p.0)) {
+                Result.Ok(_) => true,
+                Result.Err(_) => false,
+            },
+            Result.Err(_) => false,
+        },
+        Result.Err(_) => false,
+    }
+    ok1 && ok2 && ok3
+}

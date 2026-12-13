@@ -1,0 +1,232 @@
+import core.oil
+import core.pbt_mutate
+import core.pbt_wire
+import std.Base64
+import std.Crypto
+import std.Db
+import std.Fs
+import std.Time
+
+extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn taza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn taza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn taza_db_step!(stmt: Db.Stmt) -> i64
+extern fn taza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn taza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+pub struct PbtStore {
+    db: Db.Db,
+    db_path: str,
+}
+
+pub struct SavedFailure {
+    id: i64,
+    target: str,
+    kind: str,
+    fingerprint: str,
+    seed: i64,
+    shrinks: i64,
+    message: str,
+    choices: [i64],
+    input_json: str,
+    raw_payload: str,
+    status: str,
+}
+
+pub struct CorpusEntry {
+    id: i64,
+    target: str,
+    tape_hash: str,
+    choices: [i64],
+    raw_payload: str,
+    cov_count: i64,
+    exec_us: i64,
+}
+
+pub fn pbt_db_path(root_dir: str) -> str {
+    let clean = oil.strip_trailing_slash(root_dir)
+    return if clean == "" || clean == "/" {
+        "/.dew/pbt.db"
+    } else {
+        "${clean}/.dew/pbt.db"
+    }
+}
+
+pub fn open!(root_dir: str) -> Result<PbtStore, str> {
+    let clean = oil.strip_trailing_slash(root_dir)
+    let dew_dir = if clean == "" || clean == "/" {
+        "/.dew"
+    } else {
+        "${clean}/.dew"
+    }
+    let _ = Fs.mkdir_all!(dew_dir)
+    let path = pbt_db_path(root_dir)
+    let db = Db.open!(path)?
+    let _ = Db.exec!(db, "PRAGMA journal_mode=WAL")
+    let _ = Db.exec!(db, "PRAGMA synchronous=NORMAL")
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS pbt_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, kind TEXT NOT NULL, started_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, cases_run INTEGER NOT NULL, status TEXT NOT NULL, seed INTEGER NOT NULL, git_head TEXT NOT NULL DEFAULT '')")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS pbt_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, kind TEXT NOT NULL, fingerprint TEXT NOT NULL, seed INTEGER NOT NULL, shrinks INTEGER NOT NULL, message TEXT NOT NULL, choices_json TEXT NOT NULL, input_json TEXT NOT NULL, raw_b64 TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open', created_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, UNIQUE(target, fingerprint))")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS fuzz_corpus (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, tape_hash TEXT NOT NULL, choices_json TEXT NOT NULL, raw_b64 TEXT NOT NULL, cov_count INTEGER NOT NULL DEFAULT 0, exec_us INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, UNIQUE(target, tape_hash))")?
+    let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_pbt_failures_target ON pbt_failures(target, status)")?
+    let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_fuzz_corpus_target ON fuzz_corpus(target)")?
+    return Result.Ok(PbtStore {
+        db: db,
+        db_path: path,
+    })
+}
+
+pub fn record_run!(store: PbtStore, target: str, kind: str, started_ms: i64, duration_ms: i64, cases_run: i64, status: str, seed: i64) -> void {
+    let stmt = taza_db_prepare!(store.db, "INSERT INTO pbt_runs (target, kind, started_ms, duration_ms, cases_run, status, seed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+    taza_db_bind_str!(stmt, 1, target)
+    taza_db_bind_str!(stmt, 2, kind)
+    taza_db_bind_i64!(stmt, 3, started_ms)
+    taza_db_bind_i64!(stmt, 4, duration_ms)
+    taza_db_bind_i64!(stmt, 5, cases_run)
+    taza_db_bind_str!(stmt, 6, status)
+    taza_db_bind_i64!(stmt, 7, seed)
+    let _ = taza_db_step!(stmt)
+}
+
+pub fn save_failure!(store: PbtStore, target: str, kind: str, seed: i64, shrinks: i64, message: str, choices: [i64], input_json: str, raw_payload: str) -> i64 {
+    let now = Time.now_ms!()
+    let fp = pbt_mutate.failure_fingerprint(target, message)
+    let cjson = pbt_wire.encode_choices_json(choices)
+    let rb64 = if raw_payload != "" {
+        Base64.encode(raw_payload)
+    } else {
+        ""
+    }
+    {
+        let stmt = taza_db_prepare!(store.db, "INSERT INTO pbt_failures (target, kind, fingerprint, seed, shrinks, message, choices_json, input_json, raw_b64, status, created_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10, ?10) ON CONFLICT(target, fingerprint) DO UPDATE SET seed = excluded.seed, shrinks = excluded.shrinks, message = excluded.message, choices_json = excluded.choices_json, input_json = excluded.input_json, raw_b64 = excluded.raw_b64, status = 'open', last_seen_ms = excluded.last_seen_ms")
+        taza_db_bind_str!(stmt, 1, target)
+        taza_db_bind_str!(stmt, 2, kind)
+        taza_db_bind_str!(stmt, 3, fp)
+        taza_db_bind_i64!(stmt, 4, seed)
+        taza_db_bind_i64!(stmt, 5, shrinks)
+        taza_db_bind_str!(stmt, 6, message)
+        taza_db_bind_str!(stmt, 7, cjson)
+        taza_db_bind_str!(stmt, 8, input_json)
+        taza_db_bind_str!(stmt, 9, rb64)
+        taza_db_bind_i64!(stmt, 10, now)
+        let _ = taza_db_step!(stmt)
+    }
+    var out_id = 0
+    {
+        let q = taza_db_prepare!(store.db, "SELECT id FROM pbt_failures WHERE target = ?1 AND fingerprint = ?2 LIMIT 1")
+        taza_db_bind_str!(q, 1, target)
+        taza_db_bind_str!(q, 2, fp)
+        while taza_db_step!(q) == 1 {
+            out_id = taza_db_col_i64(q, 0)
+        }
+    }
+    return out_id
+}
+
+fn _read_failure_row(stmt: Db.Stmt) -> SavedFailure {
+    let cjson = taza_db_col_str(stmt, 7)
+    let choices = match pbt_wire.decode_choices_json(cjson) {
+        Result.Ok(cs) => cs,
+        Result.Err(_) => [],
+    }
+    let rb64 = taza_db_col_str(stmt, 9)
+    let raw = if rb64 != "" {
+        match Base64.decode(rb64) {
+            Result.Ok(s) => s,
+            Result.Err(_) => "",
+        }
+    } else {
+        ""
+    }
+    return SavedFailure {
+        id: taza_db_col_i64(stmt, 0),
+        target: taza_db_col_str(stmt, 1),
+        kind: taza_db_col_str(stmt, 2),
+        fingerprint: taza_db_col_str(stmt, 3),
+        seed: taza_db_col_i64(stmt, 4),
+        shrinks: taza_db_col_i64(stmt, 5),
+        message: taza_db_col_str(stmt, 6),
+        choices: choices,
+        input_json: taza_db_col_str(stmt, 8),
+        raw_payload: raw,
+        status: taza_db_col_str(stmt, 10),
+    }
+}
+
+pub fn load_regressions!(store: PbtStore, target: str) -> [SavedFailure] {
+    let stmt = taza_db_prepare!(store.db, "SELECT id, target, kind, fingerprint, seed, shrinks, message, choices_json, input_json, raw_b64, status FROM pbt_failures WHERE target = ?1 AND status IN ('open', 'regression') ORDER BY id")
+    taza_db_bind_str!(stmt, 1, target)
+    var out: [SavedFailure] = []
+    while taza_db_step!(stmt) == 1 {
+        out = push(out, _read_failure_row(stmt))
+    }
+    return out
+}
+
+pub fn load_failure_by_id!(store: PbtStore, id: i64) -> Option<SavedFailure> {
+    let stmt = taza_db_prepare!(store.db, "SELECT id, target, kind, fingerprint, seed, shrinks, message, choices_json, input_json, raw_b64, status FROM pbt_failures WHERE id = ?1 LIMIT 1")
+    taza_db_bind_i64!(stmt, 1, id)
+    if taza_db_step!(stmt) == 1 {
+        return Option.Some(_read_failure_row(stmt))
+    }
+    return Option.None
+}
+
+pub fn mark_failure_status!(store: PbtStore, id: i64, status: str) -> void {
+    let stmt = taza_db_prepare!(store.db, "UPDATE pbt_failures SET status = ?1, last_seen_ms = ?2 WHERE id = ?3")
+    taza_db_bind_str!(stmt, 1, status)
+    taza_db_bind_i64!(stmt, 2, Time.now_ms!())
+    taza_db_bind_i64!(stmt, 3, id)
+    let _ = taza_db_step!(stmt)
+}
+
+pub fn save_corpus_entry!(store: PbtStore, target: str, choices: [i64], raw_payload: str, cov_count: i64, exec_us: i64) -> void {
+    let cjson = pbt_wire.encode_choices_json(choices)
+    let rb64 = if raw_payload != "" {
+        Base64.encode(raw_payload)
+    } else {
+        ""
+    }
+    let thash = Crypto.sha256("${target}|${cjson}|${rb64}")
+    let stmt = taza_db_prepare!(store.db, "INSERT OR IGNORE INTO fuzz_corpus (target, tape_hash, choices_json, raw_b64, cov_count, exec_us, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+    taza_db_bind_str!(stmt, 1, target)
+    taza_db_bind_str!(stmt, 2, thash)
+    taza_db_bind_str!(stmt, 3, cjson)
+    taza_db_bind_str!(stmt, 4, rb64)
+    taza_db_bind_i64!(stmt, 5, cov_count)
+    taza_db_bind_i64!(stmt, 6, exec_us)
+    taza_db_bind_i64!(stmt, 7, Time.now_ms!())
+    let _ = taza_db_step!(stmt)
+}
+
+pub fn load_corpus!(store: PbtStore, target: str, limit: i64) -> [CorpusEntry] {
+    let stmt = taza_db_prepare!(store.db, "SELECT id, target, tape_hash, choices_json, raw_b64, cov_count, exec_us FROM fuzz_corpus WHERE target = ?1 ORDER BY cov_count DESC, id DESC LIMIT ?2")
+    taza_db_bind_str!(stmt, 1, target)
+    taza_db_bind_i64!(stmt, 2, limit)
+    var out: [CorpusEntry] = []
+    while taza_db_step!(stmt) == 1 {
+        let cjson = taza_db_col_str(stmt, 3)
+        let choices = match pbt_wire.decode_choices_json(cjson) {
+            Result.Ok(cs) => cs,
+            Result.Err(_) => [],
+        }
+        let rb64 = taza_db_col_str(stmt, 4)
+        let raw = if rb64 != "" {
+            match Base64.decode(rb64) {
+                Result.Ok(s) => s,
+                Result.Err(_) => "",
+            }
+        } else {
+            ""
+        }
+        out = push(out, CorpusEntry {
+            id: taza_db_col_i64(stmt, 0),
+            target: taza_db_col_str(stmt, 1),
+            tape_hash: taza_db_col_str(stmt, 2),
+            choices: choices,
+            raw_payload: raw,
+            cov_count: taza_db_col_i64(stmt, 5),
+            exec_us: taza_db_col_i64(stmt, 6),
+        })
+    }
+    return out
+}
