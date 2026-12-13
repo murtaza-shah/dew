@@ -4,12 +4,14 @@ import async_jobs
 import clipboard
 import core.apply_parse
 import core.ast_diff
+import core.ast_textobj
 import core.buffer
 import core.config
 import core.highlight
 import core.modal
 import core.oil
 import core.render
+import core.sym_locks
 import core.tape
 import core.types
 import diff
@@ -27,6 +29,7 @@ import std.Os
 import std.Str
 import std.Term
 import std.Time
+import sym_locks_store
 import tape_store
 import taza_db
 import ts_client
@@ -180,7 +183,17 @@ fn _lookup_breadcrumb!(root_dir: str, file_path: str, row0: i64, is_dir: bool) -
 	if Str.ends_with(file_path, ".taza") {
 		return taza_db.lookup_breadcrumb!(file_path, line1)
 	}
-	return ast_db.lookup_breadcrumb!(root_dir, file_path, line1)
+	let bc = ast_db.lookup_breadcrumb!(root_dir, file_path, line1)
+	if bc != "" {
+		match ast_db.find_enclosing_decl!(root_dir, file_path, line1) {
+			Option.Some(enc) => match sym_locks_store.check_symbol_locked!(root_dir, enc.path, enc.name, Time.now_ms!()) {
+				Option.Some(lk) => return if lk.sig_only { "${bc} [LOCKED:sig]" } else { "${bc} [LOCKED]" },
+				Option.None => {},
+			},
+			Option.None => {},
+		}
+	}
+	return bc
 }
 
 struct ApplyScratchMeta {
@@ -892,6 +905,80 @@ fn _handle_shell_action!(
 				Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("slice: ${e}", true)), authors, ts_hl),
 			}
 		},
+		modal.ShellAction.RunReview(dcmd) => {
+			match diff.run_review!(root_dir, ts_opt, dcmd, _open_buffers_map(ed)) {
+				Result.Ok(res) => {
+					let entries = res.0
+					let nfiles = res.1
+					let rlbl = res.2
+					if len(entries) == 0 {
+						return (_send_or_keep(ed, modal.EditorEvent.SetStatus("review (${rlbl}): no semantic AST changes (${nfiles} file(s))", false)), authors, ts_hl)
+					}
+					let items = diff.review_to_picker(root_dir, entries)
+					(_send_or_keep(ed, modal.EditorEvent.SetReviewQueue("Review (${rlbl} · ]r/[r step)", items)), authors, ts_hl)
+				},
+				Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("review: ${e}", true)), authors, ts_hl),
+			}
+		},
+		modal.ShellAction.ApplyAstTextObj(req) => {
+			let (op, obj, around) = req
+			let lbl = ast_textobj.ast_obj_label(obj, around)
+			match ts_opt {
+				Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus("AST text object '${lbl}' requires dew-ts sidecar", false)), authors, ts_hl),
+				Option.Some(tc) => {
+					let chain = ts_client.query_node_at!(tc, ed.ctx.buf.path, buffer.to_text(ed.ctx.buf), ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col)
+					match ast_textobj.find_ast_text_object(ed.ctx.buf, chain, obj, around) {
+						Option.Some(sp) => (_send_or_keep(ed, modal.EditorEvent.ApplyAstOpResult(op, sp, lbl)), authors, ts_hl),
+						Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus("no enclosing AST '${lbl}' at cursor", false)), authors, ts_hl),
+					}
+				},
+			}
+		},
+		modal.ShellAction.RunLock(lc) => {
+			let now = Time.now_ms!()
+			if lc.sub == "list" || lc.sub == "verify" {
+				let items = sym_locks_store.locks_to_picker!(root_dir, now)
+				if len(items) == 0 {
+					return (_send_or_keep(ed, modal.EditorEvent.SetStatus("no AST symbol locks (run :lock [sym] [--sig-only])", false)), authors, ts_hl)
+				}
+				return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Query, "AST Symbol Locks (${len(items)})", items, false)), authors, ts_hl)
+			}
+			if lc.sub == "relock" {
+				let rel = sym_locks_store.relock_expired!(root_dir, now)
+				let msg = if len(rel) == 0 { "locks: no expired temporary unlocks" } else { "locks: relocked ${Str.join(rel, ", ")}" }
+				return (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
+			}
+			// Refresh active buffer AST before sealing so hashes reflect live buffer
+			match ts_opt {
+				Option.Some(tc) => {
+					if !ed.ctx.buf.is_dir && ed.ctx.buf.path != "" {
+						let _ = ts_client.parse_and_index!(tc, ed.ctx.buf.path, buffer.to_text(ed.ctx.buf), false)
+					}
+				},
+				Option.None => {},
+			}
+			match sym_locks_store.lock_symbol!(root_dir, ed.ctx.buf.path, ed.ctx.buf.cursor.row + 1, lc.target, lc.sig_only, lc.reason) {
+				Result.Ok(lk) => {
+					let kind_s = if lk.sig_only { " [sig-only]" } else { "" }
+					(_send_or_keep(ed, modal.EditorEvent.SetStatus("locked ${lk.rel_path}::${lk.symbol}${kind_s}", false)), authors, ts_hl)
+				},
+				Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("lock: ${e}", true)), authors, ts_hl),
+			}
+		},
+		modal.ShellAction.RunUnlock(uc) => {
+			match sym_locks_store.unlock_symbol!(root_dir, ed.ctx.buf.path, ed.ctx.buf.cursor.row + 1, uc.target, uc.for_ms) {
+				Result.Ok(pair) => {
+					let lk = pair.0
+					let msg = if pair.1 {
+						"temporarily unlocked ${lk.rel_path}::${lk.symbol} for ${sym_locks.format_duration_short(uc.for_ms)}"
+					} else {
+						"unlocked ${lk.rel_path}::${lk.symbol}"
+					}
+					(_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
+				},
+				Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("unlock: ${e}", true)), authors, ts_hl),
+			}
+		},
 	}
 }
 
@@ -1021,8 +1108,9 @@ fn _run_dew_check_cli!(args: [str]) -> Result<i64, str> {
 		Option.Some(pair) => pair.1,
 		Option.None => oil.strip_trailing_slash(base_dir),
 	}
-	if !rules.has_dew_toml!(root_dir) {
-		return Result.Err("no dew.toml found in ${root_dir}")
+	let has_locks = len(sym_locks_store.load_locks!(root_dir)) > 0
+	if !rules.has_dew_toml!(root_dir) && !has_locks {
+		return Result.Err("no dew.toml or symbol locks found in ${root_dir}")
 	}
 	let loaded_rules = rules.load_rules!(root_dir)?
 
@@ -1216,6 +1304,130 @@ fn _run_dew_slice_cli!(args: [str]) -> Result<i64, str> {
 	return Result.Ok(0)
 }
 
+fn _run_dew_review_cli!(args: [str]) -> Result<i64, str> {
+	var toks: [str] = []
+	var i = 2
+	while i < len(args) {
+		let a = args[i]
+		if a == "-h" || a == "--help" {
+			Io.println!("Usage: dew review [git-ref | a..b] [--staged] [--sig-only] [--json]\n\nRanks semantic AST changes by risk & transitive call-graph impact (for reviewing agent PRs/lanes).")
+			return Result.Ok(0)
+		}
+		toks = push(toks, a)
+		i += 1
+	}
+	let cmd = ast_diff.parse_diff_tokens(toks)?
+	let cwd = oil.strip_trailing_slash(Os.cwd!())
+	let ts_opt = ts_client.start!(cwd)
+	defer ts_client.shutdown!(ts_opt)
+	match ts_opt {
+		Option.Some(tc) => {
+			let _ = ts_client.index_workspace_sync!(tc, false)
+		},
+		Option.None => {},
+	}
+	let (entries, nfiles, rlbl) = diff.run_review!(cwd, ts_opt, cmd, Map.new())?
+	if cmd.json_out {
+		Io.println!(diff.format_review_json(entries))
+	} else {
+		Io.println!(diff.format_review_text(entries, nfiles, rlbl))
+	}
+	return Result.Ok(0)
+}
+
+fn _run_dew_lock_cli!(args: [str]) -> Result<i64, str> {
+	let verb = args[1]
+	var toks: [str] = []
+	var force_reindex = false
+	var i = 2
+	while i < len(args) {
+		let a = args[i]
+		if a == "-h" || a == "--help" {
+			Io.println!("Usage:\n  dew lock <file::symbol | symbol> [--sig-only] [--reason \"...\"] [--reindex]\n  dew lock verify [--reindex]\n  dew locks\n  dew unlock <file::symbol | symbol> [--for 15m]\n\nSeals individual AST symbols by normalized (sig_hash, body_hash) in ~/.local/share/dew/locks/.")
+			return Result.Ok(0)
+		}
+		if a == "--reindex" || a == "-r" {
+			force_reindex = true
+		} else {
+			toks = push(toks, a)
+		}
+		i += 1
+	}
+	let cwd = oil.strip_trailing_slash(Os.cwd!())
+	let root_dir = match rules.find_dew_toml!(cwd) {
+		Option.Some(p) => p.1,
+		Option.None => cwd,
+	}
+	match ts_client.start!(root_dir) {
+		Option.Some(tc) => {
+			defer ts_client.shutdown!(Option.Some(tc))
+			let _ = ts_client.index_workspace_sync!(tc, force_reindex)
+		},
+		Option.None => {},
+	}
+
+	let now = Time.now_ms!()
+	if verb == "unlock" {
+		let uc = sym_locks.parse_unlock_tokens(toks, false)?
+		let (lk, is_temp) = sym_locks_store.unlock_symbol!(root_dir, "", 1, uc.target, uc.for_ms)?
+		if is_temp {
+			Io.println!("dew unlock: temporarily unlocked ${lk.rel_path}::${lk.symbol} for ${sym_locks.format_duration_short(uc.for_ms)}")
+		} else {
+			Io.println!("dew unlock: unlocked ${lk.rel_path}::${lk.symbol}")
+		}
+		return Result.Ok(0)
+	}
+	let lc = if verb == "locks" {
+		sym_locks.LockCmd { sub: "list", target: apply_parse.ApplyTarget { file: "", symbol: "" }, sig_only: false, reason: "" }
+	} else {
+		sym_locks.parse_lock_tokens(toks, false)?
+	}
+	if lc.sub == "relock" {
+		let rel = sym_locks_store.relock_expired!(root_dir, now)
+		if len(rel) == 0 {
+			Io.println!("dew lock relock: no expired temporary unlocks")
+		} else {
+			Io.println!("dew lock relock: relocked ${Str.join(rel, ", ")}")
+		}
+		return Result.Ok(0)
+	}
+	if lc.sub == "list" || lc.sub == "verify" {
+		let reps = sym_locks_store.verify_all!(root_dir, now)
+		if len(reps) == 0 {
+			Io.println!("dew locks: 0 symbol locks")
+			return Result.Ok(0)
+		}
+		var bad = 0
+		for rep in reps {
+			let lk = rep.lock
+			let why = if lk.reason != "" { "  (${lk.reason})" } else { "" }
+			let mode_s = if lk.sig_only { " sig-only" } else { "" }
+			match rep.state {
+				sym_locks.SymVerifyState.Ok => Io.println!("[OK${mode_s}]        ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}"),
+				sym_locks.SymVerifyState.Relocked => Io.println!("[RELOCKED]   ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}"),
+				sym_locks.SymVerifyState.TempUnlocked(rem) => Io.println!("[UNLOCKED ${sym_locks.format_duration_short(rem)}]  ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}"),
+				sym_locks.SymVerifyState.SigTampered => {
+					bad += 1
+					Io.eprintln!("[SIG TAMPERED]  ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}")
+				},
+				sym_locks.SymVerifyState.BodyTampered => {
+					bad += 1
+					Io.eprintln!("[BODY TAMPERED] ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}")
+				},
+				sym_locks.SymVerifyState.Missing => {
+					bad += 1
+					Io.eprintln!("[MISSING]       ${lk.rel_path}  ${lk.symbol}${why}")
+				},
+			}
+		}
+		return Result.Ok(if bad > 0 && lc.sub == "verify" { 1 } else { 0 })
+	}
+	let lk = sym_locks_store.lock_symbol!(root_dir, "", 1, lc.target, lc.sig_only, lc.reason)?
+	let mode_s = if lk.sig_only { " [sig-only]" } else { "" }
+	Io.println!("dew lock: sealed ${lk.rel_path}::${lk.symbol}${mode_s}")
+	return Result.Ok(0)
+}
+
 fn run!() -> Result<i64, str> {
 	let raw_args = Os.args!()
 	if len(raw_args) >= 2 && raw_args[1] == "check" && !Fs.is_file!("check") {
@@ -1230,11 +1442,17 @@ fn run!() -> Result<i64, str> {
 	if len(raw_args) >= 2 && raw_args[1] == "diff" && !Fs.is_file!("diff") {
 		return _run_dew_diff_cli!(raw_args)
 	}
+	if len(raw_args) >= 2 && raw_args[1] == "review" && !Fs.is_file!("review") {
+		return _run_dew_review_cli!(raw_args)
+	}
 	if len(raw_args) >= 2 && raw_args[1] == "slice" && !Fs.is_file!("slice") {
 		return _run_dew_slice_cli!(raw_args)
 	}
+	if len(raw_args) >= 2 && (raw_args[1] == "lock" || raw_args[1] == "unlock" || raw_args[1] == "locks") && !Fs.is_file!(raw_args[1]) {
+		return _run_dew_lock_cli!(raw_args)
+	}
 
-	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, query, apply, diff, slice)")
+	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, query, apply, diff, review, slice, lock)")
 		|> Cli.version("0.0.15")
 		|> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
 		|> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")

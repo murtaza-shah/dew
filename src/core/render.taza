@@ -151,6 +151,11 @@ fn _mode_badge(st: modal.EditorState) -> (str, Term.Style, Term.CursorShape) {
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
 			Term.CursorShape.Underline,
 		),
+		modal.EditorState.WindowPending => (
+			" WIN ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
 		modal.EditorState.BracketPending(_) => (
 			" JUMP ",
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
@@ -411,7 +416,9 @@ fn _help_lines() -> [(str, str)] {
 		("  :query / :impact", "AST queries (callers, callees, impact, dupes, unused, imports, decls, mutations)"),
 		("  :apply / :apply!", "Structural AST edit (replace, delete, rename, add, move, edit)"),
 		("  :diff [ref]", "Semantic AST diff vs git ref (--staged, --sig-only; ignores formatting)"),
+		("  :review [ref]", "Impact-ranked semantic review picker + ]r/[r step through changed symbols"),
 		("  :slice [sym]", "Open surgical N-hop callee context slice (--depth N, --no-doc)"),
+		("  :lock / :unlock", "Seal AST symbol hash (--sig-only, --for 15m) enforced by dew check & apply"),
 		("  :lsp", "Inspect active language servers & Mason bin discovery"),
 		("  gv / n / N", "Variable lifecycle overlay / jump next or prev match"),
 		("  Gutter", "│ human  ◆ agent  · tool   |   ● error  ▲ warning"),
@@ -426,7 +433,7 @@ fn _help_lines() -> [(str, str)] {
 		("  i I a A o O", "Enter Insert mode (before, BOL, after, EOL, open below/above)"),
 		("  v / V", "Visual char / line (d/c/y/>/<, Enter/Backspace AST expand/shrink)"),
 		("  d / c / y + m", "Operators with motions (dw, cw, d$, dd, cc, yy, C, D, S, s)"),
-		("  diw daw ca\"", "Inner (i) & around (a) text objects: w, \", ', (, [, {"),
+		("  diw daw ca\"", "Inner (i) & around (a) text objects: w, \", ', (, [, {  |  AST: f (fn), c (type), a (arg)"),
 		("  r<c> >> <<", "Replace char / indent & dedent lines (also Visual > / <)"),
 		("  x / p / P / J", "Delete char / paste below-after / paste above-before / join line"),
 		("  OSC-52 yank", "Yanks auto-copy to system clipboard (:set noclipboard to disable)"),
@@ -443,6 +450,7 @@ fn _help_lines() -> [(str, str)] {
 		("#", "MULTI-BUFFER TABS & PICKERS"),
 		("  Ctrl+P", "Async fuzzy file finder (opens in a new tab or switches)"),
 		("  gt / gT", "Next / previous open buffer tab (also :bn / :bp)"),
+		("  Ctrl+W v/s/w/q", "Vertical / horizontal split, switch pane (h/j/k/l/w), close split (:vsplit/:split)"),
 		("  Picker keys", "Type to filter, Up/Down or Ctrl+J/K move, Tab trunc (end/mid/start), Enter open"),
 		("", ""),
 		("#", "OIL DIRECTORY MODE  (dew <dir> / '-')"),
@@ -504,18 +512,38 @@ pub fn render_editor_with_highlights(
 	}
 	let show_undo_tree = undo_tree_sel >= 0 && w >= 44
 	let show_tape = in_tape && w >= 46
+	let (split_v, split_h, split_other_tab) = if !show_undo_tree && !show_tape {
+		match ed.ctx.split {
+			Option.Some(sp) => {
+				if sp.other_tab >= 0 && sp.other_tab < len(tabs) {
+					match sp.dir {
+						types.SplitDir.Vertical => (w >= 60, false, sp.other_tab),
+						types.SplitDir.Horizontal => (false, text_rows >= 8, sp.other_tab),
+					}
+				} else {
+					(false, false, -1)
+				}
+			},
+			Option.None => (false, false, -1),
+		}
+	} else {
+		(false, false, -1)
+	}
 	let side_w = if show_tape {
 		let tw = (w * 2) / 5
 		if tw > 42 { 42 } else if tw < 26 { 26 } else { tw }
 	} else if show_undo_tree {
 		let tw = w / 3
 		if tw > 34 { 34 } else if tw < 22 { 22 } else { tw }
+	} else if split_v {
+		w / 2
 	} else {
 		0
 	}
 	let editor_w = w - side_w
+	let active_rows = if split_h { text_rows / 2 } else { text_rows }
 
-	let (disp_buf, diff_base, preview_note, view_scroll) = _display_buffer(ed, text_rows)
+	let (disp_buf, diff_base, preview_note, view_scroll) = _display_buffer(ed, active_rows)
 	let is_preview = preview_note != ""
 	let has_visual = _is_visual_state(ed.state)
 
@@ -567,7 +595,7 @@ pub fn render_editor_with_highlights(
 	let dir_orig_set = if disp_buf.is_dir { Set.from_array(disp_buf.dir_orig) } else { Set.new() }
 	let total = buffer.line_count(disp_buf)
 	var screen_i = 0
-	while screen_i < text_rows {
+	while screen_i < active_rows {
 		let screen_r = top_off + screen_i
 		let doc_r = view_scroll + screen_i
 		if doc_r >= total {
@@ -706,8 +734,8 @@ pub fn render_editor_with_highlights(
 		}
 
 		if len(spans) > 0 {
-			// Clip spans to editor_w by trimming when side panel (UndoTree or Tape) is open
-			if show_undo_tree || show_tape {
+			// Clip spans to editor_w by trimming when side panel (UndoTree, Tape, or Vertical Split) is open
+			if show_undo_tree || show_tape || split_v {
 				var clipped: [Term.Span] = []
 				var used = 0
 				for sp in spans {
@@ -730,6 +758,80 @@ pub fn render_editor_with_highlights(
 		}
 
 		screen_i += 1
+	}
+
+	// Secondary Split Pane (Ctrl+W v / Ctrl+W s / :vsplit / :split)
+	if (split_v || split_h) && split_other_tab >= 0 && split_other_tab < len(tabs) {
+		let p2_tab = tabs[split_other_tab]
+		let p2_buf = p2_tab.buf
+		let p2_scroll = p2_tab.scroll_row
+		let p2_total = buffer.line_count(p2_buf)
+		let p2_name = if p2_buf.path != "" { p2_buf.path } else { "[No Name]" }
+		let p2_dirty = if p2_buf.dirty { " [+]" } else { "" }
+		let st_sdiv = Term.style() |> Term.fg(Term.Color.Ansi256(240))
+		let st_shdr = Term.style() |> Term.bg(Term.Color.Ansi256(236)) |> Term.fg(Term.Color.BrightBlack) |> Term.bold
+		let st_slnum = Term.style() |> Term.fg(Term.Color.BrightBlack)
+		let st_sbg = Term.Color.Default
+
+		if split_v {
+			let div_x = editor_w
+			let p2_x = div_x + 1
+			let p2_w = if w > p2_x { w - p2_x } else { 0 }
+			var vr = 0
+			while vr < text_rows {
+				ops = push(ops, Term.op_cell(div_x, top_off + vr, "│", st_sdiv))
+				vr += 1
+			}
+			if p2_w >= 8 {
+				ops = push(ops, Term.op_fill(p2_x, top_off, p2_w, 1, " ", st_shdr))
+				let hdr_s = " [pane 2] " + types.truncate_for_picker("${p2_name}${p2_dirty}", if p2_w > 12 { p2_w - 11 } else { 4 }, types.PickerTruncMode.Start)
+				ops = push(ops, Term.op_text(p2_x, top_off, hdr_s, st_shdr))
+				var r2 = 1
+				while r2 < text_rows {
+					let doc_r2 = p2_scroll + (r2 - 1)
+					let sy = top_off + r2
+					if doc_r2 < p2_total {
+						let ln_s = _pad_left("${doc_r2 + 1}", 4) + " "
+						ops = push(ops, Term.op_text(p2_x, sy, ln_s, st_slnum))
+						let cw = p2_w - 5
+						if cw > 0 {
+							let sp2 = _preview_line_spans(buffer.line_at(p2_buf, doc_r2), cw, ed.ctx.cfg.syntax, ed.ctx.cfg.tabstop, st_sbg, Term.Color.White)
+							if len(sp2) > 0 {
+								ops = push(ops, Term.op_spans(p2_x + 5, sy, sp2))
+							}
+						}
+					} else {
+						ops = push(ops, Term.op_cell(p2_x, sy, "~", st_tilde))
+					}
+					r2 += 1
+				}
+			}
+		} else if split_h {
+			let div_y = top_off + active_rows
+			ops = push(ops, Term.op_fill(0, div_y, w, 1, "─", st_shdr))
+			let hdr_s = " [pane 2] " + types.truncate_for_picker("${p2_name}${p2_dirty}", if w > 14 { w - 12 } else { 4 }, types.PickerTruncMode.Start) + " "
+			ops = push(ops, Term.op_text(1, div_y, hdr_s, st_shdr))
+			var r2 = div_y + 1
+			var idx2 = 0
+			while r2 < top_off + text_rows {
+				let doc_r2 = p2_scroll + idx2
+				if doc_r2 < p2_total {
+					let ln_s = _pad_left("${doc_r2 + 1}", 4) + " "
+					ops = push(ops, Term.op_text(0, r2, ln_s, st_slnum))
+					let cw = w - 5
+					if cw > 0 {
+						let sp2 = _preview_line_spans(buffer.line_at(p2_buf, doc_r2), cw, ed.ctx.cfg.syntax, ed.ctx.cfg.tabstop, st_sbg, Term.Color.White)
+						if len(sp2) > 0 {
+							ops = push(ops, Term.op_spans(5, r2, sp2))
+						}
+					}
+				} else {
+					ops = push(ops, Term.op_cell(0, r2, "~", st_tilde))
+				}
+				r2 += 1
+				idx2 += 1
+			}
+		}
 	}
 
 	// Visual Undo Tree Side Panel (<Space>u)

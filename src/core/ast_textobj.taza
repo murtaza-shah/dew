@@ -1,0 +1,277 @@
+import core.buffer
+import core.types
+import std.Str
+
+// Polyglot AST text objects powered by dew-ts `node_at` ancestor chains.
+pub enum AstObjKind {
+	Func,
+	Class,
+	Arg,
+}
+
+pub fn ast_obj_from_char(ch: str) -> Option<AstObjKind> {
+	if ch == "f" {
+		return Option.Some(AstObjKind.Func)
+	}
+	if ch == "c" {
+		return Option.Some(AstObjKind.Class)
+	}
+	if ch == "a" {
+		return Option.Some(AstObjKind.Arg)
+	}
+	return Option.None
+}
+
+pub fn ast_obj_label(obj: AstObjKind, around: bool) -> str {
+	let pfx = if around { "a" } else { "i" }
+	return match obj {
+		AstObjKind.Func => "${pfx}f",
+		AstObjKind.Class => "${pfx}c",
+		AstObjKind.Arg => "${pfx}a",
+	}
+}
+
+pub fn is_func_node_kind(kind: str) -> bool {
+	return kind == "function_definition" || kind == "function_declaration" || kind == "function_item" || kind == "method_definition" || kind == "method_declaration" || kind == "arrow_function" || kind == "function_expression" || kind == "local_function" || kind == "function_statement" || kind == "closure_expression" || kind == "func_literal"
+}
+
+pub fn is_class_node_kind(kind: str) -> bool {
+	return kind == "struct_specifier" || kind == "struct_item" || kind == "class_declaration" || kind == "class_definition" || kind == "enum_specifier" || kind == "enum_item" || kind == "interface_declaration" || kind == "trait_item" || kind == "impl_item" || kind == "union_specifier" || kind == "type_declaration"
+}
+
+pub fn is_arg_node_kind(kind: str) -> bool {
+	return kind == "parameter_declaration" || kind == "parameter" || kind == "formal_parameter" || kind == "typed_parameter" || kind == "default_parameter" || kind == "required_parameter" || kind == "optional_parameter" || kind == "argument"
+}
+
+pub fn is_arg_list_kind(kind: str) -> bool {
+	return kind == "argument_list" || kind == "arguments" || kind == "parameter_list" || kind == "parameters" || kind == "formal_parameters"
+}
+
+fn _range_to_span(buf: buffer.Buffer, r: types.AstRange) -> buffer.Span {
+	let n = buffer.line_count(buf)
+	if n <= 0 {
+		let z = buffer.Pos { row: 0, col: 0 }
+		return buffer.Span { start: z, end: z }
+	}
+	var sr = if r.start_line > 0 { r.start_line - 1 } else { 0 }
+	var er = if r.end_line > 0 { r.end_line - 1 } else { sr }
+	if sr >= n {
+		sr = n - 1
+	}
+	if er >= n {
+		er = n - 1
+	}
+	let slen = len(buffer.line_at(buf, sr))
+	let elen = len(buffer.line_at(buf, er))
+	let sc = if r.start_col < 0 { 0 } else if r.start_col > slen { slen } else { r.start_col }
+	let ec = if r.end_col < 0 { 0 } else if r.end_col > elen { elen } else { r.end_col }
+	return buffer.normalize_span(buffer.Pos { row: sr, col: sc }, buffer.Pos { row: er, col: ec })
+}
+
+// Find the inner brace body `{ ... }` inside `outer` (for `dif` / `cif` / `dic` / `cic`).
+// Falls back to body lines after line 0 for indentation-scoped languages like Python!
+fn _inner_block_span(buf: buffer.Buffer, outer: buffer.Span) -> Option<buffer.Span> {
+	// Locate first '{' and matching '}' within outer
+	var open_pos: Option<buffer.Pos> = Option.None
+	var close_pos: Option<buffer.Pos> = Option.None
+	var depth = 0
+	var r = outer.start.row
+	while r <= outer.end.row {
+		let line = buffer.line_at(buf, r)
+		let c_start = if r == outer.start.row { outer.start.col } else { 0 }
+		let c_end = if r == outer.end.row && outer.end.col < len(line) { outer.end.col } else { len(line) }
+		var c = c_start
+		var in_dq = false
+		var in_sq = false
+		var esc = false
+		while c < c_end {
+			let b = Str.byte_at(line, c)
+			if esc {
+				esc = false
+				c += 1
+				continue
+			}
+			if b == 92 && (in_dq || in_sq) {
+				esc = true
+				c += 1
+				continue
+			}
+			if b == 34 && !in_sq {
+				in_dq = !in_dq
+			} else if b == 39 && !in_dq {
+				in_sq = !in_sq
+			} else if !in_dq && !in_sq {
+				if b == 123 {
+					if depth == 0 {
+						open_pos = Option.Some(buffer.Pos { row: r, col: c })
+					}
+					depth += 1
+				} else if b == 125 && depth > 0 {
+					depth -= 1
+					if depth == 0 {
+						close_pos = Option.Some(buffer.Pos { row: r, col: c })
+						break
+					}
+				}
+			}
+			c += 1
+		}
+		if close_pos != Option.None {
+			break
+		}
+		r += 1
+	}
+
+	match open_pos {
+		Option.Some(op) => match close_pos {
+			Option.Some(cp) => {
+				// Inner span starts right after '{' (or start of next line if '{' is at EOL)
+				let open_line = buffer.line_at(buf, op.row)
+				let after_open = op.col + 1
+				let s_pos = if op.row < cp.row && Str.trim(Str.substr(open_line, after_open, len(open_line) - after_open)) == "" {
+					buffer.Pos { row: op.row + 1, col: 0 }
+				} else {
+					buffer.Pos { row: op.row, col: after_open }
+				}
+				let close_line = buffer.line_at(buf, cp.row)
+				let e_pos = if op.row < cp.row && Str.trim(Str.substr(close_line, 0, cp.col)) == "" {
+					// Keep closing '}' on its own line cleanly
+					let prev_r = cp.row - 1
+					if prev_r >= s_pos.row {
+						buffer.Pos { row: cp.row, col: 0 }
+					} else {
+						cp
+					}
+				} else {
+					cp
+				}
+				if buffer.pos_cmp(s_pos, e_pos) <= 0 {
+					return Option.Some(buffer.Span { start: s_pos, end: e_pos })
+				}
+				return Option.Some(buffer.Span { start: buffer.Pos { row: op.row, col: after_open }, end: cp })
+			},
+			Option.None => {},
+		},
+		Option.None => {},
+	}
+
+	// Indentation-based language fallback (e.g. Python `def foo():\n    return 1`): inner body starts at line + 1
+	if outer.end.row > outer.start.row {
+		return Option.Some(buffer.Span {
+			start: buffer.Pos { row: outer.start.row + 1, col: 0 },
+			end: outer.end,
+		})
+	}
+	return Option.Some(outer)
+}
+
+// Expand an argument span for `daa` to consume an adjacent `, ` separator so deleting an argument leaves valid syntax!
+fn _expand_arg_around(buf: buffer.Buffer, sp: buffer.Span) -> buffer.Span {
+	let end_line = buffer.line_at(buf, sp.end.row)
+	let elen = len(end_line)
+	var ec = sp.end.col
+	// Check for trailing `,` (+ optional spaces)
+	var scan = ec
+	while scan < elen && (Str.byte_at(end_line, scan) == 32 || Str.byte_at(end_line, scan) == 9) {
+		scan += 1
+	}
+	if scan < elen && Str.byte_at(end_line, scan) == 44 {
+		scan += 1
+		while scan < elen && (Str.byte_at(end_line, scan) == 32 || Str.byte_at(end_line, scan) == 9) {
+			scan += 1
+		}
+		return buffer.Span {
+			start: sp.start,
+			end: buffer.Pos { row: sp.end.row, col: scan },
+		}
+	}
+	// Otherwise check for leading `, ` (last argument in list)
+	let start_line = buffer.line_at(buf, sp.start.row)
+	var sc = sp.start.col
+	var back = sc - 1
+	while back >= 0 && (Str.byte_at(start_line, back) == 32 || Str.byte_at(start_line, back) == 9) {
+		back -= 1
+	}
+	if back >= 0 && Str.byte_at(start_line, back) == 44 {
+		return buffer.Span {
+			start: buffer.Pos { row: sp.start.row, col: back },
+			end: sp.end,
+		}
+	}
+	return sp
+}
+
+// Resolve a polyglot AST text object (`daf`/`dif`/`dac`/`dic`/`daa`/`dia`) from a `dew-ts` ancestor chain (root -> leaf).
+pub fn find_ast_text_object(
+	buf: buffer.Buffer,
+	chain: [types.AstRange],
+	obj: AstObjKind,
+	around: bool,
+) -> Option<buffer.Span> {
+	let n = len(chain)
+	if n == 0 {
+		return Option.None
+	}
+	var matched_idx = -1
+	var i = n - 1
+	while i >= 0 {
+		let k = chain[i].kind
+		let hit = match obj {
+			AstObjKind.Func => is_func_node_kind(k),
+			AstObjKind.Class => is_class_node_kind(k),
+			AstObjKind.Arg => is_arg_node_kind(k) || (i > 0 && is_arg_list_kind(chain[i - 1].kind)),
+		}
+		if hit {
+			matched_idx = i
+			break
+		}
+		i -= 1
+	}
+	if matched_idx < 0 {
+		return Option.None
+	}
+	let outer = _range_to_span(buf, chain[matched_idx])
+	return match obj {
+		AstObjKind.Arg => if around { Option.Some(_expand_arg_around(buf, outer)) } else { Option.Some(outer) },
+		AstObjKind.Func => if around { Option.Some(outer) } else { _inner_block_span(buf, outer) },
+		AstObjKind.Class => if around { Option.Some(outer) } else { _inner_block_span(buf, outer) },
+	}
+}
+
+expect {
+	let b = buffer.from_text("a.c", "int add(int a, int b) {\n    return a + b;\n}\n")
+	let chain = [
+		types.AstRange { kind: "translation_unit", name: "", start_line: 1, start_col: 0, end_line: 3, end_col: 1 },
+		types.AstRange { kind: "function_definition", name: "add", start_line: 1, start_col: 0, end_line: 3, end_col: 1 },
+		types.AstRange { kind: "return_statement", name: "", start_line: 2, start_col: 4, end_line: 2, end_col: 17 },
+	]
+	let af = find_ast_text_object(b, chain, AstObjKind.Func, true)
+	let inf = find_ast_text_object(b, chain, AstObjKind.Func, false)
+	match af {
+		Option.Some(s1) => match inf {
+			Option.Some(s2) => buffer.extract_span(b, s1) == "int add(int a, int b) {\n    return a + b;\n}" && Str.contains(buffer.extract_span(b, s2), "return a + b;") && !Str.contains(buffer.extract_span(b, s2), "int add"),
+			Option.None => false,
+		},
+		Option.None => false,
+	}
+}
+
+expect {
+	// daa on first arg consumes trailing `, `, daa on last arg consumes leading `, `
+	let b = buffer.from_text("a.c", "int f(int a, int b) { return a; }\n")
+	let c1 = [
+		types.AstRange { kind: "parameter_list", name: "", start_line: 1, start_col: 5, end_line: 1, end_col: 19 },
+		types.AstRange { kind: "parameter_declaration", name: "a", start_line: 1, start_col: 6, end_line: 1, end_col: 11 },
+	]
+	let c2 = [
+		types.AstRange { kind: "parameter_list", name: "", start_line: 1, start_col: 5, end_line: 1, end_col: 19 },
+		types.AstRange { kind: "parameter_declaration", name: "b", start_line: 1, start_col: 13, end_line: 1, end_col: 18 },
+	]
+	match find_ast_text_object(b, c1, AstObjKind.Arg, true) {
+		Option.Some(s1) => match find_ast_text_object(b, c2, AstObjKind.Arg, true) {
+			Option.Some(s2) => buffer.delete_span(b, s1).0.lines[0] == "int f(int b) { return a; }" && buffer.delete_span(b, s2).0.lines[0] == "int f(int a) { return a; }",
+			Option.None => false,
+		},
+		Option.None => false,
+	}
+}

@@ -1,6 +1,8 @@
 import ast_db
 import async_jobs
 import core.ast_graph
+import core.ast_textobj
+import core.buffer
 import core.highlight
 import core.oil
 import core.types
@@ -684,5 +686,25 @@ fn test_ts_sidecar_end_to_end!() -> void {
 		let evs_p = ast_db.lookup_var_lifecycle!(tmp, vc_path, "p", 6)
 		Test.assert_eq_i64!(len(evs_p), 2, "p has param init + field_assign")
 		Test.assert_eq_str!(evs_p[1].kind, "field_assign", "p.x += 5 is field_assign")
+
+		// Verify real dew-ts AST text objects (daf & dif) on C function
+		let c_buf = buffer.from_text(c_path, sample_c)
+		let dot_chain = query_node_at!(client, c_path, sample_c, 2, 11)
+		match ast_textobj.find_ast_text_object(c_buf, dot_chain, ast_textobj.AstObjKind.Func, true) {
+			Option.Some(sp) => {
+				let txt = buffer.extract_span(c_buf, sp)
+				Test.assert_contains!(txt, "int dot(struct Vec2 a", "real dew-ts daf includes signature")
+				Test.assert_contains!(txt, "return a.x * b.x", "real dew-ts daf includes body")
+			},
+			Option.None => Test.fail!("expected real dew-ts daf span inside dot()"),
+		}
+		match ast_textobj.find_ast_text_object(c_buf, dot_chain, ast_textobj.AstObjKind.Func, false) {
+			Option.Some(sp) => {
+				let txt = buffer.extract_span(c_buf, sp)
+				Test.assert_contains!(txt, "return a.x * b.x", "real dew-ts dif includes body")
+				Test.assert_false!(Str.contains(txt, "int dot"), "real dew-ts dif excludes signature")
+			},
+			Option.None => Test.fail!("expected real dew-ts dif span inside dot()"),
+		}
 	}
 }

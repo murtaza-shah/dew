@@ -7,6 +7,8 @@ import std.Io
 import std.Map
 import std.Str
 import std.Test
+import std.Time
+import sym_locks_store
 import ts_client
 
 pub struct ApplyContext {
@@ -178,11 +180,25 @@ fn _verify_edits!(ctx: ApplyContext, ts_opt: Option<ts_client.TsClient>, edits: 
 	return Result.Ok(true)
 }
 
+fn _check_not_sym_locked!(root_dir: str, rel_path: str, symbol: str, force: bool) -> Result<bool, str> {
+	if force || symbol == "" {
+		return Result.Ok(true)
+	}
+	match sym_locks_store.check_symbol_locked!(root_dir, rel_path, symbol, Time.now_ms!()) {
+		Option.Some(lk) => {
+			let why = if lk.reason != "" { " (${lk.reason})" } else { "" }
+			return Result.Err("symbol '${lk.rel_path}::${lk.symbol}' is locked${why} — unlock with ':unlock ${lk.symbol} --for 15m' or pass --force")
+		},
+		Option.None => return Result.Ok(true),
+	}
+}
+
 // Compute a syntax-verified ApplyPlan (pure edits + summary) without mutating disk yet!
 pub fn plan_apply!(ctx: ApplyContext, ts_opt: Option<ts_client.TsClient>, cmd: apply_parse.ApplyCmd) -> Result<ApplyPlan, str> {
 	match cmd.op {
 		apply_parse.ApplyOp.Replace => {
 			let decl = resolve_decl!(ctx, ts_opt, cmd.target)?
+			let _ = _check_not_sym_locked!(ctx.root_dir, decl.path, decl.name, cmd.force)?
 			let code = _resolve_payload!(cmd.payload, ctx.in_editor)?
 			let fpath = ast_db.full_path(decl.path, ctx.root_dir)
 			let buf = _load_buffer!(ctx, fpath, false)?
@@ -198,6 +214,7 @@ pub fn plan_apply!(ctx: ApplyContext, ts_opt: Option<ts_client.TsClient>, cmd: a
 		},
 		apply_parse.ApplyOp.Delete => {
 			let decl = resolve_decl!(ctx, ts_opt, cmd.target)?
+			let _ = _check_not_sym_locked!(ctx.root_dir, decl.path, decl.name, cmd.force)?
 			let fpath = ast_db.full_path(decl.path, ctx.root_dir)
 			let buf = _load_buffer!(ctx, fpath, false)?
 			let (sp, repl) = apply_parse.plan_delete_edit(buf, decl, cmd.keep_doc)
@@ -221,6 +238,7 @@ pub fn plan_apply!(ctx: ApplyContext, ts_opt: Option<ts_client.TsClient>, cmd: a
 			if sym == "" {
 				return Result.Err("no symbol to rename (place cursor on identifier or pass <symbol> <new_name>)")
 			}
+			let _ = _check_not_sym_locked!(ctx.root_dir, cmd.target.file, sym, cmd.force)?
 			let new_name = Str.trim(cmd.payload)
 			if new_name == "" {
 				return Result.Err("missing new name for rename")
@@ -275,6 +293,7 @@ pub fn plan_apply!(ctx: ApplyContext, ts_opt: Option<ts_client.TsClient>, cmd: a
 		},
 		apply_parse.ApplyOp.Move => {
 			let decl = resolve_decl!(ctx, ts_opt, cmd.target)?
+			let _ = _check_not_sym_locked!(ctx.root_dir, decl.path, decl.name, cmd.force)?
 			let src_path = ast_db.full_path(decl.path, ctx.root_dir)
 			let dst_path = ast_db.full_path(cmd.payload, ctx.root_dir)
 			if src_path == dst_path {

@@ -1,5 +1,6 @@
 import ast_db
 import core.ast_diff
+import core.ast_graph
 import core.buffer
 import core.types
 import std.Fs
@@ -199,6 +200,85 @@ pub fn diff_to_picker(root_dir: str, items: [ast_diff.DiffItem]) -> [types.Picke
 		})
 	}
 	return out
+}
+
+// Compute impact-ranked semantic review entries (highest blast-radius [SIG] changes at the top!).
+pub fn run_review!(
+	root_dir: str,
+	ts_opt: Option<ts_client.TsClient>,
+	cmd: ast_diff.DiffCmd,
+	open_buffers: Map<str, buffer.Buffer>,
+) -> Result<([ast_diff.ReviewEntry], i64, str), str> {
+	let res = run_diff!(root_dir, ts_opt, cmd, open_buffers)?
+	let edges = ast_db.load_all_call_edges!(root_dir)
+	var imp_counts: Map<str, i64> = Map.new()
+	for it in res.items {
+		if it.name != "" {
+			match Map.get(imp_counts, it.name) {
+				Option.Some(_) => {},
+				Option.None => {
+					let hits = ast_graph.compute_impact(edges, it.name, 6)
+					imp_counts = Map.set(imp_counts, it.name, len(hits))
+				},
+			}
+		}
+	}
+	let ranked = ast_diff.rank_review_items(res.items, imp_counts)
+	return Result.Ok((ranked, res.files_checked, res.ref_label))
+}
+
+pub fn review_to_picker(root_dir: str, entries: [ast_diff.ReviewEntry]) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	for e in entries {
+		let it = e.item
+		let tag = ast_diff.diff_kind_tag(it.kind)
+		let rel = if it.new_path != "" { it.new_path } else { it.old_path }
+		let ln = if it.new_line > 0 { it.new_line } else { it.old_line }
+		let imp_s = if e.impact_count > 0 { " (impact: ${e.impact_count})" } else { "" }
+		out = push(out, types.PickerItem {
+			title: "[${tag}] ${it.name}${imp_s} — ${it.detail}",
+			subtitle: "${rel}:${ln}",
+			path: ast_db.full_path(rel, root_dir),
+			line: ln,
+			col: 0,
+		})
+	}
+	return out
+}
+
+pub fn format_review_text(entries: [ast_diff.ReviewEntry], files_checked: i64, ref_label: str) -> str {
+	if len(entries) == 0 {
+		return "dew review (${ref_label}): no semantic changes (${files_checked} file(s) inspected)"
+	}
+	var lines: [str] = ["dew review (${ref_label}): ${len(entries)} changed symbol(s) across ${files_checked} file(s), ranked by risk:"]
+	for e in entries {
+		let it = e.item
+		let tag = ast_diff.diff_kind_tag(it.kind)
+		let rel = if it.new_path != "" { it.new_path } else { it.old_path }
+		let ln = if it.new_line > 0 { it.new_line } else { it.old_line }
+		let imp_s = if e.impact_count > 0 { "  [impact: ${e.impact_count} callers]" } else { "" }
+		lines = push(lines, "  [${tag}] ${rel}:${ln}  ${it.name}${imp_s} — ${it.detail}")
+	}
+	return Str.join(lines, "\n")
+}
+
+pub fn format_review_json(entries: [ast_diff.ReviewEntry]) -> str {
+	var arr: [str] = []
+	for e in entries {
+		let it = e.item
+		arr = push(arr, Json.object([
+			Json.entry("kind", Json.encode_str(ast_diff.diff_kind_tag(it.kind))),
+			Json.entry("name", Json.encode_str(it.name)),
+			Json.entry("old_path", Json.encode_str(it.old_path)),
+			Json.entry("new_path", Json.encode_str(it.new_path)),
+			Json.entry("old_line", Json.encode_i64(it.old_line)),
+			Json.entry("new_line", Json.encode_i64(it.new_line)),
+			Json.entry("impact", Json.encode_i64(e.impact_count)),
+			Json.entry("risk_score", Json.encode_i64(e.risk_score)),
+			Json.entry("detail", Json.encode_str(it.detail)),
+		]))
+	}
+	return "[" + Str.join(arr, ",") + "]"
 }
 
 pub fn format_diff_text(res: DiffResult) -> str {

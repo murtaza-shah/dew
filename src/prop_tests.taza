@@ -1,6 +1,7 @@
 import core.apply_parse
 import core.ast_diff
 import core.ast_graph
+import core.ast_textobj
 import core.buffer
 import core.config
 import core.highlight
@@ -8,6 +9,7 @@ import core.modal
 import core.oil
 import core.render
 import core.rules_parse
+import core.sym_locks
 import core.types
 import core.var_lifecycle
 import std.Array
@@ -942,5 +944,131 @@ fn test_prop_var_lifecycle_versioning_and_scopes!() -> void {
 			}
 		}
 		true
+	})
+}
+
+// ==================== PILLAR 2: AST TEXT OBJECTS, SPLITS & REVIEW PROPERTIES ====================
+
+fn test_prop_ast_textobj_and_review_ranking!() -> void {
+	// Property: dif inner span is always strictly contained within daf outer span, preserving signature & closing brace
+	let g_fn = Prop.zip2(Prop.str_lower(2, 10), Prop.str_lower(2, 12))
+	Prop.for_all!("dif is contained within daf and preserves signature + braces", g_fn, |p| {
+		let src = "int ${p.0}(int x) {\n    return x + ${len(p.1)};\n}\n"
+		let b = buffer.from_text("t.c", src)
+		let chain = [
+			types.AstRange { kind: "translation_unit", name: "", start_line: 1, start_col: 0, end_line: 3, end_col: 1 },
+			types.AstRange { kind: "function_definition", name: p.0, start_line: 1, start_col: 0, end_line: 3, end_col: 1 },
+		]
+		match ast_textobj.find_ast_text_object(b, chain, ast_textobj.AstObjKind.Func, true) {
+			Option.Some(af) => match ast_textobj.find_ast_text_object(b, chain, ast_textobj.AstObjKind.Func, false) {
+				Option.Some(inf) => {
+					let inside = buffer.pos_cmp(af.start, inf.start) <= 0 && buffer.pos_cmp(inf.end, af.end) <= 0
+					let after_dif = buffer.to_text(buffer.delete_span(b, inf).0)
+					inside && Str.contains(after_dif, "int ${p.0}(int x) {") && Str.contains(after_dif, "}")
+				},
+				Option.None => false,
+			},
+			Option.None => false,
+		}
+	})
+
+	// Property: rank_review_items always places [SIG] ahead of [BODY], and higher impact ahead of lower impact
+	let g_imp = Prop.zip2(Prop.int_range(0, 20), Prop.int_range(0, 20))
+	Prop.for_all!("rank_review_items orders by risk_score descending", g_imp, |p| {
+		let items = [
+			ast_diff.DiffItem { kind: ast_diff.DiffKind.BodyChanged, name: "b_fn", decl_kind: "fn", old_path: "a.c", new_path: "a.c", old_line: 1, new_line: 1, detail: "body" },
+			ast_diff.DiffItem { kind: ast_diff.DiffKind.SigChanged, name: "s_fn", decl_kind: "fn", old_path: "a.c", new_path: "a.c", old_line: 5, new_line: 5, detail: "sig" },
+		]
+		var imps: Map<str, i64> = Map.new()
+		imps = Map.set(imps, "b_fn", p.0)
+		imps = Map.set(imps, "s_fn", p.1)
+		let ranked = ast_diff.rank_review_items(items, imps)
+		len(ranked) == 2 && ranked[0].risk_score >= ranked[1].risk_score
+	})
+
+	// Render verification for vertical & horizontal splits + Ctrl+W w focus swap + Ctrl+W q close
+	let ed0 = modal.make_editor(buffer.from_text("src/left.c", "int left(void) { return 1; }\n"), 100, 24)
+	let ed1 = match modal.Editor.send(ed0, modal.EditorEvent.OpenOrSwitchBuffer(buffer.from_text("src/right.c", "int right(void) { return 2; }\n"), 0, 0, "opened")) {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("open second buffer"); return },
+	}
+	let ed_vsplit = match modal.replay_keys(ed1, "\x17v") {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("Ctrl+W v failed"); return },
+	}
+	let plain_v = _frame_plain_text(render.render_editor(ed_vsplit, 100, 24, Map.new()))
+	Test.assert_contains!(plain_v, "[pane 2]", "vertical split renders secondary pane header")
+	Test.assert_contains!(plain_v, "int left(void)", "vertical split renders secondary pane content")
+	Test.assert_contains!(plain_v, "int right(void)", "vertical split renders active pane content")
+
+	let ed_swapped = match modal.replay_keys(ed_vsplit, "\x17w") {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("Ctrl+W w failed"); return },
+	}
+	Test.assert_eq_str!(ed_swapped.ctx.buf.path, "src/left.c", "Ctrl+W w swaps focus to left.c")
+
+	let ed_hsplit = match modal.replay_keys(ed_swapped, "\x17s") {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("Ctrl+W s failed"); return },
+	}
+	let plain_h = _frame_plain_text(render.render_editor(ed_hsplit, 100, 24, Map.new()))
+	Test.assert_contains!(plain_h, "[pane 2]", "horizontal split renders secondary pane divider")
+
+	let ed_closed = match modal.replay_keys(ed_hsplit, "\x17q") {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("Ctrl+W q failed"); return },
+	}
+	Test.assert_true!(ed_closed.ctx.split == Option.None, "Ctrl+W q closes split")
+}
+
+// ==================== PILLAR 3: AST SYMBOL LOCKS PROPERTIES ====================
+
+fn test_prop_sym_locks_verify_and_expiry!() -> void {
+	let g = Prop.zip2(
+		Prop.zip3(Prop.one_of_vals([true, false]), Prop.one_of_vals(["s1", "s2"]), Prop.one_of_vals(["b1", "b2"])),
+		Prop.zip2(Prop.int_range(0, 5000), Prop.int_range(0, 5000)),
+	)
+	Prop.for_all!("verify_symbol_lock respects sig_only, line-shift invariance, and --for expiry", g, |t| {
+		let a = t.0
+		let b = t.1
+		let sig_only = a.0
+		let cur_sh = a.1
+		let cur_bh = a.2
+		let until = b.0
+		let now = b.1
+		let lk = sym_locks.SymLock {
+			rel_path: "src/auth.c",
+			symbol: "verify",
+			kind: "function_definition",
+			sig_hash: "s1",
+			body_hash: "b1",
+			sig_only: sig_only,
+			unlock_until_ms: until,
+			reason: "invariant",
+			locked_at: 0,
+		}
+		let snap = ast_diff.DeclSnap {
+			path: "src/auth.c",
+			kind: "function_definition",
+			name: "verify",
+			start_line: 99,
+			end_line: 120,
+			sig_hash: cur_sh,
+			body_hash: cur_bh,
+		}
+		let st = sym_locks.verify_symbol_lock(lk, Option.Some(snap), now)
+		if until > 0 && now < until {
+			return match st {
+				sym_locks.SymVerifyState.TempUnlocked(_) => true,
+				_ => false,
+			}
+		}
+		if cur_sh != "s1" {
+			return st == sym_locks.SymVerifyState.SigTampered
+		}
+		if !sig_only && cur_bh != "b1" {
+			return st == sym_locks.SymVerifyState.BodyTampered
+		}
+		st == sym_locks.SymVerifyState.Ok
 	})
 }

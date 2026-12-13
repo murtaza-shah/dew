@@ -172,6 +172,17 @@ pub struct AstRange {
 	end_col: i64,
 }
 
+// 2-pane split view orientation & secondary tab index (active pane is always ctx.active_tab / ctx.buf).
+pub enum SplitDir {
+	Vertical,
+	Horizontal,
+}
+
+pub struct SplitPane {
+	dir: SplitDir,
+	other_tab: i64,
+}
+
 // Single autocomplete candidate (from LSP textDocument/completion or SQLite AST fallback).
 pub struct CompletionItem {
 	label: str,

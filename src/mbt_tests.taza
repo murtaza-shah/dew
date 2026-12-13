@@ -675,6 +675,14 @@ pub enum PickerModalCmd {
 	ShowVarOverlay,
 	StepVarNext,
 	StepVarPrev,
+	SplitVert,
+	SplitHoriz,
+	SplitSwap,
+	SplitClose,
+	RunReviewCmd,
+	StepReviewNext,
+	StepReviewPrev,
+	TriggerAstTextObj,
 	SimulateApplyEdit(str),
 	Undo,
 	Redo,
@@ -706,6 +714,14 @@ pub fn picker_modal_mbt_spec() -> Prop.Model<PickerModalRef, modal.Editor, Picke
 			Prop.just(PickerModalCmd.ShowVarOverlay),
 			Prop.just(PickerModalCmd.StepVarNext),
 			Prop.just(PickerModalCmd.StepVarPrev),
+			Prop.just(PickerModalCmd.SplitVert),
+			Prop.just(PickerModalCmd.SplitHoriz),
+			Prop.just(PickerModalCmd.SplitSwap),
+			Prop.just(PickerModalCmd.SplitClose),
+			Prop.just(PickerModalCmd.RunReviewCmd),
+			Prop.just(PickerModalCmd.StepReviewNext),
+			Prop.just(PickerModalCmd.StepReviewPrev),
+			Prop.just(PickerModalCmd.TriggerAstTextObj),
 			Prop.map(Prop.one_of_vals(["return a + b + 1;", "return a * b;"]), |s| PickerModalCmd.SimulateApplyEdit(s)),
 			Prop.just(PickerModalCmd.Undo),
 			Prop.just(PickerModalCmd.Redo),
@@ -837,6 +853,54 @@ pub fn picker_modal_mbt_spec() -> Prop.Model<PickerModalRef, modal.Editor, Picke
 					Result.Ok(e) => e,
 					Result.Err(_) => ed,
 				},
+				PickerModalCmd.SplitVert => match modal.replay_keys(ed, "\x1b\x17v") {
+					Result.Ok(e) => e,
+					Result.Err(_) => ed,
+				},
+				PickerModalCmd.SplitHoriz => match modal.replay_keys(ed, "\x1b\x17s") {
+					Result.Ok(e) => e,
+					Result.Err(_) => ed,
+				},
+				PickerModalCmd.SplitSwap => match modal.replay_keys(ed, "\x1b\x17w") {
+					Result.Ok(e) => e,
+					Result.Err(_) => ed,
+				},
+				PickerModalCmd.SplitClose => match modal.replay_keys(ed, "\x1b\x17q") {
+					Result.Ok(e) => e,
+					Result.Err(_) => ed,
+				},
+				PickerModalCmd.RunReviewCmd => {
+					let r_items = [
+						types.PickerItem { title: "[SIG] add (impact: 3)", subtitle: "src/math.c:2", path: "src/math.c", line: 2, col: 0 },
+						types.PickerItem { title: "[BODY] sub", subtitle: "src/math.c:3", path: "src/math.c", line: 3, col: 0 },
+					]
+					let base_ed = match modal.Editor.send(ed, modal.EditorEvent.Key(Term.KeyEvent { key: Term.Key.Esc, mods: nomod })) {
+						Result.Ok(e) => e,
+						Result.Err(_) => ed,
+					}
+					match modal.Editor.send(base_ed, modal.EditorEvent.SetReviewQueue("Review (HEAD)", r_items)) {
+						Result.Ok(e) => e,
+						Result.Err(_) => base_ed,
+					}
+				},
+				PickerModalCmd.StepReviewNext => match modal.replay_keys(ed, "\x1b]r") {
+					Result.Ok(e) => e,
+					Result.Err(_) => ed,
+				},
+				PickerModalCmd.StepReviewPrev => match modal.replay_keys(ed, "\x1b[r") {
+					Result.Ok(e) => e,
+					Result.Err(_) => ed,
+				},
+				PickerModalCmd.TriggerAstTextObj => {
+					let base_ed = match modal.Editor.send(ed, modal.EditorEvent.Key(Term.KeyEvent { key: Term.Key.Esc, mods: nomod })) {
+						Result.Ok(e) => e,
+						Result.Err(_) => ed,
+					}
+					match modal.replay_keys(base_ed, "daf") {
+						Result.Ok(e) => e,
+						Result.Err(_) => base_ed,
+					}
+				},
 				PickerModalCmd.SimulateApplyEdit(stmt) => {
 					let nb = buffer.from_text(ed.ctx.buf.path, "// doc\nint add(int a, int b) {\n    ${stmt}\n}\n")
 					match modal.Editor.send(ed, modal.EditorEvent.ApplyEdits(nb, "apply: replaced add")) {
@@ -873,7 +937,20 @@ pub fn picker_modal_mbt_spec() -> Prop.Model<PickerModalRef, modal.Editor, Picke
 					modal.ShellAction.RunSlice(_) => {},
 					_ => return Prop.Verdict.Fail("expected ShellAction.RunSlice from :slice"),
 				},
+				PickerModalCmd.TriggerAstTextObj => match ed.ctx.pending_action {
+					modal.ShellAction.ApplyAstTextObj(_) => {},
+					_ => return Prop.Verdict.Fail("expected ShellAction.ApplyAstTextObj from daf"),
+				},
 				_ => {},
+			}
+			// Split invariant: other_tab must ALWAYS be in-bounds of ctx.tabs!
+			match ed.ctx.split {
+				Option.Some(sp) => {
+					if sp.other_tab < 0 || sp.other_tab >= len(ed.ctx.tabs) {
+						return Prop.Verdict.Fail("split.other_tab ${sp.other_tab} out of bounds [0, ${len(ed.ctx.tabs)})")
+					}
+				},
+				Option.None => {},
 			}
 			// Verify wide (with split preview) and narrow rendering NEVER panic or violate frame bounds!
 			let fr_wide = render.render_editor(ed, 110, 24, Map.new())

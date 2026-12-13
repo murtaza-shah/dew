@@ -1,0 +1,371 @@
+import ast_db
+import core.apply_parse
+import core.ast_diff
+import core.oil
+import core.sym_locks
+import core.types
+import std.Fs
+import std.Os
+import std.Str
+import std.Test
+import std.Time
+import ts_client
+
+fn _locks_dir!() -> str {
+	let env_d = Str.trim(Os.env!("DEW_LOCK_DIR"))
+	if env_d != "" {
+		return oil.strip_trailing_slash(env_d)
+	}
+	let xdg = Str.trim(Os.env!("XDG_DATA_HOME"))
+	if xdg != "" {
+		return "${oil.strip_trailing_slash(xdg)}/dew/locks"
+	}
+	return match Os.home_dir!() {
+		Option.Some(h) => "${oil.strip_trailing_slash(h)}/.local/share/dew/locks",
+		Option.None => "/tmp/dew-locks",
+	}
+}
+
+pub fn lock_store_path!(root_dir: str) -> str {
+	let clean = oil.strip_trailing_slash(root_dir)
+	let key = sym_locks.repo_store_key(clean)
+	return "${_locks_dir!()}/${key}.json"
+}
+
+pub fn load_locks!(root_dir: str) -> [sym_locks.SymLock] {
+	let p = lock_store_path!(root_dir)
+	if !Fs.is_file!(p) {
+		return []
+	}
+	let raw = match Fs.read_file!(p) {
+		Result.Ok(s) => s,
+		Result.Err(_) => return [],
+	}
+	return match from_json<[sym_locks.SymLock]>(raw) {
+		Result.Ok(xs) => xs,
+		Result.Err(_) => [],
+	}
+}
+
+pub fn save_locks!(root_dir: str, items: [sym_locks.SymLock]) -> Result<bool, str> {
+	let dir = _locks_dir!()
+	if !Fs.is_dir!(dir) {
+		let _ = Fs.mkdir_all!(dir)?
+	}
+	let p = lock_store_path!(root_dir)
+	if len(items) == 0 {
+		if Fs.is_file!(p) {
+			let _ = Fs.remove!(p)
+		}
+		return Result.Ok(true)
+	}
+	let _ = Fs.write_file!(p, to_json(items))?
+	return Result.Ok(true)
+}
+
+fn _resolve_target_decl!(root_dir: str, cur_file: str, cur_line1: i64, target: apply_parse.ApplyTarget) -> Result<ast_diff.DeclSnap, str> {
+	// Cursor-default inside editor
+	if target.file == "" && target.symbol == "" {
+		if cur_file == "" {
+			return Result.Err("missing target (expected <file::symbol> or <symbol>)")
+		}
+		let enc = match ast_db.find_enclosing_decl!(root_dir, cur_file, cur_line1) {
+			Option.Some(d) => d,
+			Option.None => return Result.Err("no enclosing declaration found at ${ast_db.rel_to_root(cur_file, root_dir)}:${cur_line1}"),
+		}
+		return match ast_db.lookup_decl_snap!(root_dir, enc.path, enc.name) {
+			Option.Some(sn) => Result.Ok(sn),
+			Option.None => Result.Err("declaration '${enc.name}' not indexed in .dew/index.db"),
+		}
+	}
+	if target.file != "" {
+		return match ast_db.lookup_decl_snap!(root_dir, target.file, target.symbol) {
+			Option.Some(sn) => Result.Ok(sn),
+			Option.None => Result.Err("symbol '${target.symbol}' not found in '${target.file}'"),
+		}
+	}
+	// Prefer current file in editor, then unique workspace match
+	if cur_file != "" {
+		match ast_db.lookup_decl_snap!(root_dir, cur_file, target.symbol) {
+			Option.Some(sn) => return Result.Ok(sn),
+			Option.None => {},
+		}
+	}
+	let all_m = ast_db.find_decl_spans!(root_dir, "", target.symbol)
+	if len(all_m) == 0 {
+		return Result.Err("symbol '${target.symbol}' not found in .dew/index.db (try --reindex)")
+	}
+	if len(all_m) > 1 {
+		var cands: [str] = []
+		var k = 0
+		while k < len(all_m) && k < 5 {
+			cands = push(cands, "${all_m[k].path}::${all_m[k].name}")
+			k += 1
+		}
+		return Result.Err("ambiguous symbol '${target.symbol}'; qualify with: ${Str.join(cands, ", ")}")
+	}
+	return match ast_db.lookup_decl_snap!(root_dir, all_m[0].path, all_m[0].name) {
+		Option.Some(sn) => Result.Ok(sn),
+		Option.None => Result.Err("symbol '${target.symbol}' snapshot missing in .dew/index.db"),
+	}
+}
+
+// Seal a symbol's normalized (sig_hash, body_hash) into ~/.local/share/dew/locks/<repo>.json!
+pub fn lock_symbol!(
+	root_dir: str,
+	cur_file: str,
+	cur_line1: i64,
+	target: apply_parse.ApplyTarget,
+	sig_only: bool,
+	reason: str,
+) -> Result<sym_locks.SymLock, str> {
+	let snap = _resolve_target_decl!(root_dir, cur_file, cur_line1, target)?
+	let now = Time.now_ms!()
+	let rec = sym_locks.SymLock {
+		rel_path: snap.path,
+		symbol: snap.name,
+		kind: snap.kind,
+		sig_hash: snap.sig_hash,
+		body_hash: snap.body_hash,
+		sig_only: sig_only,
+		unlock_until_ms: 0,
+		reason: Str.trim(reason),
+		locked_at: now,
+	}
+	let existing = load_locks!(root_dir)
+	var next: [sym_locks.SymLock] = []
+	var replaced = false
+	for lk in existing {
+		if lk.rel_path == rec.rel_path && lk.symbol == rec.symbol {
+			let eff_reason = if rec.reason != "" { rec.reason } else { lk.reason }
+			next = push(next, sym_locks.SymLock { ..rec, reason: eff_reason })
+			replaced = true
+		} else {
+			next = push(next, lk)
+		}
+	}
+	if !replaced {
+		next = push(next, rec)
+	}
+	let _ = save_locks!(root_dir, next)?
+	return Result.Ok(rec)
+}
+
+// Unlock a symbol permanently (for_ms <= 0) or temporarily for `for_ms` ms (auto-relocks on expiry!).
+pub fn unlock_symbol!(
+	root_dir: str,
+	cur_file: str,
+	cur_line1: i64,
+	target: apply_parse.ApplyTarget,
+	for_ms: i64,
+) -> Result<(sym_locks.SymLock, bool), str> {
+	var rel_match = if target.file != "" { ast_db.rel_to_root(target.file, root_dir) } else { "" }
+	var sym_match = target.symbol
+	if rel_match == "" && sym_match == "" && cur_file != "" {
+		match ast_db.find_enclosing_decl!(root_dir, cur_file, cur_line1) {
+			Option.Some(d) => {
+				rel_match = d.path
+				sym_match = d.name
+			},
+			Option.None => return Result.Err("no enclosing declaration found at cursor"),
+		}
+	}
+	let existing = load_locks!(root_dir)
+	var next: [sym_locks.SymLock] = []
+	var found: Option<sym_locks.SymLock> = Option.None
+	let now = Time.now_ms!()
+	for lk in existing {
+		let matches = lk.symbol == sym_match && (rel_match == "" || lk.rel_path == rel_match)
+		if matches && found == Option.None {
+			if for_ms > 0 {
+				let upd = sym_locks.SymLock { ..lk, unlock_until_ms: now + for_ms }
+				next = push(next, upd)
+				found = Option.Some(upd)
+			} else {
+				found = Option.Some(lk)
+			}
+		} else {
+			next = push(next, lk)
+		}
+	}
+	return match found {
+		Option.Some(lk) => {
+			let _ = save_locks!(root_dir, next)?
+			Result.Ok((lk, for_ms > 0))
+		},
+		Option.None => Result.Err("no symbol lock found for '${sym_match}'"),
+	}
+}
+
+// Auto-relock any expired temporary unlock windows, re-sealing to the symbol's current AST hashes!
+pub fn relock_expired!(root_dir: str, now_ms: i64) -> [str] {
+	let existing = load_locks!(root_dir)
+	if len(existing) == 0 {
+		return []
+	}
+	var next: [sym_locks.SymLock] = []
+	var relocked: [str] = []
+	var changed = false
+	for lk in existing {
+		match sym_locks.lock_status(lk, now_ms) {
+			sym_locks.SymLockStatus.Expired => {
+				changed = true
+				relocked = push(relocked, "${lk.rel_path}::${lk.symbol}")
+				match ast_db.lookup_decl_snap!(root_dir, lk.rel_path, lk.symbol) {
+					Option.Some(cur) => {
+						next = push(next, sym_locks.SymLock {
+							..lk,
+							sig_hash: cur.sig_hash,
+							body_hash: cur.body_hash,
+							unlock_until_ms: 0,
+						})
+					},
+					Option.None => {
+						next = push(next, sym_locks.SymLock { ..lk, unlock_until_ms: 0 })
+					},
+				}
+			},
+			_ => {
+				next = push(next, lk)
+			},
+		}
+	}
+	if changed {
+		let _ = save_locks!(root_dir, next)
+	}
+	return relocked
+}
+
+pub fn verify_all!(root_dir: str, now_ms: i64) -> [sym_locks.SymVerifyReport] {
+	let relocked = relock_expired!(root_dir, now_ms)
+	let locks = load_locks!(root_dir)
+	var out: [sym_locks.SymVerifyReport] = []
+	for lk in locks {
+		let key = "${lk.rel_path}::${lk.symbol}"
+		let cur_opt = ast_db.lookup_decl_snap!(root_dir, lk.rel_path, lk.symbol)
+		let cur_ln = match cur_opt {
+			Option.Some(d) => d.start_line,
+			Option.None => 1,
+		}
+		var was_relocked = false
+		for rp in relocked {
+			if rp == key {
+				was_relocked = true
+				break
+			}
+		}
+		if was_relocked {
+			out = push(out, sym_locks.SymVerifyReport { lock: lk, state: sym_locks.SymVerifyState.Relocked, cur_line: cur_ln })
+			continue
+		}
+		let st = sym_locks.verify_symbol_lock(lk, cur_opt, now_ms)
+		out = push(out, sym_locks.SymVerifyReport { lock: lk, state: st, cur_line: cur_ln })
+	}
+	return out
+}
+
+// Check whether a specific (rel_path, symbol) is currently enforced-locked (used by `dew apply` & breadcrumb!).
+pub fn check_symbol_locked!(root_dir: str, rel_path: str, symbol: str, now_ms: i64) -> Option<sym_locks.SymLock> {
+	let _ = relock_expired!(root_dir, now_ms)
+	let rel = ast_db.rel_to_root(rel_path, root_dir)
+	for lk in load_locks!(root_dir) {
+		if sym_locks.is_enforcing(lk, now_ms) && lk.symbol == symbol && (rel == "" || lk.rel_path == rel) {
+			return Option.Some(lk)
+		}
+	}
+	return Option.None
+}
+
+pub fn locks_to_picker!(root_dir: str, now_ms: i64) -> [types.PickerItem] {
+	var out: [types.PickerItem] = []
+	for rep in verify_all!(root_dir, now_ms) {
+		let lk = rep.lock
+		let badge = match rep.state {
+			sym_locks.SymVerifyState.Ok => if lk.sig_only { "[LOCKED sig]" } else { "[LOCKED]" },
+			sym_locks.SymVerifyState.Relocked => "[RELOCKED]",
+			sym_locks.SymVerifyState.TempUnlocked(rem) => "[UNLOCKED ${sym_locks.format_duration_short(rem)}]",
+			sym_locks.SymVerifyState.SigTampered => "[SIG TAMPERED]",
+			sym_locks.SymVerifyState.BodyTampered => "[BODY TAMPERED]",
+			sym_locks.SymVerifyState.Missing => "[MISSING]",
+		}
+		let why = if lk.reason != "" { " — ${lk.reason}" } else { "" }
+		out = push(out, types.PickerItem {
+			title: "${badge} ${lk.symbol}${why}",
+			subtitle: "${lk.rel_path}:${rep.cur_line}",
+			path: ast_db.full_path(lk.rel_path, root_dir),
+			line: rep.cur_line,
+			col: 0,
+		})
+	}
+	return out
+}
+
+fn test_sym_locks_e2e!() -> void {
+	match ts_client.find_sidecar_bin!() {
+		Option.None => return,
+		Option.Some(_) => {},
+	}
+	let tmp = match Fs.temp_dir!("dew-symlock-e2e-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+	let lock_dir = "${tmp}/lock_store"
+	let repo = "${tmp}/repo"
+	let _ = Fs.mkdir_all!(lock_dir)
+	let _ = Fs.mkdir_all!(repo)
+	let _ = Os.set_env!("DEW_LOCK_DIR", lock_dir)
+
+	let client = match ts_client.start!(repo) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	defer {
+		ts_client.shutdown!(Option.Some(client))
+	}
+	if !ts_client.has_parser!(client, "c") {
+		return
+	}
+
+	let orig = "int helper(int x) {\n    return x + 1;\n}\nint verify_token(int t) {\n    return t == 42;\n}\n"
+	let _ = Fs.write_file!("${repo}/auth.c", orig)
+	let _ = ts_client.index_workspace_sync!(client, true)
+
+	// 1. Lock verify_token
+	match lock_symbol!(repo, "", 1, apply_parse.parse_target("auth.c::verify_token"), false, "security invariant") {
+		Result.Ok(lk) => Test.assert_eq_str!(lk.symbol, "verify_token", "locked verify_token"),
+		Result.Err(e) => { Test.fail!("lock_symbol failed: ${e}"); return },
+	}
+
+	// 2. Edit OTHER function (`helper`) + add lines above `verify_token` -> seal stays 100% Ok!
+	let edited_other = "// added header comment\n\nint helper(int x) {\n    return x * 99;\n}\nint verify_token(int t) {\n    return t == 42;\n}\n"
+	let _ = Fs.write_file!("${repo}/auth.c", edited_other)
+	let _ = ts_client.index_workspace_sync!(client, true)
+	let reps1 = verify_all!(repo, Time.now_ms!())
+	Test.assert_eq_i64!(len(reps1), 1, "1 lock verified")
+	Test.assert_true!(reps1[0].state == sym_locks.SymVerifyState.Ok, "editing helper + shifting lines keeps verify_token seal green")
+
+	// 3. Tamper with verify_token body -> verify_all! catches BodyTampered!
+	let tampered = "int helper(int x) {\n    return x * 99;\n}\nint verify_token(int t) {\n    return 1;\n}\n"
+	let _ = Fs.write_file!("${repo}/auth.c", tampered)
+	let _ = ts_client.index_workspace_sync!(client, true)
+	let reps2 = verify_all!(repo, Time.now_ms!())
+	Test.assert_true!(reps2[0].state == sym_locks.SymVerifyState.BodyTampered, "tampering with verify_token body triggers BodyTampered")
+
+	// 4. Re-lock with --sig-only -> body change passes, signature change trips SigTampered!
+	let _ = lock_symbol!(repo, "", 1, apply_parse.parse_target("auth.c::verify_token"), true, "freeze api")
+	let body_ok = "int helper(int x) {\n    return x;\n}\nint verify_token(int t) {\n    return t > 0;\n}\n"
+	let _ = Fs.write_file!("${repo}/auth.c", body_ok)
+	let _ = ts_client.index_workspace_sync!(client, true)
+	Test.assert_true!(verify_all!(repo, Time.now_ms!())[0].state == sym_locks.SymVerifyState.Ok, "--sig-only allows body refactor")
+
+	let sig_bad = "int helper(int x) {\n    return x;\n}\nlong verify_token(int t, int extra) {\n    return t > 0;\n}\n"
+	let _ = Fs.write_file!("${repo}/auth.c", sig_bad)
+	let _ = ts_client.index_workspace_sync!(client, true)
+	Test.assert_true!(verify_all!(repo, Time.now_ms!())[0].state == sym_locks.SymVerifyState.SigTampered, "--sig-only catches signature change")
+}

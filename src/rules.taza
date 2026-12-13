@@ -3,12 +3,15 @@ import async_jobs
 import core.ast_diff
 import core.oil
 import core.rules_parse
+import core.sym_locks
 import core.types
 import std.Db
 import std.Fs
 import std.Map
 import std.Str
 import std.Test
+import std.Time
+import sym_locks_store
 import ts_client
 
 extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
@@ -166,18 +169,64 @@ fn _default_msg(rule: rules_parse.ArchRule, fallback: str) -> str {
 // If only_rel_path != "", filters violations to that relative file path.
 pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], str> {
 	let rules = load_rules!(root_dir)?
-	if len(rules) == 0 {
+	let sym_reps = sym_locks_store.verify_all!(root_dir, Time.now_ms!())
+	if len(rules) == 0 && len(sym_reps) == 0 {
 		return Result.Ok([])
+	}
+	var out: [RuleViolation] = []
+
+	// Always verify out-of-repo AST symbol locks (even if dew.toml has 0 [[rule]] blocks!)
+	for rep in sym_reps {
+		let lk = rep.lock
+		if only_rel_path != "" && lk.rel_path != only_rel_path {
+			continue
+		}
+		let why = if lk.reason != "" { " (${lk.reason})" } else { "" }
+		match rep.state {
+			sym_locks.SymVerifyState.SigTampered => {
+				out = push(out, RuleViolation {
+					rule_name: "sym-lock",
+					path: lk.rel_path,
+					line: rep.cur_line,
+					col: 0,
+					severity: 1,
+					message: "[sym-lock] LOCK TAMPERED: signature of '${lk.symbol}' changed${why}",
+				})
+			},
+			sym_locks.SymVerifyState.BodyTampered => {
+				out = push(out, RuleViolation {
+					rule_name: "sym-lock",
+					path: lk.rel_path,
+					line: rep.cur_line,
+					col: 0,
+					severity: 1,
+					message: "[sym-lock] LOCK TAMPERED: body of '${lk.symbol}' changed${why}",
+				})
+			},
+			sym_locks.SymVerifyState.Missing => {
+				out = push(out, RuleViolation {
+					rule_name: "sym-lock",
+					path: lk.rel_path,
+					line: 1,
+					col: 0,
+					severity: 1,
+					message: "[sym-lock] LOCKED SYMBOL DELETED: '${lk.symbol}' missing from ${lk.rel_path}${why}",
+				})
+			},
+			_ => {},
+		}
+	}
+
+	if len(rules) == 0 {
+		return Result.Ok(out)
 	}
 	let db_path = ast_db.index_db_path(root_dir)
 	if !Fs.is_file!(db_path) {
-		return Result.Ok([])
+		return Result.Ok(out)
 	}
 	let db = Db.open!(db_path)?
 	// Enforce engine-level read-only safety for Tier 2 SQL rules!
 	let _ = Db.exec!(db, "PRAGMA query_only = ON")
-
-	var out: [RuleViolation] = []
 
 	for rule in rules {
 		// Tier 1a: forbid_import

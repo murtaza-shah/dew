@@ -1,4 +1,5 @@
 import core.apply_parse
+import core.ast_diff
 import core.ast_graph
 import core.oil
 import core.types
@@ -518,6 +519,56 @@ pub fn load_all_call_edges!(root_dir: str) -> [ast_graph.CallEdgeRef] {
 		})
 	}
 	return out
+}
+
+// Look up a declaration's semantic snapshot (sig_hash, body_hash, line span) by (rel_path, symbol).
+pub fn lookup_decl_snap!(root_dir: str, rel_filter: str, symbol: str) -> Option<ast_diff.DeclSnap> {
+	if symbol == "" {
+		return Option.None
+	}
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return Option.None,
+	}
+	if rel_filter != "" {
+		let rel = rel_to_root(rel_filter, root_dir)
+		let stmt = taza_db_prepare!(
+			db,
+			"SELECT f.path, n.kind, n.name, n.start_line, n.end_line, n.sig_hash, n.body_hash FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name = ?1 AND (f.path = ?2 OR f.path LIKE ?3) AND n.kind NOT LIKE '%parameter%' ORDER BY CASE WHEN n.kind LIKE '%function%' OR n.kind LIKE '%method%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%class%' OR n.kind LIKE '%enum%' THEN 0 ELSE 1 END, n.start_line LIMIT 1"
+		)
+		taza_db_bind_str!(stmt, 1, symbol)
+		taza_db_bind_str!(stmt, 2, rel)
+		taza_db_bind_str!(stmt, 3, "%/${rel}")
+		if taza_db_step!(stmt) == 1 {
+			return Option.Some(ast_diff.DeclSnap {
+				path: taza_db_col_str(stmt, 0),
+				kind: taza_db_col_str(stmt, 1),
+				name: taza_db_col_str(stmt, 2),
+				start_line: taza_db_col_i64(stmt, 3),
+				end_line: taza_db_col_i64(stmt, 4),
+				sig_hash: taza_db_col_str(stmt, 5),
+				body_hash: taza_db_col_str(stmt, 6),
+			})
+		}
+		return Option.None
+	}
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT f.path, n.kind, n.name, n.start_line, n.end_line, n.sig_hash, n.body_hash FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name = ?1 AND n.kind NOT LIKE '%parameter%' ORDER BY CASE WHEN n.kind LIKE '%function%' OR n.kind LIKE '%method%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%class%' OR n.kind LIKE '%enum%' THEN 0 ELSE 1 END, f.path, n.start_line LIMIT 1"
+	)
+	taza_db_bind_str!(stmt, 1, symbol)
+	if taza_db_step!(stmt) == 1 {
+		return Option.Some(ast_diff.DeclSnap {
+			path: taza_db_col_str(stmt, 0),
+			kind: taza_db_col_str(stmt, 1),
+			name: taza_db_col_str(stmt, 2),
+			start_line: taza_db_col_i64(stmt, 3),
+			end_line: taza_db_col_i64(stmt, 4),
+			sig_hash: taza_db_col_str(stmt, 5),
+			body_hash: taza_db_col_str(stmt, 6),
+		})
+	}
+	return Option.None
 }
 
 // Find all declaration spans matching `symbol` (optionally scoped to `rel_filter`).
