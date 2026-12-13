@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.16)'
+        description: 'Release tag (e.g. v0.0.17)'
         required: true
-        default: 'v0.0.16'
+        default: 'v0.0.17'
 
 permissions: {}
 
@@ -137,7 +137,7 @@ jobs:
           cat > /tmp/release_notes.md <<EOF
           ## dew ${RELEASE_TAG}
 
-          A fast, crisp modal terminal text editor written in Taza (${TAZA_RELEASE}) with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), oil.nvim-style directory editing (\`dew <dir>\` / \`-\`), window splits (\`Ctrl+W v/s/w/q\`), \`which-key\` pending popups, \`flash.nvim\` viewport jumps (\`gs\` / \`<Space>j\` / \`Ctrl+S\` in \`/\`), live \`/\` incsearch preview, \`Comment.nvim\` (\`gcc\`/\`gc\`), \`gitsigns\` hunk gutter (\`]c\`/\`[c\`, \`<Space>hp\`/\`<Space>hr\`), sticky AST context headers, async fuzzy finder & grep with live context previews & \`Tab\` truncation cycling, native \`.taza/taza.db\` intelligence, multi-language LSP (auto-discovering Neovim Mason servers), and a zero-dependency Tree-sitter sidecar (\`dew-ts\`) powering \`.dew/index.db\` SQLite ASTs, AST text objects (\`daf\`/\`dif\`/\`dac\`/\`daa\`), impact-ranked \`:review\` (\`]r\`/\`[r\`), AST symbol locks (\`dew lock\`/\`:lock\`), \`dew check\`, \`dew query\`, syntax-verified \`dew apply\`, semantic \`dew diff\`, surgical \`dew slice\`, and polyglot \`gv\` variable lifecycles.
+          A fast, crisp modal terminal text editor written in Taza (${TAZA_RELEASE}) with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), oil.nvim-style directory editing (\`dew <dir>\` / \`-\`), window splits (\`Ctrl+W v/s/w/q\`), \`which-key\` pending popups, \`flash.nvim\` viewport jumps (\`gs\` / \`<Space>j\` / \`Ctrl+S\` in \`/\`), live \`/\` incsearch preview, \`Comment.nvim\` (\`gcc\`/\`gc\`), \`gitsigns\` hunk gutter (\`]c\`/\`[c\`, \`<Space>hp\`/\`<Space>hr\`), sticky AST context headers, async fuzzy finder & grep with live context previews & \`Tab\` truncation cycling, native \`.taza/taza.db\` intelligence, multi-language LSP (auto-discovering Neovim Mason servers), and a zero-dependency Tree-sitter sidecar (\`dew-ts\`) powering \`.dew/index.db\` SQLite ASTs, AST text objects (\`daf\`/\`dif\`/\`dac\`/\`daa\`), impact-ranked \`:review\` (\`]r\`/\`[r\`), AST symbol locks (\`dew lock\`/\`:lock\`), \`dew check\`, \`dew example\`, \`dew query\`, syntax-verified \`dew apply\`, semantic \`dew diff\`, surgical \`dew slice\`, and polyglot \`gv\` variable lifecycles.
 
           ### Install \`dew\` + \`dew-ts\` (macOS Apple Silicon)
 

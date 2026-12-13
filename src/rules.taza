@@ -719,3 +719,40 @@ fn test_dew_rules_v2_cycles_unused_dupes!() -> void {
 		Result.Err(e) => Test.fail!("v2 run_rules! failed: ${e}"),
 	}
 }
+
+fn test_example_dew_toml_runs_cleanly!() -> void {
+	match ts_client.find_sidecar_bin!() {
+		Option.None => return,
+		Option.Some(_) => {},
+	}
+	let tmp = match Fs.temp_dir!("dew-example-toml-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+	let client = match ts_client.start!(tmp) {
+		Option.Some(c) => c,
+		Option.None => return,
+	}
+	defer {
+		ts_client.shutdown!(Option.Some(client))
+	}
+	if !ts_client.has_parser!(client, "c") {
+		return
+	}
+
+	let _ = Fs.mkdir_all!("${tmp}/src/core")
+	let _ = Fs.write_file!("${tmp}/dew.toml", rules_parse.example_dew_toml())
+	let _ = Fs.write_file!("${tmp}/src/core/sample.c", "/* sample doc */\nint add(int a, int b) {\n    return a + b;\n}\nint main(void) {\n    return add(1, 2);\n}\n")
+	let _ = ts_client.index_workspace_sync!(client, true)
+
+	match run_rules!(tmp, "") {
+		Result.Ok(_) => {},
+		Result.Err(e) => Test.fail!("example_dew_toml failed to execute cleanly against .dew/index.db: ${e}"),
+	}
+}

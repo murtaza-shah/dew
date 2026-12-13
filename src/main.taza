@@ -11,6 +11,7 @@ import core.highlight
 import core.modal
 import core.oil
 import core.render
+import core.rules_parse
 import core.sym_locks
 import core.tape
 import core.types
@@ -1138,7 +1139,7 @@ fn _run_dew_check_cli!(args: [str]) -> Result<i64, str> {
 	}
 	let has_locks = len(sym_locks_store.load_locks!(root_dir)) > 0
 	if !rules.has_dew_toml!(root_dir) && !has_locks {
-		return Result.Err("no dew.toml or symbol locks found in ${root_dir}")
+		return Result.Err("no dew.toml or symbol locks found in ${root_dir} (run 'dew example' to generate example.dew.toml)")
 	}
 	let loaded_rules = rules.load_rules!(root_dir)?
 
@@ -1456,6 +1457,53 @@ fn _run_dew_lock_cli!(args: [str]) -> Result<i64, str> {
 	return Result.Ok(0)
 }
 
+fn _run_dew_example_cli!(args: [str]) -> Result<i64, str> {
+	var target = ""
+	var force = false
+	var to_stdout = false
+	var i = 2
+	while i < len(args) {
+		let a = args[i]
+		if a == "-h" || a == "--help" {
+			Io.println!("Usage: dew example [path] [--force] [--stdout]\n\nGenerates an example.dew.toml showcasing all dew.toml [[rule]] keywords,\nglob/string/comment syntax, Tier 1 declarative checks, and Tier 2 SQL rules.\n\nOptions:\n  [path]          Output file or directory (default: example.dew.toml)\n  -f, --force     Overwrite output file if it already exists\n  --stdout        Print template to stdout instead of writing a file\n  -h, --help      Show this help message")
+			return Result.Ok(0)
+		} else if a == "-f" || a == "--force" {
+			force = true
+		} else if a == "--stdout" {
+			to_stdout = true
+		} else if Str.starts_with(a, "-") {
+			return Result.Err("unknown option '${a}' (try 'dew example --help')")
+		} else if target == "" {
+			target = a
+		} else {
+			return Result.Err("unexpected argument '${a}' (try 'dew example --help')")
+		}
+		i += 1
+	}
+
+	let content = rules_parse.example_dew_toml()
+	if to_stdout {
+		Io.print!(content)
+		return Result.Ok(0)
+	}
+
+	let out_path = if target == "" {
+		"example.dew.toml"
+	} else if Fs.is_dir!(target) {
+		let clean = oil.strip_trailing_slash(target)
+		if clean == "" || clean == "/" { "/example.dew.toml" } else { "${clean}/example.dew.toml" }
+	} else {
+		target
+	}
+
+	if Fs.exists!(out_path) && !force {
+		return Result.Err("${out_path} already exists (pass --force to overwrite)")
+	}
+	let _ = Fs.write_file!(out_path, content)?
+	Io.println!("dew example: wrote ${out_path} (copy or rename to dew.toml, then run 'dew check')")
+	return Result.Ok(0)
+}
+
 fn run!() -> Result<i64, str> {
 	let raw_args = Os.args!()
 	if len(raw_args) >= 2 && raw_args[1] == "check" && !Fs.is_file!("check") {
@@ -1479,9 +1527,12 @@ fn run!() -> Result<i64, str> {
 	if len(raw_args) >= 2 && (raw_args[1] == "lock" || raw_args[1] == "unlock" || raw_args[1] == "locks") && !Fs.is_file!(raw_args[1]) {
 		return _run_dew_lock_cli!(raw_args)
 	}
+	if len(raw_args) >= 2 && raw_args[1] == "example" && !Fs.is_file!("example") {
+		return _run_dew_example_cli!(raw_args)
+	}
 
-	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, query, apply, diff, review, slice, lock)")
-		|> Cli.version("0.0.16")
+	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, query, apply, diff, review, slice, lock, example)")
+		|> Cli.version("0.0.17")
 		|> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
 		|> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")
 		|> Cli.flag("delete", "d", "Delete this directory's persistent session & replay tape (combine with -a for all)")
@@ -1498,7 +1549,7 @@ fn run!() -> Result<i64, str> {
 		return Result.Ok(0)
 	}
 	if parsed.version_requested {
-		Io.println!("dew 0.0.16")
+		Io.println!("dew 0.0.17")
 		return Result.Ok(0)
 	}
 
