@@ -399,8 +399,22 @@ pub fn lookup_hover!(root_dir: str, symbol: str) -> Option<taza_db.HoverInfo> {
 	return Option.None
 }
 
-// Callers & callees from ts_edges (polyglot parity with .taza/taza.db `gr`!), falling back to AST refs if no edges.
+// Is `kind` a real callable/type/module declaration (excluding local variables, parameters, and struct fields)?
+pub fn is_symbol_decl_kind(kind: str) -> bool {
+	if Str.contains(kind, "parameter") || Str.contains(kind, "field") {
+		return false
+	}
+	return Str.contains(kind, "function") || Str.contains(kind, "method") || Str.contains(kind, "constructor") || Str.contains(kind, "class") || Str.contains(kind, "struct") || Str.contains(kind, "enum") || Str.contains(kind, "interface") || Str.contains(kind, "trait") || Str.contains(kind, "impl") || kind == "list_lit" || kind == "type_spec" || kind == "type_definition" || kind == "type_item" || kind == "type_alias_declaration" || kind == "const_item" || kind == "static_item" || kind == "mod_item"
+}
+
+// Callers & callees from ts_edges (polyglot parity with .taza/taza.db `gr`!).
+// Callees are deduplicated and strictly resolved to workspace callable/type declarations so
+// external/stdlib calls never flood the picker with lines from the current method's own body.
 pub fn lookup_callers_and_callees!(root_dir: str, symbol: str) -> [types.PickerItem] {
+	return lookup_callers_and_callees_for_file!(root_dir, "", symbol)
+}
+
+pub fn lookup_callers_and_callees_for_file!(root_dir: str, cur_file: str, symbol: str) -> [types.PickerItem] {
 	var out: [types.PickerItem] = []
 	if symbol == "" {
 		return out
@@ -433,31 +447,52 @@ pub fn lookup_callers_and_callees!(root_dir: str, symbol: str) -> [types.PickerI
 		}
 	}
 
-	// 2. Callees (what `symbol` calls — jumping to callee's def if indexed, else the call site!)
-	{
-		let s2 = taza_db_prepare!(
+	// Scope callee edges to `cur_file` only when `symbol` itself is declared in `cur_file`
+	// (avoids mixing callees from unrelated same-named methods like `render`/`init` in other files).
+	var scope_rel = ""
+	if cur_file != "" {
+		let cur_rel = rel_to_root(cur_file, root_dir)
+		let chk = taza_db_prepare!(
 			db,
-			"SELECT DISTINCT e.dst_name, e.dst_raw, f.path, e.line, e.col, COALESCE((SELECT df.path FROM ts_nodes dn JOIN ts_files df ON df.id = dn.file_id WHERE dn.is_decl = 1 AND dn.name = e.dst_name ORDER BY CASE WHEN dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' THEN 0 ELSE 1 END, dn.id ASC LIMIT 1), ''), COALESCE((SELECT dn.start_line FROM ts_nodes dn WHERE dn.is_decl = 1 AND dn.name = e.dst_name ORDER BY CASE WHEN dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' THEN 0 ELSE 1 END, dn.id ASC LIMIT 1), 0) FROM ts_edges e JOIN ts_files f ON f.id = e.file_id WHERE e.kind = 'calls' AND e.src_name = ?1 ORDER BY e.line, e.dst_name LIMIT 80"
+			"SELECT 1 FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.is_decl = 1 AND n.name = ?2 AND n.kind NOT LIKE '%parameter%' AND n.kind NOT LIKE '%field%' AND (n.kind LIKE '%function%' OR n.kind LIKE '%method%' OR n.kind LIKE '%constructor%' OR n.kind LIKE '%class%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%enum%' OR n.kind LIKE '%interface%' OR n.kind LIKE '%trait%' OR n.kind LIKE '%impl%' OR n.kind = 'list_lit') LIMIT 1"
 		)
+		taza_db_bind_str!(chk, 1, cur_rel)
+		taza_db_bind_str!(chk, 2, symbol)
+		if taza_db_step!(chk) == 1 {
+			scope_rel = cur_rel
+		}
+	}
+
+	// 2. Callees (workspace-defined symbols called by `symbol`, deduplicated & pointing to their definition!)
+	{
+		let kind_filt = "dn.is_decl = 1 AND dn.name = c.dst_name AND dn.kind NOT LIKE '%parameter%' AND dn.kind NOT LIKE '%field%' AND (dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' OR dn.kind LIKE '%constructor%' OR dn.kind LIKE '%class%' OR dn.kind LIKE '%struct%' OR dn.kind LIKE '%enum%' OR dn.kind LIKE '%interface%' OR dn.kind LIKE '%trait%' OR dn.kind LIKE '%impl%' OR dn.kind = 'list_lit' OR dn.kind = 'type_spec' OR dn.kind = 'type_definition' OR dn.kind = 'type_item' OR dn.kind = 'type_alias_declaration')"
+		let kind_ord = "ORDER BY CASE WHEN dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' OR dn.kind LIKE '%constructor%' OR dn.kind = 'list_lit' THEN 0 WHEN dn.kind LIKE '%class%' OR dn.kind LIKE '%struct%' OR dn.kind LIKE '%enum%' OR dn.kind LIKE '%interface%' OR dn.kind LIKE '%trait%' THEN 1 ELSE 2 END, dn.id ASC LIMIT 1"
+		let def_expr = "COALESCE((SELECT dn.id FROM ts_nodes dn WHERE ${kind_filt} AND dn.file_id = c.src_file_id ${kind_ord}), (SELECT dn.id FROM ts_nodes dn WHERE ${kind_filt} ${kind_ord}))"
+		let calls_cte = if scope_rel != "" {
+			"SELECT e.dst_name, MIN(e.dst_raw) AS dst_raw, COUNT(*) AS cnt, MIN(e.line) AS first_line, MIN(e.file_id) AS src_file_id FROM ts_edges e JOIN ts_files f ON f.id = e.file_id WHERE e.kind = 'calls' AND e.src_name = ?1 AND f.path = ?2 GROUP BY e.dst_name"
+		} else {
+			"SELECT e.dst_name, MIN(e.dst_raw) AS dst_raw, COUNT(*) AS cnt, MIN(e.line) AS first_line, MIN(e.file_id) AS src_file_id FROM ts_edges e WHERE e.kind = 'calls' AND e.src_name = ?1 GROUP BY e.dst_name"
+		}
+		let sql_callees = "WITH callee_calls AS (${calls_cte}), resolved AS (SELECT c.dst_name, c.dst_raw, c.cnt, c.first_line, ${def_expr} AS def_id FROM callee_calls c) SELECT r.dst_name, r.dst_raw, r.cnt, df.path, dn.start_line FROM resolved r JOIN ts_nodes dn ON dn.id = r.def_id JOIN ts_files df ON df.id = dn.file_id ORDER BY r.first_line, r.dst_name LIMIT 80"
+		let s2 = taza_db_prepare!(db, sql_callees)
 		taza_db_bind_str!(s2, 1, symbol)
+		if scope_rel != "" {
+			taza_db_bind_str!(s2, 2, scope_rel)
+		}
 		while taza_db_step!(s2) == 1 {
 			let callee = taza_db_col_str(s2, 0)
 			let raw = taza_db_col_str(s2, 1)
-			let call_rel = taza_db_col_str(s2, 2)
-			let call_ln = taza_db_col_i64(s2, 3)
-			let call_col = taza_db_col_i64(s2, 4)
-			let def_rel = taza_db_col_str(s2, 5)
-			let def_ln = taza_db_col_i64(s2, 6)
-			let jump_rel = if def_rel != "" && def_ln > 0 { def_rel } else { call_rel }
-			let jump_ln = if def_rel != "" && def_ln > 0 { def_ln } else { call_ln }
-			let jump_col = if def_rel != "" && def_ln > 0 { 0 } else { call_col }
+			let cnt = taza_db_col_i64(s2, 2)
+			let def_rel = taza_db_col_str(s2, 3)
+			let def_ln = taza_db_col_i64(s2, 4)
 			let disp = if raw != "" && raw != callee { raw } else { callee }
+			let cnt_s = if cnt > 1 { " (×${cnt})" } else { "" }
 			out = push(out, types.PickerItem {
-				title: "→ callee: ${disp}",
-				subtitle: "${jump_rel}:${jump_ln}",
-				path: full_path(jump_rel, root_dir),
-				line: jump_ln,
-				col: jump_col,
+				title: "→ callee: ${disp}${cnt_s}",
+				subtitle: "${def_rel}:${def_ln}",
+				path: full_path(def_rel, root_dir),
+				line: def_ln,
+				col: 0,
 			})
 		}
 	}
@@ -621,6 +656,18 @@ pub fn find_decl_spans!(root_dir: str, rel_filter: str, symbol: str) -> [apply_p
 			end_col: taza_db_col_i64(stmt, 6),
 			doc_start_line: taza_db_col_i64(stmt, 7),
 		})
+	}
+	return out
+}
+
+// Find callable/type declaration spans matching `symbol` (excludes local variable, parameter, and field declarations).
+pub fn find_symbol_decl_spans!(root_dir: str, rel_filter: str, symbol: str) -> [apply_parse.DeclSpan] {
+	let all = find_decl_spans!(root_dir, rel_filter, symbol)
+	var out: [apply_parse.DeclSpan] = []
+	for d in all {
+		if is_symbol_decl_kind(d.kind) {
+			out = push(out, d)
+		}
 	}
 	return out
 }
@@ -1059,4 +1106,70 @@ fn test_ast_db_roundtrip!() -> void {
 	let sticky = lookup_sticky_context!(tmp, "src/math.c", 4, ["", "", "int compute_sum() {", "  int a = 1;", "  return a;", "}"])
 	Test.assert_eq_i64!(len(sticky), 1, "expected 1 sticky context line when scrolled inside compute_sum")
 	Test.assert_eq_i64!(sticky[0].line1, 3, "sticky line number is 3")
+}
+
+fn test_callees_dedup_and_no_body_leak!() -> void {
+	let tmp = match Fs.temp_dir!("dew-callees-fix-") {
+		Result.Ok(d) => d,
+		Result.Err(e) => {
+			Test.fail!("temp_dir failed: ${e}")
+			return
+		},
+	}
+	defer {
+		let _ = Fs.remove_all!(tmp)
+	}
+
+	// Simulate a function `process` calling:
+	//  - workspace helper `helper` TWICE (lines 12 and 14) -> should produce ONE callee pointing to helper's def (line 2) with (×2)
+	//  - external `printf` TWICE (lines 13 and 15) -> must NOT appear pointing to lines 13/15 in `process`'s body!
+	//  - external `log` (line 16) while a local variable `declaration` named `log` exists on line 11 -> must NOT match the local variable!
+	let nodes = [
+		ast_graph.AstNode {
+			local_id: 1, parent_id: 0, kind: "function_definition", name: "helper",
+			start_line: 2, start_col: 0, end_line: 4, end_col: 1,
+			is_decl: 1, is_ref: 0, sig_hash: "s1", body_hash: "b1", doc: "", doc_start_line: 0,
+		},
+		ast_graph.AstNode {
+			local_id: 2, parent_id: 0, kind: "function_definition", name: "process",
+			start_line: 10, start_col: 0, end_line: 18, end_col: 1,
+			is_decl: 1, is_ref: 0, sig_hash: "s2", body_hash: "b2", doc: "", doc_start_line: 0,
+		},
+		ast_graph.AstNode {
+			local_id: 3, parent_id: 2, kind: "declaration", name: "log",
+			start_line: 11, start_col: 4, end_line: 11, end_col: 14,
+			is_decl: 1, is_ref: 0, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0,
+		},
+		ast_graph.AstNode {
+			local_id: 4, parent_id: 2, kind: "call_expression", name: "helper",
+			start_line: 12, start_col: 4, end_line: 12, end_col: 12,
+			is_decl: 0, is_ref: 1, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0,
+		},
+		ast_graph.AstNode {
+			local_id: 5, parent_id: 2, kind: "call_expression", name: "printf",
+			start_line: 13, start_col: 4, end_line: 13, end_col: 16,
+			is_decl: 0, is_ref: 1, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0,
+		},
+		ast_graph.AstNode {
+			local_id: 6, parent_id: 2, kind: "call_expression", name: "helper",
+			start_line: 14, start_col: 4, end_line: 14, end_col: 12,
+			is_decl: 0, is_ref: 1, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0,
+		},
+		ast_graph.AstNode {
+			local_id: 7, parent_id: 2, kind: "call_expression", name: "printf",
+			start_line: 15, start_col: 4, end_line: 15, end_col: 16,
+			is_decl: 0, is_ref: 1, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0,
+		},
+		ast_graph.AstNode {
+			local_id: 8, parent_id: 2, kind: "call_expression", name: "console.log",
+			start_line: 16, start_col: 4, end_line: 16, end_col: 18,
+			is_decl: 0, is_ref: 1, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0,
+		},
+	]
+	let _ = upsert_file_ast!(tmp, "src/app.c", "c", 1000, 200, false, nodes)
+
+	let cc = lookup_callers_and_callees_for_file!(tmp, "${tmp}/src/app.c", "process")
+	Test.assert_eq_i64!(len(cc), 1, "expected only 1 deduplicated workspace callee (no external/local-var body leaks)")
+	Test.assert_eq_str!(cc[0].title, "→ callee: helper (×2)", "helper deduplicated with call count")
+	Test.assert_eq_i64!(cc[0].line, 2, "callee jumps to helper definition line 2, not call site in process body")
 }

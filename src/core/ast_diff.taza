@@ -352,8 +352,8 @@ pub fn compute_semantic_diff(before: [DeclSnap], after: [DeclSnap], sig_only: bo
 // ==================== SURGICAL CALLEE SLICE BFS ====================
 
 // Cycle-safe forward BFS from `root_sym` following callees (`caller -> callee`) up to `max_depth`.
-// Always includes `(root_sym, 0)` first, emits each reachable symbol at most once, and terminates on cycles.
-pub fn compute_slice_order(edges: [ast_graph.CallEdgeRef], root_sym: str, max_depth: i64) -> [(str, i64)] {
+// Returns `(symbol, depth, called_by)` tuples (`called_by == ""` for the root at depth 0).
+pub fn compute_slice_tree(edges: [ast_graph.CallEdgeRef], root_sym: str, max_depth: i64) -> [(str, i64, str)] {
 	if root_sym == "" {
 		return []
 	}
@@ -373,7 +373,7 @@ pub fn compute_slice_order(edges: [ast_graph.CallEdgeRef], root_sym: str, max_de
 
 	var visited: Set<str> = Set.new()
 	visited = Set.add(visited, root_sym)
-	var out: [(str, i64)] = [(root_sym, 0)]
+	var out: [(str, i64, str)] = [(root_sym, 0, "")]
 	var head = 0
 	while head < len(out) {
 		let cur = out[head]
@@ -388,9 +388,19 @@ pub fn compute_slice_order(edges: [ast_graph.CallEdgeRef], root_sym: str, max_de
 		for c in callees {
 			if !Set.has(visited, c) {
 				visited = Set.add(visited, c)
-				out = push(out, (c, cur.1 + 1))
+				out = push(out, (c, cur.1 + 1, cur.0))
 			}
 		}
+	}
+	return out
+}
+
+// Cycle-safe forward BFS from `root_sym` following callees (`caller -> callee`) up to `max_depth`.
+// Always includes `(root_sym, 0)` first, emits each reachable symbol at most once, and terminates on cycles.
+pub fn compute_slice_order(edges: [ast_graph.CallEdgeRef], root_sym: str, max_depth: i64) -> [(str, i64)] {
+	var out: [(str, i64)] = []
+	for t in compute_slice_tree(edges, root_sym, max_depth) {
+		out = push(out, (t.0, t.1))
 	}
 	return out
 }

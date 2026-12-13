@@ -779,15 +779,26 @@ pub fn render_editor_with_highlights(
 			},
 			_ => false,
 		}
-		let has_bg = is_vline_sel || preview_changed || has_var_hl || is_cur
+		let is_slice_buf = Str.starts_with(disp_buf.path, "[slice] ")
+		let is_slice_banner = is_slice_buf && Str.starts_with(line, "━━━ ")
+		let is_slice_box = is_slice_buf && (Str.starts_with(line, "╔") || Str.starts_with(line, "║") || Str.starts_with(line, "╚"))
+		let is_slice_tree_hdr = is_slice_buf && line == "CALL TREE"
+		let is_slice_tree_root = is_slice_buf && Str.starts_with(line, "  ● [")
+		let is_slice_tree_row = is_slice_buf && (Str.contains(line, "├─ [") || Str.contains(line, "└─ [") || Str.starts_with(line, "  · ["))
+		let is_slice_nav = is_slice_buf && Str.starts_with(line, "Nav: ")
+		let has_bg = is_vline_sel || preview_changed || has_var_hl || is_cur || is_slice_banner || is_slice_box
 		let bg_col = if is_vline_sel {
 			Term.Color.Ansi256(60)
 		} else if preview_changed {
 			st_preview_bg
 		} else if has_var_hl {
 			st_var_bg
-		} else {
+		} else if is_cur {
 			st_cur_line_bg
+		} else if is_slice_banner {
+			Term.Color.Ansi256(237)
+		} else {
+			Term.Color.Ansi256(235)
 		}
 		if has_bg {
 			ops = push(ops, Term.op_fill(gutter_w, screen_r, content_w, 1, " ", Term.style() |> Term.bg(bg_col)))
@@ -867,7 +878,7 @@ pub fn render_editor_with_highlights(
 			ops = push(ops, Term.op_text(3, screen_r, num_str, gstyle))
 		}
 
-		// Syntax-highlighted line spans (or styled directory entries in oil mode!)
+		// Syntax-highlighted line spans (or styled directory entries in oil mode / slice cards!)
 		var spans: [Term.Span] = if disp_buf.is_dir {
 			let entry_style = if oil_is_new {
 				if has_bg { Term.style() |> Term.fg(Term.Color.Green) |> Term.bold |> Term.bg(bg_col) } else { Term.style() |> Term.fg(Term.Color.Green) |> Term.bold }
@@ -877,6 +888,30 @@ pub fn render_editor_with_highlights(
 				if has_bg { Term.style() |> Term.bg(bg_col) } else { st_plain }
 			}
 			if line == "" { [] } else { [Term.span(line, entry_style)] }
+		} else if is_slice_banner || is_slice_box || is_slice_tree_hdr || is_slice_tree_root || is_slice_tree_row || is_slice_nav {
+			let s_fg = if is_slice_banner {
+				if Str.contains(line, "] ROOT ") { Term.Color.BrightYellow } else { Term.Color.BrightCyan }
+			} else if is_slice_box {
+				Term.Color.BrightCyan
+			} else if is_slice_tree_hdr {
+				Term.Color.Yellow
+			} else if is_slice_tree_root {
+				Term.Color.BrightGreen
+			} else if is_slice_tree_row {
+				Term.Color.Cyan
+			} else {
+				Term.Color.BrightBlack
+			}
+			let s_base = if is_slice_nav {
+				Term.style() |> Term.fg(s_fg) |> Term.italic
+			} else if is_slice_banner || is_slice_box || is_slice_tree_hdr || is_slice_tree_root {
+				Term.style() |> Term.fg(s_fg) |> Term.bold
+			} else {
+				Term.style() |> Term.fg(s_fg)
+			}
+			let s_st = if has_bg { s_base |> Term.bg(bg_col) } else { s_base }
+			let clipped_s = types.truncate_for_picker(line, content_w, types.PickerTruncMode.End)
+			if clipped_s == "" { [] } else { [Term.span(clipped_s, s_st)] }
 		} else {
 			let toks = if ed.ctx.cfg.syntax && !is_preview {
 				match Map.get(ts_highlights, doc_r) {
@@ -1757,4 +1792,12 @@ expect {
 		},
 		Result.Err(_) => false,
 	}
+}
+
+expect {
+	// [slice] buffer renders styled SLICE header box, CALL TREE, and section banners cleanly!
+	let txt = "╔════════════════════╗\n║ SLICE  foo         ║\n╚════════════════════╝\n\nCALL TREE\n  ● [1/2] foo\n  └─ [2/2] bar\n\nNav: ]f/[f jump sections\n\n━━━ [1/2] ROOT · fn foo ━━━ a.c:1-3 (3L) ━━━\nint foo(void) { return bar(); }\n"
+	let ed = modal.make_editor(buffer.from_text("[slice] foo (d1)", txt), 90, 24)
+	let ansi = Term.render(render_editor(ed, 90, 24, Map.new()))
+	Str.contains(ansi, "SLICE") && Str.contains(ansi, "CALL TREE") && Str.contains(ansi, "ROOT") && Str.contains(ansi, "int foo")
 }

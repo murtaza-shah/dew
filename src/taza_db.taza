@@ -210,6 +210,17 @@ pub fn lookup_definition!(file_path: str, symbol: str) -> Option<DefLocation> {
 	return Option.None
 }
 
+fn _taza_caller_name(name: str, qname: str) -> str {
+	if name != "" {
+		return name
+	}
+	let slash = Str.find(qname, "/")
+	if slash > 0 {
+		return Str.substr(qname, 0, slash)
+	}
+	return qname
+}
+
 // Query .taza/taza.db for callers & callees of symbol (gr picker!).
 pub fn lookup_callers_and_callees!(file_path: str, symbol: str) -> [types.PickerItem] {
 	var out: [types.PickerItem] = []
@@ -226,16 +237,17 @@ pub fn lookup_callers_and_callees!(file_path: str, symbol: str) -> [types.Picker
 	{
 		let s1 = taza_db_prepare!(
 			db,
-			"SELECT DISTINCT r.name, m.path, COALESCE(r.start_line, 1) FROM edges e JOIN nodes c ON c.id = e.dst_node_id JOIN nodes r ON r.id = e.src_node_id JOIN modules m ON m.id = r.module_id WHERE e.kind = 'calls' AND c.tombstoned = 0 AND r.tombstoned = 0 AND c.name = ?1 AND m.path NOT LIKE 'std/%' ORDER BY m.path, r.start_line LIMIT 60"
+			"SELECT DISTINCT COALESCE(r.name, ''), COALESCE(r.qname, ''), m.path, COALESCE(r.start_line, 1) FROM edges e JOIN nodes c ON c.id = e.dst_node_id JOIN nodes r ON r.id = e.src_node_id JOIN modules m ON m.id = r.module_id WHERE e.kind = 'calls' AND c.tombstoned = 0 AND r.tombstoned = 0 AND c.name = ?1 AND m.path NOT LIKE 'std/%' ORDER BY m.path, r.start_line LIMIT 60"
 		)
 		taza_db_bind_str!(s1, 1, symbol)
 		while taza_db_step!(s1) == 1 {
-			let cname = taza_db_col_str(s1, 0)
-			let mpath = taza_db_col_str(s1, 1)
-			let ln = taza_db_col_i64(s1, 2)
+			let cname = _taza_caller_name(taza_db_col_str(s1, 0), taza_db_col_str(s1, 1))
+			let mpath = taza_db_col_str(s1, 2)
+			let ln = taza_db_col_i64(s1, 3)
 			let rel = _rel_to_root(mpath, found.1)
+			let lbl = if cname != "" { cname } else { "<top-level>" }
 			out = push(out, types.PickerItem {
-				title: "← caller: ${cname}",
+				title: "← caller: ${lbl}",
 				subtitle: "${rel}:${ln}",
 				path: _full_path(mpath, found.1),
 				line: ln,
@@ -244,20 +256,23 @@ pub fn lookup_callers_and_callees!(file_path: str, symbol: str) -> [types.Picker
 		}
 	}
 
-	// 2. Callees (what `symbol` calls)
+	// 2. Callees (what `symbol` calls — in .taza/taza.db call nodes have r.qname = '<fn>/...')
 	{
 		let s2 = taza_db_prepare!(
 			db,
-			"SELECT DISTINCT c.name, m.path, COALESCE(c.start_line, 1) FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN nodes c ON c.id = e.dst_node_id JOIN modules m ON m.id = c.module_id WHERE e.kind = 'calls' AND r.tombstoned = 0 AND c.tombstoned = 0 AND r.name = ?1 AND m.path NOT LIKE 'std/%' ORDER BY m.path, c.start_line LIMIT 60"
+			"SELECT c.name, m.path, COALESCE(c.start_line, 1), COUNT(*) FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN nodes c ON c.id = e.dst_node_id JOIN modules m ON m.id = c.module_id WHERE e.kind = 'calls' AND r.tombstoned = 0 AND c.tombstoned = 0 AND (r.name = ?1 OR r.qname LIKE ?2) AND m.path NOT LIKE 'std/%' GROUP BY c.name, m.path, COALESCE(c.start_line, 1) ORDER BY m.path, c.start_line LIMIT 60"
 		)
 		taza_db_bind_str!(s2, 1, symbol)
+		taza_db_bind_str!(s2, 2, "${symbol}/%")
 		while taza_db_step!(s2) == 1 {
 			let cname = taza_db_col_str(s2, 0)
 			let mpath = taza_db_col_str(s2, 1)
 			let ln = taza_db_col_i64(s2, 2)
+			let cnt = taza_db_col_i64(s2, 3)
 			let rel = _rel_to_root(mpath, found.1)
+			let cnt_s = if cnt > 1 { " (×${cnt})" } else { "" }
 			out = push(out, types.PickerItem {
-				title: "→ callee: ${cname}",
+				title: "→ callee: ${cname}${cnt_s}",
 				subtitle: "${rel}:${ln}",
 				path: _full_path(mpath, found.1),
 				line: ln,

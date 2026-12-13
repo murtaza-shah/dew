@@ -138,31 +138,28 @@ pub fn run_query!(root_dir: str, cmd: apply_parse.QueryCmd) -> Result<[QueryRow]
 		apply_parse.QueryPreset.Callees => {
 			match _open_ro_index!(root_dir) {
 				Option.Some(db) => {
-					let stmt = taza_db_prepare!(
-						db,
-						"SELECT DISTINCT e.dst_name, e.dst_raw, f.path, e.line, e.col, COALESCE((SELECT df.path FROM ts_nodes dn JOIN ts_files df ON df.id = dn.file_id WHERE dn.is_decl = 1 AND dn.name = e.dst_name ORDER BY CASE WHEN dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' THEN 0 ELSE 1 END, dn.id ASC LIMIT 1), ''), COALESCE((SELECT dn.start_line FROM ts_nodes dn WHERE dn.is_decl = 1 AND dn.name = e.dst_name ORDER BY CASE WHEN dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' THEN 0 ELSE 1 END, dn.id ASC LIMIT 1), 0) FROM ts_edges e JOIN ts_files f ON f.id = e.file_id WHERE e.kind = 'calls' AND e.src_name = ?1 ORDER BY e.line, e.dst_name LIMIT 200"
-					)
+					let kind_filt = "dn.is_decl = 1 AND dn.name = c.dst_name AND dn.kind NOT LIKE '%parameter%' AND dn.kind NOT LIKE '%field%' AND (dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' OR dn.kind LIKE '%constructor%' OR dn.kind LIKE '%class%' OR dn.kind LIKE '%struct%' OR dn.kind LIKE '%enum%' OR dn.kind LIKE '%interface%' OR dn.kind LIKE '%trait%' OR dn.kind LIKE '%impl%' OR dn.kind = 'list_lit' OR dn.kind = 'type_spec' OR dn.kind = 'type_definition' OR dn.kind = 'type_item' OR dn.kind = 'type_alias_declaration')"
+					let kind_ord = "ORDER BY CASE WHEN dn.kind LIKE '%function%' OR dn.kind LIKE '%method%' OR dn.kind LIKE '%constructor%' OR dn.kind = 'list_lit' THEN 0 WHEN dn.kind LIKE '%class%' OR dn.kind LIKE '%struct%' OR dn.kind LIKE '%enum%' OR dn.kind LIKE '%interface%' OR dn.kind LIKE '%trait%' THEN 1 ELSE 2 END, dn.id ASC LIMIT 1"
+					let def_expr = "COALESCE((SELECT dn.id FROM ts_nodes dn WHERE ${kind_filt} AND dn.file_id = c.src_file_id ${kind_ord}), (SELECT dn.id FROM ts_nodes dn WHERE ${kind_filt} ${kind_ord}))"
+					let q_sql = "WITH callee_calls AS (SELECT e.dst_name, MIN(e.dst_raw) AS dst_raw, COUNT(*) AS cnt, MIN(e.line) AS first_line, MIN(e.file_id) AS src_file_id FROM ts_edges e WHERE e.kind = 'calls' AND e.src_name = ?1 GROUP BY e.dst_name), resolved AS (SELECT c.dst_name, c.dst_raw, c.cnt, c.first_line, ${def_expr} AS def_id FROM callee_calls c) SELECT r.dst_name, r.dst_raw, r.cnt, df.path, dn.start_line FROM resolved r JOIN ts_nodes dn ON dn.id = r.def_id JOIN ts_files df ON df.id = dn.file_id ORDER BY r.first_line, r.dst_name LIMIT 200"
+					let stmt = taza_db_prepare!(db, q_sql)
 					taza_db_bind_str!(stmt, 1, cmd.arg)
 					while taza_db_step!(stmt) == 1 {
 						let callee = taza_db_col_str(stmt, 0)
 						let raw = taza_db_col_str(stmt, 1)
-						let call_rel = taza_db_col_str(stmt, 2)
-						let call_ln = taza_db_col_i64(stmt, 3)
-						let call_col = taza_db_col_i64(stmt, 4)
-						let def_rel = taza_db_col_str(stmt, 5)
-						let def_ln = taza_db_col_i64(stmt, 6)
-						let jrel = if def_rel != "" && def_ln > 0 { def_rel } else { call_rel }
-						let jln = if def_rel != "" && def_ln > 0 { def_ln } else { call_ln }
-						let jcol = if def_rel != "" && def_ln > 0 { 0 } else { call_col }
+						let cnt = taza_db_col_i64(stmt, 2)
+						let def_rel = taza_db_col_str(stmt, 3)
+						let def_ln = taza_db_col_i64(stmt, 4)
 						let disp = if raw != "" && raw != callee { raw } else { callee }
+						let cnt_s = if cnt > 1 { " (×${cnt})" } else { "" }
 						rows = push(rows, QueryRow {
-							title: "→ ${disp}",
-							detail: "${jrel}:${jln}",
-							rel_path: jrel,
-							full_path: ast_db.full_path(jrel, root_dir),
-							line: jln,
-							col: jcol,
-							extra: "called at ${call_rel}:${call_ln}",
+							title: "→ ${disp}${cnt_s}",
+							detail: "${def_rel}:${def_ln}",
+							rel_path: def_rel,
+							full_path: ast_db.full_path(def_rel, root_dir),
+							line: def_ln,
+							col: 0,
+							extra: "",
 						})
 					}
 				},
@@ -176,16 +173,19 @@ pub fn run_query!(root_dir: str, cmd: apply_parse.QueryCmd) -> Result<[QueryRow]
 							Result.Ok(db) => {
 								let stmt = taza_db_prepare!(
 									db,
-									"SELECT DISTINCT c.name, m.path, COALESCE(c.start_line, 1) FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN nodes c ON c.id = e.dst_node_id JOIN modules m ON m.id = c.module_id WHERE e.kind = 'calls' AND r.tombstoned = 0 AND c.tombstoned = 0 AND r.name = ?1 AND m.path NOT LIKE 'std/%' ORDER BY m.path, c.start_line LIMIT 120"
+									"SELECT c.name, m.path, COALESCE(c.start_line, 1), COUNT(*) FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN nodes c ON c.id = e.dst_node_id JOIN modules m ON m.id = c.module_id WHERE e.kind = 'calls' AND r.tombstoned = 0 AND c.tombstoned = 0 AND (r.name = ?1 OR r.qname LIKE ?2) AND m.path NOT LIKE 'std/%' GROUP BY c.name, m.path, COALESCE(c.start_line, 1) ORDER BY m.path, c.start_line LIMIT 120"
 								)
 								taza_db_bind_str!(stmt, 1, cmd.arg)
+								taza_db_bind_str!(stmt, 2, "${cmd.arg}/%")
 								while taza_db_step!(stmt) == 1 {
 									let callee = taza_db_col_str(stmt, 0)
 									let mpath = taza_db_col_str(stmt, 1)
 									let ln = taza_db_col_i64(stmt, 2)
+									let cnt = taza_db_col_i64(stmt, 3)
 									let rel = ast_db.rel_to_root(mpath, pair.1)
+									let cnt_s = if cnt > 1 { " (×${cnt})" } else { "" }
 									rows = push(rows, QueryRow {
-										title: "→ ${callee}",
+										title: "→ ${callee}${cnt_s}",
 										detail: "${rel}:${ln}",
 										rel_path: rel,
 										full_path: ast_db.full_path(rel, pair.1),

@@ -628,7 +628,7 @@ fn _handle_shell_action!(
 					return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees: ${sym}", items, false)), authors, ts_hl)
 				}
 			}
-			let ast_cc = ast_db.lookup_callers_and_callees!(root_dir, sym)
+			let ast_cc = ast_db.lookup_callers_and_callees_for_file!(root_dir, ed.ctx.buf.path, sym)
 			if len(ast_cc) > 0 {
 				return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees: ${sym}", ast_cc, false)), authors, ts_hl)
 			}
@@ -737,7 +737,9 @@ fn _handle_shell_action!(
 		},
 		modal.ShellAction.JumpFunc(forward) => {
 			let cur1 = ed.ctx.buf.cursor.row + 1
-			let found = if Str.ends_with(ed.ctx.buf.path, ".taza") {
+			let found = if Str.starts_with(ed.ctx.buf.path, "[slice] ") {
+				slice.next_slice_section(ed.ctx.buf, ed.ctx.buf.cursor.row, forward)
+			} else if Str.ends_with(ed.ctx.buf.path, ".taza") {
 				taza_db.lookup_next_decl!(ed.ctx.buf.path, cur1, forward)
 			} else {
 				ast_db.lookup_next_decl!(root_dir, ed.ctx.buf.path, cur1, forward)
@@ -928,7 +930,7 @@ fn _handle_shell_action!(
 					let body = slice.format_slice_text(chunks)
 					let tab_name = "[slice] ${scmd.symbol} (d${scmd.depth})"
 					let sb = buffer.from_text(tab_name, body)
-					let msg = "slice ${scmd.symbol}: ${len(chunks)} symbol(s) (depth <= ${scmd.depth}) — :bd to close"
+					let msg = "slice ${scmd.symbol}: ${len(chunks)} symbol(s) (depth ≤ ${scmd.depth}) — ]f/[f sections · gd source · :bd close"
 					(_send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(sb, 0, 0, msg)), authors, empty_hl)
 				},
 				Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("slice: ${e}", true)), authors, ts_hl),
@@ -1532,7 +1534,7 @@ fn run!() -> Result<i64, str> {
 	}
 
 	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, query, apply, diff, review, slice, lock, example)")
-		|> Cli.version("0.0.17")
+		|> Cli.version("0.0.18")
 		|> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
 		|> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")
 		|> Cli.flag("delete", "d", "Delete this directory's persistent session & replay tape (combine with -a for all)")
@@ -1549,7 +1551,7 @@ fn run!() -> Result<i64, str> {
 		return Result.Ok(0)
 	}
 	if parsed.version_requested {
-		Io.println!("dew 0.0.17")
+		Io.println!("dew 0.0.18")
 		return Result.Ok(0)
 	}
 

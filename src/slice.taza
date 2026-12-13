@@ -3,10 +3,12 @@ import core.apply_parse
 import core.ast_diff
 import core.ast_graph
 import core.buffer
+import core.types
 import std.Db
 import std.Fs
 import std.Json
 import std.Map
+import std.Set
 import std.Str
 import std.Test
 import taza_db
@@ -25,6 +27,7 @@ pub struct SliceChunk {
 	start_line: i64,
 	end_line: i64,
 	depth: i64,
+	called_by: str,
 	source: str,
 }
 
@@ -131,13 +134,14 @@ pub fn run_slice!(
 	let tz_edges = _load_taza_edges!(root_dir)
 	let all_edges = ts_edges + tz_edges
 
-	let ordered = ast_diff.compute_slice_order(all_edges, cmd.symbol, cmd.depth)
+	let ordered = ast_diff.compute_slice_tree(all_edges, cmd.symbol, cmd.depth)
 	var chunks: [SliceChunk] = []
 
-	for pair in ordered {
-		let sym = pair.0
-		let depth = pair.1
-		let ts_decls = ast_db.find_decl_spans!(root_dir, "", sym)
+	for triple in ordered {
+		let sym = triple.0
+		let depth = triple.1
+		let caller = triple.2
+		let ts_decls = ast_db.find_symbol_decl_spans!(root_dir, "", sym)
 		let decl_opt = if len(ts_decls) > 0 {
 			Option.Some(ts_decls[0])
 		} else {
@@ -160,6 +164,7 @@ pub fn run_slice!(
 							start_line: eff_start,
 							end_line: decl.end_line,
 							depth: depth,
+							called_by: caller,
 							source: src,
 						})
 					},
@@ -176,14 +181,220 @@ pub fn run_slice!(
 	return Result.Ok(chunks)
 }
 
-pub fn format_slice_text(chunks: [SliceChunk]) -> str {
-	var blocks: [str] = []
-	for ch in chunks {
-		let span_s = if ch.end_line > ch.start_line { "${ch.start_line}-${ch.end_line}" } else { "${ch.start_line}" }
-		let hdr = "// === [d${ch.depth}] ${ch.name} (${ch.kind}) — ${ch.rel_path}:${span_s} ==="
-		blocks = push(blocks, "${hdr}\n${ch.source}")
+fn _short_kind(kind: str) -> str {
+	if Str.contains(kind, "function") || kind == "fn" {
+		return "fn"
 	}
-	return Str.join(blocks, "\n\n") + "\n"
+	if Str.contains(kind, "method") {
+		return "method"
+	}
+	if Str.contains(kind, "constructor") {
+		return "ctor"
+	}
+	if Str.contains(kind, "class") {
+		return "class"
+	}
+	if Str.contains(kind, "struct") {
+		return "struct"
+	}
+	if Str.contains(kind, "enum") {
+		return "enum"
+	}
+	if Str.contains(kind, "interface") {
+		return "iface"
+	}
+	if Str.contains(kind, "trait") {
+		return "trait"
+	}
+	if Str.contains(kind, "impl") {
+		return "impl"
+	}
+	if Str.contains(kind, "type") {
+		return "type"
+	}
+	if kind == "list_lit" {
+		return "defn"
+	}
+	return kind
+}
+
+fn _pad_right_cols(s: str, width: i64) -> str {
+	let cw = types.utf8_char_count(s)
+	if cw >= width {
+		return s
+	}
+	return s + Str.repeat(" ", width - cw)
+}
+
+fn _chunk_line_count(ch: SliceChunk) -> i64 {
+	let span_n = ch.end_line - ch.start_line + 1
+	return if span_n > 0 { span_n } else { 1 }
+}
+
+fn _chunk_span_str(ch: SliceChunk) -> str {
+	return if ch.end_line > ch.start_line { "${ch.start_line}-${ch.end_line}" } else { "${ch.start_line}" }
+}
+
+fn _append_tree_rows(
+	chunks: [SliceChunk],
+	idx: i64,
+	prefix: str,
+	is_root: bool,
+	is_last: bool,
+	visited: Set<i64>,
+	out_in: [str],
+) -> ([str], Set<i64>) {
+	if idx < 0 || idx >= len(chunks) || Set.has(visited, idx) {
+		return (out_in, visited)
+	}
+	var vis = Set.add(visited, idx)
+	let ch = chunks[idx]
+	let total = len(chunks)
+	let branch = if is_root {
+		"  ● "
+	} else if is_last {
+		"${prefix}└─ "
+	} else {
+		"${prefix}├─ "
+	}
+	let left = "${branch}[${idx + 1}/${total}] ${ch.name}"
+	let kcol = _pad_right_cols(_short_kind(ch.kind), 7)
+	let loc = _pad_right_cols("${ch.rel_path}:${_chunk_span_str(ch)}", 30)
+	let lcnt = _chunk_line_count(ch)
+	let row = "${_pad_right_cols(left, 38)}  ${kcol} ${loc} (${lcnt}L)"
+	var out = push(out_in, row)
+
+	var kids: [i64] = []
+	var j = 0
+	while j < total {
+		if j != idx && !Set.has(vis, j) && chunks[j].called_by == ch.name {
+			kids = push(kids, j)
+		}
+		j += 1
+	}
+
+	let child_prefix = if is_root {
+		"  "
+	} else if is_last {
+		"${prefix}   "
+	} else {
+		"${prefix}│  "
+	}
+	var ki = 0
+	while ki < len(kids) {
+		let res = _append_tree_rows(chunks, kids[ki], child_prefix, false, ki + 1 == len(kids), vis, out)
+		out = res.0
+		vis = res.1
+		ki += 1
+	}
+	return (out, vis)
+}
+
+pub fn format_slice_text(chunks: [SliceChunk]) -> str {
+	if len(chunks) == 0 {
+		return ""
+	}
+	let total = len(chunks)
+	let root = chunks[0]
+	var max_d = 0
+	var total_lines = 0
+	var file_set: Set<str> = Set.new()
+	for ch in chunks {
+		if ch.depth > max_d {
+			max_d = ch.depth
+		}
+		total_lines += _chunk_line_count(ch)
+		file_set = Set.add(file_set, ch.rel_path)
+	}
+	let nfiles = len(file_set)
+	let sym_lbl = if total == 1 { "1 symbol" } else { "${total} symbols" }
+	let file_lbl = if nfiles == 1 { "1 file" } else { "${nfiles} files" }
+
+	let title_inner = " SLICE  ${root.name}  ·  ${sym_lbl} · ${file_lbl} · depth ≤ ${max_d} · ${total_lines} lines "
+	let inner_w = types.utf8_char_count(title_inner)
+	let box_w = if inner_w < 74 { 74 } else { inner_w }
+	let pad_title = _pad_right_cols(title_inner, box_w)
+	let bar = Str.repeat("═", box_w)
+
+	var lines: [str] = [
+		"╔${bar}╗",
+		"║${pad_title}║",
+		"╚${bar}╝",
+		"",
+		"CALL TREE",
+	]
+
+	let tree_res = _append_tree_rows(chunks, 0, "  ", true, true, Set.new(), [])
+	for tr in tree_res.0 {
+		lines = push(lines, tr)
+	}
+	// Safety net: append any remaining chunks whose parent wasn't resolved in `chunks`
+	var rem_i = 0
+	while rem_i < total {
+		if !Set.has(tree_res.1, rem_i) {
+			let ch = chunks[rem_i]
+			let left = "  · [${rem_i + 1}/${total}] ${ch.name}"
+			let kcol = _pad_right_cols(_short_kind(ch.kind), 7)
+			let loc = _pad_right_cols("${ch.rel_path}:${_chunk_span_str(ch)}", 30)
+			lines = push(lines, "${_pad_right_cols(left, 38)}  ${kcol} ${loc} (${_chunk_line_count(ch)}L)")
+		}
+		rem_i += 1
+	}
+
+	lines = push(lines, "")
+	lines = push(lines, "Nav: ]f/[f jump sections · gd jump to real source file · :bd close slice")
+
+	var idx = 0
+	while idx < total {
+		let ch = chunks[idx]
+		let span_s = _chunk_span_str(ch)
+		let lcnt = _chunk_line_count(ch)
+		let kind_s = _short_kind(ch.kind)
+		let role = if ch.depth == 0 {
+			"ROOT"
+		} else if ch.called_by != "" {
+			"depth ${ch.depth} (← ${ch.called_by})"
+		} else {
+			"depth ${ch.depth}"
+		}
+		let lead = "━━━ [${idx + 1}/${total}] ${role} · ${kind_s} ${ch.name} ━━━ ${ch.rel_path}:${span_s} (${lcnt}L) "
+		let lead_w = types.utf8_char_count(lead)
+		let trail_n = if lead_w < 78 { 78 - lead_w } else { 3 }
+		lines = push(lines, "")
+		lines = push(lines, lead + Str.repeat("━", trail_n))
+		lines = push(lines, ch.source)
+		idx += 1
+	}
+
+	return Str.join(lines, "\n") + "\n"
+}
+
+// Step forward or backward to the next `━━━ [i/N]` section banner inside a `[slice]` buffer (`]f` / `[f`).
+pub fn next_slice_section(buf: buffer.Buffer, cur_row0: i64, forward: bool) -> Option<(i64, str)> {
+	let n = buffer.line_count(buf)
+	if n == 0 {
+		return Option.None
+	}
+	if forward {
+		var r = cur_row0 + 1
+		while r < n {
+			let l = buffer.line_at(buf, r)
+			if Str.starts_with(l, "━━━ [") {
+				return Option.Some((r + 1, Str.trim(Str.replace(l, "━", ""))))
+			}
+			r += 1
+		}
+		return Option.None
+	}
+	var r = cur_row0 - 1
+	while r >= 0 {
+		let l = buffer.line_at(buf, r)
+		if Str.starts_with(l, "━━━ [") {
+			return Option.Some((r + 1, Str.trim(Str.replace(l, "━", ""))))
+		}
+		r -= 1
+	}
+	return Option.None
 }
 
 pub fn format_slice_json(chunks: [SliceChunk]) -> str {
@@ -196,6 +407,7 @@ pub fn format_slice_json(chunks: [SliceChunk]) -> str {
 			Json.entry("start_line", Json.encode_i64(ch.start_line)),
 			Json.entry("end_line", Json.encode_i64(ch.end_line)),
 			Json.entry("depth", Json.encode_i64(ch.depth)),
+			Json.entry("called_by", Json.encode_str(ch.called_by)),
 			Json.entry("source", Json.encode_str(ch.source)),
 		]))
 	}
@@ -251,8 +463,27 @@ fn test_slice_e2e!() -> void {
 	match run_slice!(tmp, cmd2, Map.new()) {
 		Result.Ok(chs) => {
 			Test.assert_eq_i64!(len(chs), 3, "depth 2 slice has 3 functions")
+			Test.assert_eq_str!(chs[0].called_by, "", "root has empty called_by")
+			Test.assert_eq_str!(chs[1].called_by, "entry_fn", "mid_fn called by entry_fn")
 			Test.assert_eq_str!(chs[2].name, "leaf_fn", "2-hop callee is leaf_fn")
+			Test.assert_eq_str!(chs[2].called_by, "mid_fn", "leaf_fn called by mid_fn")
 			Test.assert_false!(Str.contains(chs[0].source, "// entry doc"), "--no-doc strips doc comment")
+			let txt = format_slice_text(chs)
+			Test.assert_contains!(txt, "CALL TREE", "slice text includes CALL TREE overview")
+			Test.assert_contains!(txt, "SLICE  entry_fn", "slice text includes header banner")
+			Test.assert_contains!(txt, "depth 1 (← entry_fn)", "section header shows caller relationship")
+			Test.assert_contains!(txt, "depth 2 (← mid_fn)", "depth 2 section header shows caller relationship")
+			let sb = buffer.from_text("[slice] entry_fn (d2)", txt)
+			match next_slice_section(sb, 0, true) {
+				Option.Some(s1) => {
+					Test.assert_contains!(s1.1, "ROOT", "first ]f jumps to ROOT section")
+					match next_slice_section(sb, s1.0 - 1, true) {
+						Option.Some(s2) => Test.assert_contains!(s2.1, "mid_fn", "second ]f jumps to mid_fn section"),
+						Option.None => Test.fail!("expected second slice section"),
+					}
+				},
+				Option.None => Test.fail!("expected first slice section"),
+			}
 		},
 		Result.Err(e) => Test.fail!("depth 2 slice failed: ${e}"),
 	}
