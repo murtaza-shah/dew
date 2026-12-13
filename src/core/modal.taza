@@ -2,7 +2,10 @@ import core.apply_parse
 import core.ast_diff
 import core.ast_textobj
 import core.buffer
+import core.comment
 import core.config
+import core.flash
+import core.git_hunks
 import core.history
 import core.oil
 import core.sym_locks
@@ -51,6 +54,7 @@ pub enum ChangeKind {
 	VisualChange((i64, i64)),
 	ReplaceChar((i64, str)),
 	IndentLines((bool, i64)),
+	CommentLines(i64),
 }
 
 pub struct RepeatRecord {
@@ -358,6 +362,12 @@ fn _apply_repeat(
 			}
 			Option.Some((nb, reg, reg_linewise))
 		},
+		ChangeKind.CommentLines(cnt) => {
+			let c = if explicit_count > 0 { explicit_count } else { cnt }
+			let r0 = buf.cursor.row
+			let nb = comment.toggle_lines(buf, r0, r0 + c - 1)
+			Option.Some((nb, reg, reg_linewise))
+		},
 		ChangeKind.VisualDelete(dims) => {
 			let sp = _visual_repeat_span(buf, dims.0, dims.1)
 			let (nb, y, _) = _apply_op_span(buf, OpKind.Delete, sp)
@@ -658,17 +668,21 @@ pub strict machine Editor {
 		split: Option<types.SplitPane>,
 		review_queue: [types.PickerItem],
 		review_idx: i64,
+		git_base_lines: Option<[str]>,
+		sticky_lines: [types.StickyLine],
 	}
 
 	initial state Normal
 	state Insert
 	state Visual(anchor: buffer.Pos)
 	state VisualLine(anchor_row: i64)
+	state VisualGoPending(anchor: buffer.Pos, linewise: bool)
 	state OperatorPending(op: OpKind, count: i64)
 	state TextObjectPending(op: OpKind, count: i64, around: bool)
 	state FindCharPending(till: bool, forward: bool)
 	state ReplaceCharPending(count: i64)
 	state IndentPending(indent: bool, count: i64)
+	state CommentPending(count: i64)
 	state ViewPending
 	state WindowPending
 	state BracketPending(forward: bool)
@@ -676,6 +690,8 @@ pub strict machine Editor {
 	state MarkJumpPending(exact_col: bool)
 	state GoPending
 	state LeaderPending
+	state HunkPending
+	state Flash(query: str, visual_anchor: Option<buffer.Pos>)
 	state UndoTree(selected: i64)
 	state Tape(selected: i64, playing: bool, speed_ms: i64, filter: tape.TapeFilter)
 	state Picker(mode: types.PickerMode, title: str, query: str, selected: i64)
@@ -1538,6 +1554,14 @@ pub strict machine Editor {
 					}
 					return Normal
 				}
+				if ch == "j" {
+					ctx.status = "flash: type 1-2 chars to jump (Esc cancel)"
+					return Flash("", Option.None)
+				}
+				if ch == "h" {
+					ctx.status = "hunk: p preview | r reset | n next | N prev"
+					return HunkPending
+				}
 				ctx.status = ""
 				Normal
 			},
@@ -2262,6 +2286,9 @@ pub strict machine Editor {
 					}
 					return if go_ins { Insert } else { Normal }
 				}
+				if ch == "g" {
+					return VisualGoPending(anchor, false)
+				}
 				Visual(anchor)
 			},
 			_ => Visual(anchor),
@@ -2360,6 +2387,9 @@ pub strict machine Editor {
 						ctx.last_change = RepeatRecord { kind: ChangeKind.DeleteLines(r1 - r0 + 1), insert_steps: [] }
 					}
 					return Normal
+				}
+				if ch == "g" {
+					return VisualGoPending(buffer.Pos { row: anchor_row, col: 0 }, true)
 				}
 				VisualLine(anchor_row)
 			},
@@ -2690,6 +2720,32 @@ pub strict machine Editor {
 					}
 					return Normal
 				}
+				if ch == "c" {
+					match ctx.git_base_lines {
+						Option.None => {
+							ctx.status = "no git HEAD baseline for this buffer"
+							return Normal
+						},
+						Option.Some(base) => {
+							let summary = git_hunks.compute_hunks(base, ctx.buf.lines)
+							match git_hunks.step_hunk(summary.hunks, ctx.buf.cursor.row, forward) {
+								Option.None => {
+									ctx.status = "no git hunks in buffer"
+								},
+								Option.Some(res) => {
+									let idx = res.0
+									let h = res.1
+									let target_r = if h.new_count > 0 { h.new_start } else if h.new_start > 0 { h.new_start - 1 } else { 0 }
+									ctx.jump_prev = Option.Some(MarkLoc { path: ctx.buf.path, row: ctx.buf.cursor.row, col: ctx.buf.cursor.col })
+									ctx.buf = buffer.move_to(ctx.buf, target_r, 0, false)
+									ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+									ctx.status = "hunk ${idx + 1}/${len(summary.hunks)} (+${h.new_count} -${h.old_count})"
+								},
+							}
+							return Normal
+						},
+					}
+				}
 				if ch == "d" {
 					let n = len(ctx.diagnostics)
 					if n == 0 {
@@ -2841,6 +2897,13 @@ pub strict machine Editor {
 				if ch == "g" {
 					ctx.buf = buffer.move_top(ctx.buf)
 					ctx.scroll_row = 0
+				} else if ch == "c" {
+					let cnt = if ctx.count_buf > 0 { ctx.count_buf } else { 1 }
+					ctx.count_buf = 0
+					return CommentPending(cnt)
+				} else if ch == "s" {
+					ctx.status = "flash: type 1-2 chars to jump (Esc cancel)"
+					return Flash("", Option.None)
 				} else if ch == "d" {
 					let word = buffer.word_under_cursor(ctx.buf)
 					if word != "" {
@@ -3369,6 +3432,21 @@ pub strict machine Editor {
 
 	on Search, Key(ev: Term.KeyEvent) -> {
 		ctx.pending_action = ShellAction.None
+		if ev.mods.ctrl {
+			return match ev.key {
+				Term.Key.Char(ch) => {
+					if ch == "s" {
+						ctx.status = "flash: '${query}' (press label to jump, Esc cancel)"
+						Flash(query, Option.None)
+					} else if ch == "c" {
+						Normal
+					} else {
+						Search(query)
+					}
+				},
+				_ => Search(query),
+			}
+		}
 		return match ev.key {
 			Term.Key.Esc => Normal,
 			Term.Key.Backspace => {
@@ -3409,6 +3487,254 @@ pub strict machine Editor {
 
 	on Search, Paste(text: str) -> Search(query + Str.replace(text, "\n", ""))
 	on Search, Mouse(m: Term.MouseEvent) -> Search(query)
+
+	// ==================== VISUAL GO PREFIX (gc comment selection, gs flash extend) ====================
+
+	on VisualGoPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Char(ch) => {
+				if ch == "c" {
+					let r0 = if anchor.row <= ctx.buf.cursor.row { anchor.row } else { ctx.buf.cursor.row }
+					let r1 = if anchor.row >= ctx.buf.cursor.row { anchor.row } else { ctx.buf.cursor.row }
+					ctx.buf = comment.toggle_lines(ctx.buf, r0, r1)
+					ctx.hist = history.commit(ctx.hist, ctx.buf, "toggle comment")
+					ctx.edit_seq += 1
+					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "gc (${r1 - r0 + 1}L)"))
+					ctx.last_change = RepeatRecord { kind: ChangeKind.CommentLines(r1 - r0 + 1), insert_steps: [] }
+					ctx.status = "toggled comment on ${r1 - r0 + 1} line(s)"
+					return Normal
+				}
+				if ch == "s" {
+					ctx.status = "flash: type 1-2 chars to extend selection (Esc cancel)"
+					return Flash("", Option.Some(anchor))
+				}
+				if ch == "g" {
+					ctx.buf = buffer.move_top(ctx.buf)
+					ctx.scroll_row = 0
+					return if linewise { VisualLine(anchor.row) } else { Visual(anchor) }
+				}
+				if linewise { VisualLine(anchor.row) } else { Visual(anchor) }
+			},
+			_ => if linewise { VisualLine(anchor.row) } else { Visual(anchor) },
+		}
+	}
+
+	on VisualGoPending, Paste(text: str) -> if linewise { VisualLine(anchor.row) } else { Visual(anchor) }
+	on VisualGoPending, Mouse(m: Term.MouseEvent) -> if linewise { VisualLine(anchor.row) } else { Visual(anchor) }
+
+	// ==================== COMMENT OPERATOR (gcc / gc<motion>) ====================
+
+	on CommentPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Esc => Normal,
+			Term.Key.Char(ch) => {
+				if ch == "c" {
+					let r0 = ctx.buf.cursor.row
+					let r1 = r0 + count - 1
+					ctx.buf = comment.toggle_lines(ctx.buf, r0, r1)
+					ctx.hist = history.commit(ctx.hist, ctx.buf, "toggle comment")
+					ctx.edit_seq += 1
+					ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "gcc (${count}L)"))
+					ctx.last_change = RepeatRecord { kind: ChangeKind.CommentLines(count), insert_steps: [] }
+					ctx.status = "toggled comment (${count}L)"
+					return Normal
+				}
+				if ch == "G" {
+					let r0 = ctx.buf.cursor.row
+					let r1 = buffer.line_count(ctx.buf) - 1
+					ctx.buf = comment.toggle_lines(ctx.buf, r0, r1)
+					ctx.hist = history.commit(ctx.hist, ctx.buf, "toggle comment")
+					ctx.edit_seq += 1
+					ctx.status = "toggled comment (${r1 - r0 + 1}L)"
+					return Normal
+				}
+				match _motion_target(ctx.buf, ev.key, count) {
+					Option.Some(mt) => {
+						let r0 = if ctx.buf.cursor.row <= mt.0.row { ctx.buf.cursor.row } else { mt.0.row }
+						let r1 = if ctx.buf.cursor.row >= mt.0.row { ctx.buf.cursor.row } else { mt.0.row }
+						ctx.buf = comment.toggle_lines(ctx.buf, r0, r1)
+						ctx.hist = history.commit(ctx.hist, ctx.buf, "toggle comment")
+						ctx.edit_seq += 1
+						ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "gc${ch}"))
+						ctx.last_change = RepeatRecord { kind: ChangeKind.CommentLines(r1 - r0 + 1), insert_steps: [] }
+						ctx.status = "toggled comment (${r1 - r0 + 1}L)"
+					},
+					Option.None => {},
+				}
+				Normal
+			},
+			_ => Normal,
+		}
+	}
+
+	on CommentPending, Paste(text: str) -> Normal
+	on CommentPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	// ==================== GIT HUNK ACTIONS (<Space>h -> p preview, r reset, n/N step) ====================
+
+	on HunkPending, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		return match ev.key {
+			Term.Key.Char(ch) => {
+				match ctx.git_base_lines {
+					Option.None => {
+						ctx.status = "no git HEAD baseline for this buffer"
+						return Normal
+					},
+					Option.Some(base) => {
+						let summary = git_hunks.compute_hunks(base, ctx.buf.lines)
+						if ch == "p" {
+							match git_hunks.hunk_at_row(summary.hunks, ctx.buf.cursor.row) {
+								Option.Some(pair) => {
+									let (ht, hb) = git_hunks.format_hunk_preview(pair.0, len(summary.hunks), pair.1)
+									ctx.hover_title = ht
+									ctx.hover_body = hb
+									ctx.status = ht
+								},
+								Option.None => {
+									ctx.status = "cursor is not on a git hunk"
+								},
+							}
+							return Normal
+						}
+						if ch == "r" {
+							match git_hunks.hunk_at_row(summary.hunks, ctx.buf.cursor.row) {
+								Option.Some(pair) => {
+									ctx.buf = git_hunks.reset_hunk_buffer(ctx.buf, pair.1)
+									ctx.hist = history.commit(ctx.hist, ctx.buf, "reset git hunk")
+									ctx.edit_seq += 1
+									ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+									ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "reset hunk"))
+									ctx.status = "reset git hunk ${pair.0 + 1}/${len(summary.hunks)} (press u to undo)"
+								},
+								Option.None => {
+									ctx.status = "cursor is not on a git hunk"
+								},
+							}
+							return Normal
+						}
+						if ch == "n" || ch == "j" || ch == "N" || ch == "k" {
+							let fwd = ch == "n" || ch == "j"
+							match git_hunks.step_hunk(summary.hunks, ctx.buf.cursor.row, fwd) {
+								Option.Some(pair) => {
+									let h = pair.1
+									let target_r = if h.new_count > 0 { h.new_start } else if h.new_start > 0 { h.new_start - 1 } else { 0 }
+									ctx.jump_prev = Option.Some(MarkLoc { path: ctx.buf.path, row: ctx.buf.cursor.row, col: ctx.buf.cursor.col })
+									ctx.buf = buffer.move_to(ctx.buf, target_r, 0, false)
+									ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+									ctx.status = "hunk ${pair.0 + 1}/${len(summary.hunks)} (+${h.new_count} -${h.old_count})"
+								},
+								Option.None => {
+									ctx.status = "no git hunks in buffer"
+								},
+							}
+							return Normal
+						}
+						ctx.status = ""
+						Normal
+					},
+				}
+			},
+			_ => {
+				ctx.status = ""
+				Normal
+			},
+		}
+	}
+
+	on HunkPending, Paste(text: str) -> Normal
+	on HunkPending, Mouse(m: Term.MouseEvent) -> Normal
+
+	// ==================== FLASH.NVIM VIEWPORT JUMP (gs / <Space>j) ====================
+
+	on Flash, Key(ev: Term.KeyEvent) -> {
+		ctx.pending_action = ShellAction.None
+		if ev.mods.ctrl {
+			return match ev.key {
+				Term.Key.Char(ch) if ch == "c" => {
+					ctx.status = ""
+					match visual_anchor {
+						Option.Some(anc) => Visual(anc),
+						Option.None => Normal,
+					}
+				},
+				_ => Flash(query, visual_anchor),
+			}
+		}
+		return match ev.key {
+			Term.Key.Esc => {
+				ctx.status = ""
+				match visual_anchor {
+					Option.Some(anc) => Visual(anc),
+					Option.None => Normal,
+				}
+			},
+			Term.Key.Backspace => {
+				if len(query) == 0 {
+					ctx.status = ""
+					return match visual_anchor {
+						Option.Some(anc) => Visual(anc),
+						Option.None => Normal,
+					}
+				}
+				let nq = Str.substr(query, 0, len(query) - 1)
+				ctx.status = "flash: '${nq}'"
+				Flash(nq, visual_anchor)
+			},
+			Term.Key.Enter => {
+				let targets = flash.compute_flash_targets(ctx.buf, ctx.scroll_row, ctx.view_rows, query)
+				if len(targets) > 0 {
+					let t = targets[0]
+					ctx.jump_prev = Option.Some(MarkLoc { path: ctx.buf.path, row: ctx.buf.cursor.row, col: ctx.buf.cursor.col })
+					ctx.buf = buffer.move_to(ctx.buf, t.row, t.col, false)
+					ctx.status = "flash → Ln ${t.row + 1}, Col ${t.col + 1}"
+				} else {
+					ctx.status = "flash: no matches for '${query}'"
+				}
+				match visual_anchor {
+					Option.Some(anc) => Visual(anc),
+					Option.None => Normal,
+				}
+			},
+			Term.Key.Char(ch) => {
+				if query != "" {
+					let targets = flash.compute_flash_targets(ctx.buf, ctx.scroll_row, ctx.view_rows, query)
+					match flash.find_target_by_label(targets, ch) {
+						Option.Some(t) => {
+							ctx.jump_prev = Option.Some(MarkLoc { path: ctx.buf.path, row: ctx.buf.cursor.row, col: ctx.buf.cursor.col })
+							ctx.buf = buffer.move_to(ctx.buf, t.row, t.col, false)
+							ctx.status = "flash [${ch}] → Ln ${t.row + 1}, Col ${t.col + 1}"
+							return match visual_anchor {
+								Option.Some(anc) => Visual(anc),
+								Option.None => Normal,
+							}
+						},
+						Option.None => {},
+					}
+				}
+				let nq = query + ch
+				let ntargets = flash.compute_flash_targets(ctx.buf, ctx.scroll_row, ctx.view_rows, nq)
+				if len(ntargets) == 1 && len(nq) >= 2 {
+					let t = ntargets[0]
+					ctx.jump_prev = Option.Some(MarkLoc { path: ctx.buf.path, row: ctx.buf.cursor.row, col: ctx.buf.cursor.col })
+					ctx.buf = buffer.move_to(ctx.buf, t.row, t.col, false)
+					ctx.status = "flash → Ln ${t.row + 1}, Col ${t.col + 1}"
+					return match visual_anchor {
+						Option.Some(anc) => Visual(anc),
+						Option.None => Normal,
+					}
+				}
+				ctx.status = "flash: '${nq}' (${len(ntargets)} match(es))"
+				Flash(nq, visual_anchor)
+			},
+			_ => Flash(query, visual_anchor),
+		}
+	}
+
+	on Flash, Paste(text: str) -> Flash(query + Str.replace(text, "\n", ""), visual_anchor)
+	on Flash, Mouse(m: Term.MouseEvent) -> Flash(query, visual_anchor)
 }
 
 pub fn make_editor(buf: buffer.Buffer, cols: i64, rows: i64) -> Editor {
@@ -3458,6 +3784,8 @@ pub fn make_editor(buf: buffer.Buffer, cols: i64, rows: i64) -> Editor {
 		split: Option.None,
 		review_queue: [],
 		review_idx: 0,
+		git_base_lines: Option.None,
+		sticky_lines: [],
 	})
 }
 
@@ -3465,6 +3793,20 @@ pub fn set_breadcrumb(ed: Editor, bc: str) -> Editor {
 	return Editor {
 		state: ed.state,
 		ctx: EditorCtx { ..ed.ctx, breadcrumb: bc },
+	}
+}
+
+pub fn set_git_base(ed: Editor, base: Option<[str]>) -> Editor {
+	return Editor {
+		state: ed.state,
+		ctx: EditorCtx { ..ed.ctx, git_base_lines: base },
+	}
+}
+
+pub fn set_sticky_lines(ed: Editor, lines: [types.StickyLine]) -> Editor {
+	return Editor {
+		state: ed.state,
+		ctx: EditorCtx { ..ed.ctx, sticky_lines: lines },
 	}
 }
 
@@ -3591,6 +3933,8 @@ pub fn save_session(ed: Editor) -> str {
 			hover_body: "",
 			diagnostics: [],
 			var_events: [],
+			git_base_lines: Option.None,
+			sticky_lines: [],
 			picker_items: [],
 			picker_loading: false,
 			picker_preview: Option.None,

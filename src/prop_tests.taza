@@ -3,7 +3,10 @@ import core.ast_diff
 import core.ast_graph
 import core.ast_textobj
 import core.buffer
+import core.comment
 import core.config
+import core.flash
+import core.git_hunks
 import core.highlight
 import core.modal
 import core.oil
@@ -1071,4 +1074,136 @@ fn test_prop_sym_locks_verify_and_expiry!() -> void {
 		}
 		st == sym_locks.SymVerifyState.Ok
 	})
+}
+
+// ==================== NEOVIM QOL: COMMENT, FLASH, GITSIGNS, WHICH-KEY, STICKY CONTEXT ====================
+
+fn test_prop_comment_toggle_involution!() -> void {
+	let g_ext = Prop.one_of_vals(["a.taza", "a.py", "a.lua", "a.clj"])
+	let g_body = Prop.array_of(Prop.str_lower(1, 14), 1, 5)
+	let g = Prop.zip2(g_ext, g_body)
+	Prop.for_all!("comment.toggle_lines is an exact involution on uncommented code across languages", g, |p| {
+		var lines: [str] = []
+		for l in p.1 {
+			lines = push(lines, "    " + l)
+		}
+		let b0 = buffer.from_text(p.0, Str.join(lines, "\n") + "\n")
+		let b1 = comment.toggle_lines(b0, 0, len(lines) - 1)
+		let b2 = comment.toggle_lines(b1, 0, len(lines) - 1)
+		let pfx = comment.prefix_for_path(p.0)
+		Str.contains(b1.lines[0], pfx) && b2.lines == b0.lines
+	})
+}
+
+fn test_prop_flash_labels_and_bounds!() -> void {
+	let g = Prop.zip2(Prop.array_of(Prop.str_lower(4, 18), 2, 8), Prop.str_lower(1, 2))
+	Prop.for_all!("flash targets have unique labels, stay inside viewport, and match query case-insensitively", g, |p| {
+		let b = buffer.from_text("fl.taza", Str.join(p.0, "\n") + "\n")
+		let q = p.1
+		let ts = flash.compute_flash_targets(b, 0, len(p.0), q)
+		var seen: Map<str, i64> = Map.new()
+		for t in ts {
+			if t.row < 0 || t.row >= len(p.0) || t.col < 0 || t.col + t.match_len > len(b.lines[t.row]) {
+				return false
+			}
+			let sub = Str.lower(Str.substr(b.lines[t.row], t.col, t.match_len))
+			if sub != Str.lower(q) {
+				return false
+			}
+			match Map.get(seen, t.label) {
+				Option.Some(_) => return false,
+				Option.None => {
+					seen = Map.set(seen, t.label, 1)
+				},
+			}
+		}
+		true
+	})
+}
+
+fn test_prop_git_hunks_reflexive_and_reset_convergence!() -> void {
+	let g_lines = Prop.array_of(Prop.one_of_vals(["a", "b", "c", "d", "e"]), 1, 7)
+	let g = Prop.zip2(g_lines, g_lines)
+	Prop.for_all!("compute_hunks is reflexive and resetting every hunk converges buffer back to HEAD", g, |p| {
+		let base = p.0
+		let cur = p.1
+		if len(git_hunks.compute_hunks(base, base).hunks) != 0 {
+			return false
+		}
+		var b = buffer.from_text("g.taza", Str.join(cur, "\n") + "\n")
+		var guard = 0
+		while guard < 16 {
+			let s = git_hunks.compute_hunks(base, b.lines)
+			if len(s.hunks) == 0 {
+				break
+			}
+			b = git_hunks.reset_hunk_buffer(b, s.hunks[0])
+			guard += 1
+		}
+		b.lines == base
+	})
+}
+
+fn test_which_key_flash_gitsigns_sticky_render!() -> void {
+	let b = buffer.from_text("demo.taza", "fn alpha() {\n    let x = 1\n    let y = 2\n    return x + y\n}\n")
+	var ed = modal.make_editor(b, 90, 20)
+	ed = modal.set_git_base(ed, Option.Some(["fn alpha() {", "    let x = 0", "    return x", "}"]))
+	ed = modal.set_sticky_lines(ed, [types.StickyLine { line1: 1, text: "fn alpha() {" }])
+
+	// 1. Gitsigns gutter renders modified/added bars without panicking
+	let plain_git = _frame_plain_text(render.render_editor(ed, 90, 20, Map.new()))
+	Test.assert_contains!(plain_git, "▎", "gitsigns gutter renders diff bar")
+
+	// 2. Which-key popup appears immediately on <Space> (LeaderPending)
+	let ed_space = match modal.replay_keys(ed, " ") {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("space failed"); return },
+	}
+	let plain_wk = _frame_plain_text(render.render_editor(ed_space, 90, 20, Map.new()))
+	Test.assert_contains!(plain_wk, "<Space> Leader", "which-key header renders immediately on Space")
+	Test.assert_contains!(plain_wk, "flash jump", "which-key lists flash jump")
+
+	// 3. gcc comments and uncomments cleanly + Visual gc works
+	let ed_cc = match modal.replay_keys(ed, "jgcc") {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("jgcc failed"); return },
+	}
+	Test.assert_eq_str!(ed_cc.ctx.buf.lines[1], "    // let x = 1", "gcc commented line 2 at indentation")
+	let ed_un = match modal.replay_keys(ed_cc, "gcc") {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("second gcc failed"); return },
+	}
+	Test.assert_eq_str!(ed_un.ctx.buf.lines[1], "    let x = 1", "second gcc uncommented line 2")
+
+	// 4. Flash mode (gs + "le") renders labels & jumps cleanly!
+	let ed_fl = match modal.replay_keys(ed, "gsle") {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("gsle failed"); return },
+	}
+	let plain_fl = _frame_plain_text(render.render_editor(ed_fl, 90, 20, Map.new()))
+	Test.assert_contains!(plain_fl, "flash: le", "flash prompt renders")
+
+	// 5. Sticky context renders when cursor is below top rows
+	let ed_sc = modal.Editor {
+		state: ed.state,
+		ctx: modal.EditorCtx { ..ed.ctx, buf: buffer.move_to(ed.ctx.buf, 3, 0, false) },
+	}
+	let plain_st = _frame_plain_text(render.render_editor(ed_sc, 90, 20, Map.new()))
+	Test.assert_contains!(plain_st, "fn alpha() {", "sticky context header renders")
+
+	// 6. Live `/` incsearch preview + Ctrl+S switching seamlessly into Flash jump labels
+	let ed_srch = match modal.replay_keys(ed, "/let") {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("/let failed"); return },
+	}
+	let plain_srch = _frame_plain_text(render.render_editor(ed_srch, 90, 20, Map.new()))
+	Test.assert_contains!(plain_srch, "[2 visible", "live incsearch shows visible match count")
+	Test.assert_contains!(plain_srch, "Ctrl+S flash labels", "incsearch advertises Ctrl+S flash labels")
+
+	let ed_srch_flash = match modal.Editor.send(ed_srch, modal.EditorEvent.Key(Term.KeyEvent { key: Term.Key.Char("s"), mods: Term.Mods { ctrl: true, alt: false, shift: false } })) {
+		Result.Ok(e) => e,
+		Result.Err(_) => { Test.fail!("Ctrl+S in search failed"); return },
+	}
+	let plain_sf = _frame_plain_text(render.render_editor(ed_srch_flash, 90, 20, Map.new()))
+	Test.assert_contains!(plain_sf, "flash: let", "Ctrl+S transitions / search straight into Flash with existing query")
 }

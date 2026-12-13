@@ -1,4 +1,6 @@
 import core.buffer
+import core.flash
+import core.git_hunks
 import core.highlight
 import core.history
 import core.modal
@@ -121,6 +123,11 @@ fn _mode_badge(st: modal.EditorState) -> (str, Term.Style, Term.CursorShape) {
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Magenta) |> Term.bold,
 			Term.CursorShape.Block,
 		),
+		modal.EditorState.VisualGoPending(_, _) => (
+			" V-GO ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
 		modal.EditorState.OperatorPending(_, _) => (
 			" OP ",
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
@@ -143,6 +150,11 @@ fn _mode_badge(st: modal.EditorState) -> (str, Term.Style, Term.CursorShape) {
 		),
 		modal.EditorState.IndentPending(_, _) => (
 			" INDENT ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.CommentPending(_) => (
+			" COMMENT ",
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.Yellow) |> Term.bold,
 			Term.CursorShape.Underline,
 		),
@@ -180,6 +192,16 @@ fn _mode_badge(st: modal.EditorState) -> (str, Term.Style, Term.CursorShape) {
 			" SPACE ",
 			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.BrightYellow) |> Term.bold,
 			Term.CursorShape.Underline,
+		),
+		modal.EditorState.HunkPending => (
+			" HUNK ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.BrightYellow) |> Term.bold,
+			Term.CursorShape.Underline,
+		),
+		modal.EditorState.Flash(_, _) => (
+			" FLASH ",
+			Term.style() |> Term.fg(Term.Color.Black) |> Term.bg(Term.Color.BrightMagenta) |> Term.bold,
+			Term.CursorShape.Bar,
 		),
 		modal.EditorState.UndoTree(_) => (
 			" UNDO TREE ",
@@ -392,6 +414,127 @@ fn _line_spans(
 	return spans
 }
 
+// Pure which-key hint table for every pending prefix state in modal.Editor.
+pub fn which_key_hints(st: modal.EditorState) -> Option<(str, [(str, str)])> {
+	return match st {
+		modal.EditorState.LeaderPending => Option.Some((
+			"<Space> Leader",
+			[
+				("f", "files"),
+				("/", "grep"),
+				("s", "symbols"),
+				("j", "flash jump"),
+				("h", "git hunk"),
+				("u", "undo tree"),
+				("t", "replay tape"),
+				("e", "AST expand"),
+				("r", "rename"),
+				("v", "var lifecycle"),
+				("d", "diagnostics"),
+				("m", "marks"),
+				("b", "buffers"),
+				("?", "help"),
+			],
+		)),
+		modal.EditorState.GoPending => Option.Some((
+			"g — Go / Code",
+			[
+				("g", "top of file"),
+				("d", "go to def"),
+				("r", "callers/refs"),
+				("c", "comment (gcc)"),
+				("s", "flash jump"),
+				("v", "var lifecycle"),
+				("t", "next tab"),
+				("T", "prev tab"),
+				("-", "prev undo branch"),
+				("+", "next undo branch"),
+			],
+		)),
+		modal.EditorState.BracketPending(fwd) => Option.Some((
+			if fwd { "] — Jump Next" } else { "[ — Jump Prev" },
+			[
+				("f", "function/decl"),
+				("d", "diagnostic"),
+				("c", "git hunk"),
+				("r", "review item"),
+			],
+		)),
+		modal.EditorState.WindowPending => Option.Some((
+			"Ctrl+W — Window Split",
+			[
+				("v", "vertical split"),
+				("s", "horizontal split"),
+				("w", "switch pane"),
+				("h/l", "focus left/right"),
+				("j/k", "focus down/up"),
+				("q", "close split"),
+			],
+		)),
+		modal.EditorState.TextObjectPending(_, _, around) => Option.Some((
+			if around { "a — Around Object" } else { "i — Inside Object" },
+			[
+				("w", "word"),
+				("f", "AST function"),
+				("c", "AST struct/class"),
+				("a", "AST arg/param"),
+				("\"/'", "quotes"),
+				("(/[/{", "brackets/braces"),
+			],
+		)),
+		modal.EditorState.CommentPending(_) => Option.Some((
+			"gc — Toggle Comment",
+			[
+				("c", "current line(s)"),
+				("j/k", "down/up lines"),
+				("G", "to end of file"),
+				("w/b", "word motion"),
+			],
+		)),
+		modal.EditorState.HunkPending => Option.Some((
+			"<Space>h — Git Hunk",
+			[
+				("p", "preview hunk"),
+				("r", "reset hunk"),
+				("n/j", "next hunk"),
+				("N/k", "prev hunk"),
+			],
+		)),
+		modal.EditorState.VisualGoPending(_, _) => Option.Some((
+			"Visual g",
+			[
+				("c", "toggle comment"),
+				("s", "flash extend"),
+				("g", "top of file"),
+			],
+		)),
+		modal.EditorState.ViewPending => Option.Some((
+			"z — Viewport",
+			[
+				("z", "center cursor"),
+				("t", "cursor to top"),
+				("b", "cursor to bottom"),
+			],
+		)),
+		modal.EditorState.MarkSetPending => Option.Some((
+			"m — Set Mark",
+			[
+				("a-z", "local buffer mark"),
+				("A-Z", "global cross-file mark"),
+			],
+		)),
+		modal.EditorState.MarkJumpPending(_) => Option.Some((
+			"` / ' — Jump to Mark",
+			[
+				("a-z", "local mark"),
+				("A-Z", "global mark"),
+				("`", "bounce back"),
+			],
+		)),
+		_ => Option.None,
+	}
+}
+
 fn _help_lines() -> [(str, str)] {
 	return [
 		("#", "LEADER MENU  (<Space>)"),
@@ -406,6 +549,9 @@ fn _help_lines() -> [(str, str)] {
 		("  <Space> r", "Rename symbol across workspace (LSP or AST, also :rename <new>)"),
 		("  <Space> d", "Diagnostics picker for current file (also :diag, ]d/[d jump)"),
 		("  <Space> v", "Highlight variable lifecycle (.taza/taza.db or .dew/index.db, also gv)"),
+		("  <Space> j / gs", "Flash 2-char viewport jump (type 1-2 chars + label key; works in Visual!)"),
+		("  <Space> h", "Git hunk menu (p preview, r reset, n/N jump; also ]c/[c)"),
+		("  gcc / gc<m>", "Toggle language-aware comments (Normal gcc/gc<motion> or Visual gc)"),
 		("", ""),
 		("#", "TAZA DB & MULTI-LANGUAGE LSP / TREE-SITTER AST"),
 		("  K / gd / gr", "Hover / Go to definition / Callers & References (.taza/taza.db, LSP, or TS)"),
@@ -565,6 +711,19 @@ pub fn render_editor_with_highlights(
 	let st_diag_err = Term.style() |> Term.fg(Term.Color.Red) |> Term.bold
 	let st_diag_warn = Term.style() |> Term.fg(Term.Color.Yellow) |> Term.bold
 	let st_diag_info = Term.style() |> Term.fg(Term.Color.Cyan)
+	let st_git_add = Term.style() |> Term.fg(Term.Color.Green)
+	let st_git_mod = Term.style() |> Term.fg(Term.Color.Yellow)
+	let st_git_del = Term.style() |> Term.fg(Term.Color.Red)
+
+	// Precompute live git hunk gutter marks from cached HEAD baseline (zero subprocesses while typing!)
+	let hunk_marks: Map<i64, git_hunks.HunkMark> = if ed.ctx.cfg.gitsigns && !disp_buf.is_dir && !in_tape {
+		match ed.ctx.git_base_lines {
+			Option.Some(base) => git_hunks.compute_hunks(base, disp_buf.lines).marks,
+			Option.None => Map.new(),
+		}
+	} else {
+		Map.new()
+	}
 
 	var ops: [Term.DrawOp] = []
 
@@ -672,7 +831,23 @@ pub fn render_editor_with_highlights(
 			Option.None => {},
 		}
 
-		// Col 2..7: Line numbers
+		// Col 2: Live gitsigns gutter bar (green added, yellow modified, red deleted-below)
+		match Map.get(hunk_marks, line1) {
+			Option.Some(hm) => match hm {
+				git_hunks.HunkMark.Added => {
+					ops = push(ops, Term.op_cell(2, screen_r, "▎", st_git_add))
+				},
+				git_hunks.HunkMark.Modified => {
+					ops = push(ops, Term.op_cell(2, screen_r, "▎", st_git_mod))
+				},
+				git_hunks.HunkMark.DeletedBelow => {
+					ops = push(ops, Term.op_cell(2, screen_r, "▁", st_git_del))
+				},
+			},
+			Option.None => {},
+		}
+
+		// Col 3..7: Line numbers
 		if ed.ctx.cfg.number {
 			let shown = if is_cur || !ed.ctx.cfg.relativenumber {
 				line1
@@ -758,6 +933,91 @@ pub fn render_editor_with_highlights(
 		}
 
 		screen_i += 1
+	}
+
+	// Sticky Enclosing Context Header (nvim-treesitter-context style: pins enclosing fn/struct at top when scrolled down)
+	if ed.ctx.cfg.sticky_context && !disp_buf.is_dir && !is_preview && len(ed.ctx.sticky_lines) > 0 && active_rows >= 6 {
+		let cur_rel_r = disp_buf.cursor.row - view_scroll
+		let show_n = if len(ed.ctx.sticky_lines) > 2 { 2 } else { len(ed.ctx.sticky_lines) }
+		if cur_rel_r >= show_n + 1 {
+			let st_sticky_bg = Term.Color.Ansi256(236)
+			let st_sticky_fill = Term.style() |> Term.bg(st_sticky_bg) |> Term.fg(Term.Color.White)
+			let st_sticky_num = Term.style() |> Term.bg(st_sticky_bg) |> Term.fg(Term.Color.Cyan)
+			let st_sticky_div = Term.style() |> Term.fg(Term.Color.Ansi256(240))
+			var si = 0
+			while si < show_n {
+				let sl = ed.ctx.sticky_lines[si]
+				let sr = top_off + si
+				ops = push(ops, Term.op_fill(0, sr, editor_w, 1, " ", st_sticky_fill))
+				if ed.ctx.cfg.number {
+					ops = push(ops, Term.op_text(3, sr, _pad_left(Conv.i64_to_str(sl.line1), 4) + " ", st_sticky_num))
+				}
+				let s_spans = _preview_line_spans(sl.text, content_w, ed.ctx.cfg.syntax, ed.ctx.cfg.tabstop, st_sticky_bg, Term.Color.White)
+				if len(s_spans) > 0 {
+					ops = push(ops, Term.op_spans(gutter_w, sr, s_spans))
+				}
+				si += 1
+			}
+			// Subtle separator underline below sticky context
+			ops = push(ops, Term.op_text(0, top_off + show_n, Str.repeat("─", editor_w), st_sticky_div))
+		}
+	}
+
+	// Flash.nvim Jump Label Overlay (gs / <Space>j) & Live Incremental `/` Search Preview (incsearch)
+	match ed.state {
+		modal.EditorState.Flash(fquery, _) => {
+			if fquery != "" {
+				let targets = flash.compute_flash_targets(disp_buf, view_scroll, active_rows, fquery)
+				let st_fmatch = Term.style() |> Term.bg(Term.Color.Ansi256(58)) |> Term.fg(Term.Color.BrightYellow) |> Term.bold
+				let st_flabel = Term.style() |> Term.bg(Term.Color.Magenta) |> Term.fg(Term.Color.White) |> Term.bold
+				for t in targets {
+					let sr = top_off + (t.row - view_scroll)
+					if sr >= top_off && sr < top_off + active_rows {
+						let line_s = buffer.line_at(disp_buf, t.row)
+						let vcol = buffer.byte_to_visual_col(line_s, t.col, ed.ctx.cfg.tabstop)
+						let sx = gutter_w + vcol
+						if sx < editor_w {
+							let mtxt = Str.substr(line_s, t.col, if t.col + t.match_len <= len(line_s) { t.match_len } else { len(line_s) - t.col })
+							if len(mtxt) > 0 {
+								ops = push(ops, Term.op_text(sx, sr, mtxt, st_fmatch))
+							}
+							let lx = if sx + len(mtxt) < editor_w { sx + len(mtxt) } else { sx }
+							ops = push(ops, Term.op_cell(lx, sr, t.label, st_flabel))
+						}
+					}
+				}
+			}
+		},
+		modal.EditorState.Search(squery) => {
+			if squery != "" && ed.ctx.cfg.live_preview {
+				let matches = flash.compute_search_matches(disp_buf, view_scroll, active_rows, squery)
+				let next_pos_opt = match buffer.find_next(disp_buf, squery, disp_buf.cursor.row, disp_buf.cursor.col) {
+					Result.Ok(o) => o,
+					Result.Err(_) => Option.None,
+				}
+				let st_smatch = Term.style() |> Term.bg(Term.Color.Ansi256(58)) |> Term.fg(Term.Color.BrightYellow)
+				let st_sfirst = Term.style() |> Term.bg(Term.Color.Cyan) |> Term.fg(Term.Color.Black) |> Term.bold
+				for m in matches {
+					let sr = top_off + (m.0 - view_scroll)
+					if sr >= top_off && sr < top_off + active_rows {
+						let line_s = buffer.line_at(disp_buf, m.0)
+						let vcol = buffer.byte_to_visual_col(line_s, m.1, ed.ctx.cfg.tabstop)
+						let sx = gutter_w + vcol
+						if sx < editor_w {
+							let mtxt = Str.substr(line_s, m.1, if m.1 + m.2 <= len(line_s) { m.2 } else { len(line_s) - m.1 })
+							let is_first = match next_pos_opt {
+								Option.Some(np) => np.row == m.0 && np.col == m.1,
+								Option.None => false,
+							}
+							if len(mtxt) > 0 {
+								ops = push(ops, Term.op_text(sx, sr, mtxt, if is_first { st_sfirst } else { st_smatch }))
+							}
+						}
+					}
+				}
+			}
+		},
+		_ => {},
 	}
 
 	// Secondary Split Pane (Ctrl+W v / Ctrl+W s / :vsplit / :split)
@@ -1231,6 +1491,65 @@ pub fn render_editor_with_highlights(
 		}
 	}
 
+	// Which-Key Live Pending-Prefix Popup (immediate zero-latency discoverability!)
+	if ed.ctx.cfg.which_key && text_rows >= 4 && w >= 30 {
+		match which_key_hints(ed.state) {
+			Option.Some(wk) => {
+				let wk_title = wk.0
+				let wk_items = wk.1
+				let n_wk = len(wk_items)
+				let col_w = 22
+				let cols_per_row = if (w - 4) / col_w >= 4 {
+					4
+				} else if (w - 4) / col_w >= 2 {
+					(w - 4) / col_w
+				} else {
+					1
+				}
+				let data_rows = (n_wk + cols_per_row - 1) / cols_per_row
+				let max_h = if text_rows > 3 { text_rows - 2 } else { 2 }
+				let box_h = if data_rows + 1 > max_h { max_h } else { data_rows + 1 }
+				let box_w = if w - 4 > cols_per_row * col_w + 4 { cols_per_row * col_w + 4 } else { w - 4 }
+				let box_x = (w - box_w) / 2
+				let box_y = top_off + text_rows - box_h
+				let st_wk_bg = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.White)
+				let st_wk_hdr = Term.style() |> Term.bg(Term.Color.Ansi256(237)) |> Term.fg(Term.Color.BrightYellow) |> Term.bold
+				let st_wk_key = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.BrightCyan) |> Term.bold
+				let st_wk_arr = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.BrightBlack)
+				let st_wk_desc = Term.style() |> Term.bg(Term.Color.Ansi256(235)) |> Term.fg(Term.Color.White)
+
+				ops = push(ops, Term.op_fill(box_x, box_y, box_w, box_h, " ", st_wk_bg))
+				ops = push(ops, Term.op_fill(box_x, box_y, box_w, 1, " ", st_wk_hdr))
+				ops = push(ops, Term.op_text(box_x + 1, box_y, " ${wk_title}  (Esc cancel) ", st_wk_hdr))
+
+				var idx = 0
+				while idx < n_wk {
+					let rr = idx / cols_per_row
+					let cc = idx % cols_per_row
+					if rr + 1 < box_h {
+						let item = wk_items[idx]
+						let rx = box_x + 2 + cc * col_w
+						let ry = box_y + 1 + rr
+						let kpad = if len(item.0) < 4 { item.0 + Str.repeat(" ", 4 - len(item.0)) } else { item.0 }
+						let desc_max = col_w - len(kpad) - 4
+						let dclip = if desc_max > 2 && len(item.1) > desc_max {
+							Str.substr(item.1, 0, desc_max - 1) + "…"
+						} else {
+							item.1
+						}
+						ops = push(ops, Term.op_spans(rx, ry, [
+							Term.span(kpad, st_wk_key),
+							Term.span(" → ", st_wk_arr),
+							Term.span(dclip, st_wk_desc),
+						]))
+					}
+					idx += 1
+				}
+			},
+			Option.None => {},
+		}
+	}
+
 	// Hover / Help floating popup (for K inferred-type hover)
 	if ed.ctx.hover_title != "" && text_rows >= 4 && w >= 24 {
 		let pop_w = if w - 6 > 76 { 76 } else { w - 6 }
@@ -1306,7 +1625,27 @@ pub fn render_editor_with_highlights(
 		modal.EditorState.Search(query) => {
 			let line_txt = "/${query}"
 			ops = push(ops, Term.op_text(0, cmd_row, line_txt, st_plain))
+			if query != "" && ed.ctx.cfg.live_preview {
+				let vis_m = flash.compute_search_matches(disp_buf, view_scroll, active_rows, query)
+				let next_info = match buffer.find_next(disp_buf, query, disp_buf.cursor.row, disp_buf.cursor.col) {
+					Result.Ok(opt) => match opt {
+						Option.Some(np) => " · next @ Ln ${np.row + 1}",
+						Option.None => " · no match",
+					},
+					Result.Err(_) => "",
+				}
+				let hint = "  [${len(vis_m)} visible${next_info} · Ctrl+S flash labels]"
+				let hx = len(line_txt) + 1
+				if hx + 8 < w {
+					ops = push(ops, Term.op_text(hx, cmd_row, hint, Term.style() |> Term.fg(Term.Color.BrightBlack)))
+				}
+			}
 			final_cursor = Term.Cursor { col: len(line_txt), row: cmd_row, shape: Term.CursorShape.Bar }
+		},
+		modal.EditorState.Flash(fquery, _) => {
+			let line_txt = "⚡ flash: ${fquery}"
+			ops = push(ops, Term.op_text(0, cmd_row, line_txt, Term.style() |> Term.fg(Term.Color.BrightMagenta) |> Term.bold))
+			final_cursor = Term.Cursor { col: len("flash: ") + 2 + len(fquery), row: cmd_row, shape: Term.CursorShape.Bar }
 		},
 		modal.EditorState.Picker(_, _, _, _) => {
 			ops = push(ops, Term.op_text(0, cmd_row, "Enter: open  Up/Down/Ctrl+J/K: move  Tab: trunc (end/mid/start)  Esc: cancel", Term.style() |> Term.fg(Term.Color.BrightBlack)))

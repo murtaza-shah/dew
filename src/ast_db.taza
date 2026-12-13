@@ -771,6 +771,33 @@ pub fn lookup_breadcrumb!(root_dir: str, file_path: str, line1: i64) -> str {
 	return Str.join(parts, " › ")
 }
 
+// Return enclosing declaration header lines scrolled off the top of the viewport (nvim-treesitter-context style).
+pub fn lookup_sticky_context!(root_dir: str, file_path: str, scroll_row0: i64, buf_lines: [str]) -> [types.StickyLine] {
+	var out: [types.StickyLine] = []
+	if scroll_row0 <= 0 || file_path == "" {
+		return out
+	}
+	let db = match _open_existing!(root_dir) {
+		Option.Some(d) => d,
+		Option.None => return out,
+	}
+	let rel = rel_to_root(file_path, root_dir)
+	let top_visible1 = scroll_row0 + 1
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT n.start_line FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.is_decl = 1 AND n.name != '' AND n.kind NOT LIKE '%parameter%' AND n.kind NOT LIKE '%field_declaration%' AND n.start_line < ?2 AND n.end_line >= ?2 ORDER BY (n.end_line - n.start_line) DESC, n.start_line ASC LIMIT 2"
+	)
+	taza_db_bind_str!(stmt, 1, rel)
+	taza_db_bind_i64!(stmt, 2, top_visible1)
+	while taza_db_step!(stmt) == 1 {
+		let sl1 = taza_db_col_i64(stmt, 0)
+		if sl1 >= 1 && sl1 <= len(buf_lines) {
+			out = push(out, types.StickyLine { line1: sl1, text: buf_lines[sl1 - 1] })
+		}
+	}
+	return out
+}
+
 // Jump to next (forward=true) or previous (forward=false) declaration line in file_path (]f / [f).
 pub fn lookup_next_decl!(root_dir: str, file_path: str, cur_line1: i64, forward: bool) -> Option<(i64, str)> {
 	let db = match _open_existing!(root_dir) {
@@ -1029,4 +1056,7 @@ fn test_ast_db_roundtrip!() -> void {
 	Test.assert_eq_i64!(len(refs), 2, "expected def + ref")
 	let syms = lookup_symbols!(tmp, "")
 	Test.assert_eq_i64!(len(syms), 2, "expected 2 decl symbols")
+	let sticky = lookup_sticky_context!(tmp, "src/math.c", 4, ["", "", "int compute_sum() {", "  int a = 1;", "  return a;", "}"])
+	Test.assert_eq_i64!(len(sticky), 1, "expected 1 sticky context line when scrolled inside compute_sum")
+	Test.assert_eq_i64!(sticky[0].line1, 3, "sticky line number is 3")
 }

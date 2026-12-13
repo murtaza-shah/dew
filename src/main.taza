@@ -196,6 +196,34 @@ fn _lookup_breadcrumb!(root_dir: str, file_path: str, row0: i64, is_dir: bool) -
 	return bc
 }
 
+fn _lookup_sticky_context!(root_dir: str, file_path: str, scroll_row0: i64, buf_lines: [str], is_dir: bool) -> [types.StickyLine] {
+	if is_dir || file_path == "" || scroll_row0 <= 0 {
+		return []
+	}
+	if Str.ends_with(file_path, ".taza") {
+		return taza_db.lookup_sticky_context!(file_path, scroll_row0, buf_lines)
+	}
+	return ast_db.lookup_sticky_context!(root_dir, file_path, scroll_row0, buf_lines)
+}
+
+// Load git HEAD baseline lines once per file open/switch so gitsigns gutter updates live with zero git calls while typing!
+fn _load_git_base_lines!(root_dir: str, file_path: str, is_dir: bool) -> Option<[str]> {
+	if is_dir || file_path == "" || root_dir == "" {
+		return Option.None
+	}
+	let rel = ast_db.rel_to_root(file_path, root_dir)
+	if rel == "" || Str.starts_with(rel, "/") || Str.starts_with(rel, "[") {
+		return Option.None
+	}
+	match Os.exec!("git", ["-C", root_dir, "show", "HEAD:${rel}"]) {
+		Result.Ok(res) if res.status == 0 => {
+			let b = buffer.from_text(file_path, res.stdout)
+			return Option.Some(b.lines)
+		},
+		_ => return Option.None,
+	}
+}
+
 struct ApplyScratchMeta {
 	decl: apply_parse.DeclSpan,
 	full_path: str,
@@ -1453,7 +1481,7 @@ fn run!() -> Result<i64, str> {
 	}
 
 	let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, query, apply, diff, review, slice, lock)")
-		|> Cli.version("0.0.15")
+		|> Cli.version("0.0.16")
 		|> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
 		|> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")
 		|> Cli.flag("delete", "d", "Delete this directory's persistent session & replay tape (combine with -a for all)")
@@ -1470,7 +1498,7 @@ fn run!() -> Result<i64, str> {
 		return Result.Ok(0)
 	}
 	if parsed.version_requested {
-		Io.println!("dew 0.0.15")
+		Io.println!("dew 0.0.16")
 		return Result.Ok(0)
 	}
 
@@ -1695,11 +1723,17 @@ fn run!() -> Result<i64, str> {
 		var last_yank_seq = ed.ctx.yank_seq
 		var last_bc_row = -1
 		var last_bc_path = ""
+		var last_sticky_scroll = -1
+		var last_sticky_path = ""
 		var last_pv_path = ""
 		var last_pv_line = -1
 		ed = modal.set_breadcrumb(ed, _lookup_breadcrumb!(root_dir, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.is_dir))
+		ed = modal.set_git_base(ed, _load_git_base_lines!(root_dir, ed.ctx.buf.path, ed.ctx.buf.is_dir))
+		ed = modal.set_sticky_lines(ed, _lookup_sticky_context!(root_dir, ed.ctx.buf.path, ed.ctx.scroll_row, ed.ctx.buf.lines, ed.ctx.buf.is_dir))
 		last_bc_row = ed.ctx.buf.cursor.row
 		last_bc_path = ed.ctx.buf.path
+		last_sticky_scroll = ed.ctx.scroll_row
+		last_sticky_path = ed.ctx.buf.path
 
 		while !modal.Editor.is_done(ed) {
 			let next_frame = render.render_editor_with_highlights(ed, sz.cols, sz.rows, authors, ts_hl)
@@ -1769,6 +1803,7 @@ fn run!() -> Result<i64, str> {
 						ts_hl = Map.new()
 						cell_set!(ast_sel_stack, [])
 						ed = modal.set_diagnostics(ed, if ed.ctx.buf.is_dir { [] } else { taza_db.load_diagnostics!(last_path) })
+						ed = modal.set_git_base(ed, _load_git_base_lines!(root_dir, last_path, ed.ctx.buf.is_dir))
 						ed = modal.apply_resize(ed, sz.cols, sz.rows)
 						if !ed.ctx.buf.is_dir && last_path != "" {
 							let txt = buffer.to_text(ed.ctx.buf)
@@ -1795,6 +1830,14 @@ fn run!() -> Result<i64, str> {
 						last_bc_path = ed.ctx.buf.path
 						let bc = _lookup_breadcrumb!(root_dir, last_bc_path, last_bc_row, ed.ctx.buf.is_dir)
 						ed = modal.set_breadcrumb(ed, bc)
+					}
+
+					// Refresh sticky context header whenever viewport scroll or active file changes
+					if ed.ctx.scroll_row != last_sticky_scroll || ed.ctx.buf.path != last_sticky_path {
+						last_sticky_scroll = ed.ctx.scroll_row
+						last_sticky_path = ed.ctx.buf.path
+						let sl = _lookup_sticky_context!(root_dir, last_sticky_path, last_sticky_scroll, ed.ctx.buf.lines, ed.ctx.buf.is_dir)
+						ed = modal.set_sticky_lines(ed, sl)
 					}
 
 					// Refresh live file/line preview pane whenever hovered picker entry changes

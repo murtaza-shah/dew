@@ -11,6 +11,12 @@ pub struct DiagItem {
 	message: str,
 }
 
+// Sticky enclosing declaration header pinned at the top of the viewport (nvim-treesitter-context style).
+pub struct StickyLine {
+	line1: i64,
+	text: str,
+}
+
 // Single variable lifecycle event (from .taza/taza.db v_var_lifecycle).
 pub struct VarEventInfo {
 	line: i64,

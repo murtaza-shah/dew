@@ -1,0 +1,141 @@
+import core.buffer
+import std.Array
+import std.Str
+
+// Return the idiomatic line-comment prefix for `path` (matching Comment.nvim defaults).
+pub fn prefix_for_path(path: str) -> str {
+	let p = Str.lower(path)
+	if Str.ends_with(p, ".py") || Str.ends_with(p, ".pyi") || Str.ends_with(p, ".sh") || Str.ends_with(p, ".bash") || Str.ends_with(p, ".zsh") || Str.ends_with(p, ".toml") || Str.ends_with(p, ".yaml") || Str.ends_with(p, ".yml") || Str.ends_with(p, ".rb") || Str.ends_with(p, ".pl") || Str.ends_with(p, ".r") || Str.ends_with(p, ".nix") || Str.ends_with(p, "makefile") || Str.ends_with(p, "dockerfile") || Str.ends_with(p, ".gitignore") {
+		return "#"
+	}
+	if Str.ends_with(p, ".lua") || Str.ends_with(p, ".sql") || Str.ends_with(p, ".hs") || Str.ends_with(p, ".elm") {
+		return "--"
+	}
+	if Str.ends_with(p, ".clj") || Str.ends_with(p, ".cljs") || Str.ends_with(p, ".cljc") || Str.ends_with(p, ".edn") || Str.ends_with(p, ".scm") || Str.ends_with(p, ".el") || Str.ends_with(p, ".lisp") {
+		return ";"
+	}
+	if Str.ends_with(p, ".vim") {
+		return "\""
+	}
+	return "//"
+}
+
+fn _leading_ws_len(line: str) -> i64 {
+	let n = len(line)
+	var i = 0
+	while i < n {
+		let b = Str.byte_at(line, i)
+		if b == 32 || b == 9 {
+			i += 1
+		} else {
+			break
+		}
+	}
+	return i
+}
+
+fn _line_is_blank(line: str) -> bool {
+	return Str.trim(line) == ""
+}
+
+fn _line_is_commented(line: str, pfx: str) -> bool {
+	let trimmed = Str.trim(line)
+	return Str.starts_with(trimmed, pfx)
+}
+
+fn _uncomment_line(line: str, pfx: str) -> str {
+	let ws = _leading_ws_len(line)
+	let rest = Str.substr(line, ws, len(line) - ws)
+	if !Str.starts_with(rest, pfx) {
+		return line
+	}
+	let after = Str.substr(rest, len(pfx), len(rest) - len(pfx))
+	let stripped = if Str.starts_with(after, " ") {
+		Str.substr(after, 1, len(after) - 1)
+	} else {
+		after
+	}
+	return Str.substr(line, 0, ws) + stripped
+}
+
+fn _comment_line_at(line: str, pfx: str, col: i64) -> str {
+	let n = len(line)
+	let c = if col < 0 { 0 } else if col > n { n } else { col }
+	return Str.substr(line, 0, c) + pfx + " " + Str.substr(line, c, n - c)
+}
+
+// Toggle comments cleanly across inclusive 0-based rows [r0_in .. r1_in].
+// - If EVERY non-blank line in the range is commented -> uncomments all of them.
+// - Otherwise -> comments all non-blank lines aligned at the block's minimum common indentation.
+// - Leaves blank lines untouched (matching Comment.nvim).
+pub fn toggle_lines(buf: buffer.Buffer, r0_in: i64, r1_in: i64) -> buffer.Buffer {
+	let total = buffer.line_count(buf)
+	if total <= 0 {
+		return buf
+	}
+	var r0 = if r0_in <= r1_in { r0_in } else { r1_in }
+	var r1 = if r0_in <= r1_in { r1_in } else { r0_in }
+	if r0 < 0 {
+		r0 = 0
+	}
+	if r1 >= total {
+		r1 = total - 1
+	}
+	if r0 > r1 {
+		return buf
+	}
+
+	let pfx = prefix_for_path(buf.path)
+	var non_blank_count = 0
+	var all_commented = true
+	var min_indent = 999999
+
+	var r = r0
+	while r <= r1 {
+		let ln = buf.lines[r]
+		if !_line_is_blank(ln) {
+			non_blank_count += 1
+			if !_line_is_commented(ln, pfx) {
+				all_commented = false
+			}
+			let ws = _leading_ws_len(ln)
+			if ws < min_indent {
+				min_indent = ws
+			}
+		}
+		r += 1
+	}
+
+	if non_blank_count == 0 {
+		// Single blank line toggle: insert comment prefix at start of r0
+		let nl = Array.set(buf.lines, r0, "${pfx} ")
+		return buffer.Buffer { ..buf, lines: nl, dirty: true } |> buffer.clamp_cursor(false)
+	}
+
+	var out = buf.lines
+	var ri = r0
+	while ri <= r1 {
+		let ln = out[ri]
+		if !_line_is_blank(ln) {
+			let updated = if all_commented {
+				_uncomment_line(ln, pfx)
+			} else {
+				_comment_line_at(ln, pfx, min_indent)
+			}
+			out = Array.set(out, ri, updated)
+		}
+		ri += 1
+	}
+	return buffer.Buffer { ..buf, lines: out, dirty: true } |> buffer.clamp_cursor(false)
+}
+
+expect {
+	prefix_for_path("src/main.taza") == "//" && prefix_for_path("script.py") == "#" && prefix_for_path("init.lua") == "--" && prefix_for_path("core.clj") == ";"
+}
+
+expect {
+	let b0 = buffer.from_text("a.taza", "    let x = 1\n    let y = 2\n")
+	let b1 = toggle_lines(b0, 0, 1)
+	let b2 = toggle_lines(b1, 0, 1)
+	b1.lines[0] == "    // let x = 1" && b1.lines[1] == "    // let y = 2" && b2.lines == b0.lines
+}

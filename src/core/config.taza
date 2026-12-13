@@ -12,6 +12,9 @@ pub struct Config {
 	provenance: bool,
 	mouse: bool,
 	clipboard: bool,
+	which_key: bool,
+	gitsigns: bool,
+	sticky_context: bool,
 	scrolloff: i64,
 }
 
@@ -26,6 +29,9 @@ pub fn default_config() -> Config {
 		provenance: true,
 		mouse: true,
 		clipboard: true,
+		which_key: true,
+		gitsigns: true,
+		sticky_context: true,
 		scrolloff: 3,
 	}
 }

@@ -328,6 +328,39 @@ pub fn lookup_breadcrumb!(file_path: str, line1: i64) -> str {
 	return Str.join(parts, " › ")
 }
 
+// Return enclosing declaration header lines scrolled off the top of the viewport for .taza files.
+pub fn lookup_sticky_context!(file_path: str, scroll_row0: i64, buf_lines: [str]) -> [types.StickyLine] {
+	var out: [types.StickyLine] = []
+	if scroll_row0 <= 0 || file_path == "" {
+		return out
+	}
+	let found = match find_project_db!(file_path) {
+		Option.Some(pair) => pair,
+		Option.None => return out,
+	}
+	let db = match Db.open!(found.0) {
+		Result.Ok(d) => d,
+		Result.Err(_) => return out,
+	}
+	let rel = _rel_to_root(file_path, found.1)
+	let like_suffix = "%/${rel}"
+	let top_visible1 = scroll_row0 + 1
+	let stmt = taza_db_prepare!(
+		db,
+		"SELECT COALESCE(n.start_line, 1) FROM nodes n JOIN modules m ON m.id = n.module_id WHERE n.tombstoned = 0 AND n.kind IN ('fn','struct','enum','table','machine') AND n.name != '' AND (m.path = ?1 OR m.path LIKE ?2) AND COALESCE(n.start_line, 1) < ?3 AND COALESCE(n.end_line, COALESCE(n.start_line, 1)) >= ?3 ORDER BY (COALESCE(n.end_line, COALESCE(n.start_line, 1)) - COALESCE(n.start_line, 1)) DESC LIMIT 2"
+	)
+	taza_db_bind_str!(stmt, 1, rel)
+	taza_db_bind_str!(stmt, 2, like_suffix)
+	taza_db_bind_i64!(stmt, 3, top_visible1)
+	while taza_db_step!(stmt) == 1 {
+		let sl1 = taza_db_col_i64(stmt, 0)
+		if sl1 >= 1 && sl1 <= len(buf_lines) {
+			out = push(out, types.StickyLine { line1: sl1, text: buf_lines[sl1 - 1] })
+		}
+	}
+	return out
+}
+
 // Jump to next (forward=true) or previous (forward=false) top-level declaration in a .taza file (]f / [f).
 pub fn lookup_next_decl!(file_path: str, cur_line1: i64, forward: bool) -> Option<(i64, str)> {
 	if file_path == "" {

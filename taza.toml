@@ -1,5 +1,5 @@
 name = "dew"
-version = "0.0.15"
+version = "0.0.16"
 entry = "src/main.taza"
 target = "host"
 

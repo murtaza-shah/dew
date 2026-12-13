@@ -1,7 +1,10 @@
 import core.apply_parse
 import core.ast_diff
 import core.buffer
+import core.comment
 import core.config
+import core.flash
+import core.git_hunks
 import core.highlight
 import core.history
 import core.modal
@@ -237,6 +240,10 @@ pub fn fuzz_apply_query_and_picker(raw: str) -> bool {
 	let _ = ast_diff.parse_diff_cmd(raw)
 	let _ = ast_diff.parse_slice_cmd(raw, false)
 	let _ = ast_diff.parse_slice_cmd(raw, true)
+	let b = buffer.from_text("f.taza", raw)
+	let _ = comment.toggle_lines(b, 0, buffer.line_count(b) - 1)
+	let _ = flash.compute_flash_targets(b, 0, 20, if len(raw) >= 2 { Str.substr(raw, 0, 2) } else { raw })
+	let _ = git_hunks.compute_hunks(Str.lines(raw), b.lines)
 	for mode in [types.PickerTruncMode.End, types.PickerTruncMode.Middle, types.PickerTruncMode.Start] {
 		let tr = types.truncate_for_picker(raw, 18, mode)
 		if types.utf8_char_count(tr) > 18 {
