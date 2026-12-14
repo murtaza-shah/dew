@@ -2189,7 +2189,7 @@ fn run!() -> Result<i64, str> {
         return _run_dew_example_cli!(raw_args)
     }
     let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example)")
-        |> Cli.version("0.0.19")
+        |> Cli.version("0.0.20")
         |> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
         |> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")
         |> Cli.flag("delete", "d", "Delete this directory's persistent session & replay tape (combine with -a for all)")
@@ -2205,7 +2205,7 @@ fn run!() -> Result<i64, str> {
         return Result.Ok(0)
     }
     if parsed.version_requested {
-        Io.println!("dew 0.0.19")
+        Io.println!("dew 0.0.20")
         return Result.Ok(0)
     }
     let cwd = oil.strip_trailing_slash(Os.cwd!())
