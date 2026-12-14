@@ -15,9 +15,14 @@ on_fail = "dirty"
 
 [[flows.release.step]]
 name = "get-tag"
-cmd = "echo getting tag"
+cmd = "./sh2-workflows/get-tag.sh"
+next = "tag-and-ship"
 
 
 [[flows.release.step]]
 name = "dirty"
 cmd = "echo working tree was dirty, commit first"
+
+[[flows.release.step]]
+name = "tag-and-ship"
+cmd = "cat ./sh2-workflows/next_version.txt"
