@@ -1,0 +1,23 @@
+[[flows.release]]
+args = ["version"]
+
+[[flows.release.step]]
+name = "Confirm version"
+kind = "gate"
+prompt = "Confirm $version is indeed the target?"
+on_approve = "check-working-tree"
+
+[[flows.release.step]]
+name = "check-working-tree"
+cmd = "./sh2-workflows/check-worktree.sh"
+next = "get-tag"
+on_fail = "dirty"
+
+[[flows.release.step]]
+name = "get-tag"
+cmd = "echo getting tag"
+
+
+[[flows.release.step]]
+name = "dirty"
+cmd = "echo working tree was dirty, commit first"

@@ -565,6 +565,70 @@ pub fn parse_sub_cmd(raw: str) -> Option<SubCmd> {
     })
 }
 
+fn _content_width(view_cols: i64, cfg: config.Config, split: Option<types.SplitPane>, n_tabs: i64) -> i64 {
+    let w = if view_cols < 16 {
+        16
+    } else {
+        view_cols
+    }
+    let side_w = match split {
+        Option.Some(sp) => match sp.dir {
+            types.SplitDir.Vertical => if w >= 60 && sp.other_tab >= 0 && sp.other_tab < n_tabs {
+                w / 2
+            } else {
+                0
+            },
+            types.SplitDir.Horizontal => 0,
+        },
+        Option.None => 0,
+    }
+    let editor_w = w - side_w
+    let gutter_w = if cfg.number {
+        8
+    } else {
+        3
+    }
+    return if editor_w > gutter_w {
+        editor_w - gutter_w
+    } else {
+        1
+    }
+}
+
+fn _active_view_rows(view_rows: i64, split: Option<types.SplitPane>, n_tabs: i64) -> i64 {
+    let vh = if view_rows < 1 {
+        1
+    } else {
+        view_rows
+    }
+    return match split {
+        Option.Some(sp) => match sp.dir {
+            types.SplitDir.Horizontal => if vh >= 8 && sp.other_tab >= 0 && sp.other_tab < n_tabs {
+                vh / 2
+            } else {
+                vh
+            },
+            types.SplitDir.Vertical => vh,
+        },
+        Option.None => vh,
+    }
+}
+
+fn _clamp_view(scroll_row: i64, scroll_col: i64, buf: buffer.Buffer, view_rows: i64, view_cols: i64, cfg: config.Config, split: Option<types.SplitPane>, n_tabs: i64) -> (i64, i64) {
+    let vh = _active_view_rows(view_rows, split, n_tabs)
+    let cw = _content_width(view_cols, cfg, split, n_tabs)
+    if cfg.wrap {
+        let sr = types.clamp_scroll_wrapped(buf, scroll_row, vh, cfg.scrolloff, cfg.tabstop, cw, cfg.showbreak)
+        return (sr, 0)
+    }
+    let sr = _clamp_scroll(scroll_row, buf.cursor.row, vh, cfg.scrolloff, buffer.line_count(buf))
+    let line = buffer.line_at(buf, buf.cursor.row)
+    let cur_vc = buffer.byte_to_visual_col(line, buf.cursor.col, cfg.tabstop)
+    let line_vis = types.line_visual_len(line, cfg.tabstop)
+    let sc = types.clamp_scroll_col(scroll_col, cur_vc, line_vis, cw, cfg.sidescrolloff)
+    return (sr, sc)
+}
+
 fn _clamp_scroll(scroll_row: i64, cursor_row: i64, view_rows: i64, scrolloff: i64, total_lines: i64) -> i64 {
     let vh = if view_rows < 1 {
         1
@@ -651,7 +715,7 @@ fn _motion_target(buf: buffer.Buffer, key: Term.Key, count: i64) -> Option<(buff
     }
 }
 
-fn _sync_tabs(tabs: [types.BufferTab], active: i64, buf: buffer.Buffer, hist: history.History, scroll_row: i64) -> [types.BufferTab] {
+fn _sync_tabs(tabs: [types.BufferTab], active: i64, buf: buffer.Buffer, hist: history.History, scroll_row: i64, scroll_col: i64) -> [types.BufferTab] {
     if active < 0 || active >= len(tabs) {
         return tabs
     }
@@ -659,6 +723,7 @@ fn _sync_tabs(tabs: [types.BufferTab], active: i64, buf: buffer.Buffer, hist: hi
         buf: buf,
         hist: hist,
         scroll_row: scroll_row,
+        scroll_col: scroll_col,
     })
 }
 
@@ -779,6 +844,7 @@ pub strict machine Editor {
         register_linewise: bool,
         count_buf: i64,
         scroll_row: i64,
+        scroll_col: i64,
         view_cols: i64,
         view_rows: i64,
         last_search: str,
@@ -851,7 +917,7 @@ pub strict machine Editor {
             path: path,
             dirty: false,
         }
-        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
         ctx.status = msg
         ctx.status_is_err = false
         ctx.pending_action = ShellAction.None
@@ -862,8 +928,10 @@ pub strict machine Editor {
         let keep_row = ctx.buf.cursor.row
         ctx.buf = buffer.move_to(new_buf, keep_row, 0, false)
         ctx.hist = history.commit(ctx.hist, ctx.buf, "oil save")
-        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
-        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+        ctx.scroll_row = _sr
+        ctx.scroll_col = _sc
+        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
         ctx.status = msg
         ctx.status_is_err = false
         ctx.pending_action = ShellAction.None
@@ -893,7 +961,9 @@ pub strict machine Editor {
         let clamped_a = buffer.clamp_pos(ctx.buf, anchor, false)
         let clamped_e = buffer.clamp_pos(ctx.buf, end_pos, false)
         ctx.buf = buffer.move_to(ctx.buf, clamped_e.row, clamped_e.col, false)
-        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+        ctx.scroll_row = _sr
+        ctx.scroll_col = _sc
         ctx.status = label
         ctx.status_is_err = false
         ctx.pending_action = ShellAction.None
@@ -912,8 +982,10 @@ pub strict machine Editor {
         ctx.buf = new_buf
         ctx.hist = history.commit(ctx.hist, ctx.buf, "rename")
         ctx.edit_seq += 1
-        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
-        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+        ctx.scroll_row = _sr
+        ctx.scroll_col = _sc
+        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
         ctx.status = msg
         ctx.status_is_err = false
         ctx.pending_action = ShellAction.None
@@ -921,24 +993,27 @@ pub strict machine Editor {
         Normal
     }
     on Normal | Command | Picker | Tape, OpenOrSwitchBuffer(new_buf: buffer.Buffer, target_row: i64, target_col: i64, msg: str) -> {
-        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
         let existing = _find_tab_by_path(ctx.tabs, new_buf.path)
         if existing >= 0 {
             ctx.active_tab = existing
             let tab = ctx.tabs[existing]
             ctx.buf = buffer.move_to(tab.buf, target_row, target_col, false)
             ctx.hist = tab.hist
-            ctx.scroll_row = _clamp_scroll(tab.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+            let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+            ctx.scroll_row = _sr
+            ctx.scroll_col = _sc
         } else {
             let positioned = buffer.move_to(new_buf, target_row, target_col, false)
             let nhist = history.init(positioned)
-            let sr = _clamp_scroll(0, positioned.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(positioned))
+            let (sr, sc) = _clamp_view(0, 0, positioned, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs) + 1)
             // Replace initial unnamed clean buffer if it's the only tab
             if len(ctx.tabs) == 1 && ctx.tabs[0].buf.path == "" && !ctx.tabs[0].buf.dirty && buffer.line_count(ctx.tabs[0].buf) == 1 && buffer.line_at(ctx.tabs[0].buf, 0) == "" {
                 ctx.tabs = [types.BufferTab {
                     buf: positioned,
                     hist: nhist,
                     scroll_row: sr,
+                    scroll_col: sc,
                 }]
                 ctx.active_tab = 0
             } else {
@@ -946,14 +1021,16 @@ pub strict machine Editor {
                     buf: positioned,
                     hist: nhist,
                     scroll_row: sr,
+                    scroll_col: sc,
                 })
                 ctx.active_tab = len(ctx.tabs) - 1
             }
             ctx.buf = positioned
             ctx.hist = nhist
             ctx.scroll_row = sr
+            ctx.scroll_col = sc
         }
-        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
         ctx.status = msg
         ctx.status_is_err = false
         ctx.hover_title = ""
@@ -965,8 +1042,10 @@ pub strict machine Editor {
     }
     on Normal | Picker | Tape, JumpTo(row: i64, col: i64, msg: str) -> {
         ctx.buf = buffer.move_to(ctx.buf, row, col, false)
-        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
-        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+        ctx.scroll_row = _sr
+        ctx.scroll_col = _sc
+        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
         ctx.status = msg
         ctx.status_is_err = false
         ctx.pending_action = ShellAction.None
@@ -993,6 +1072,9 @@ pub strict machine Editor {
         ctx.register = y
         ctx.register_linewise = false
         ctx.yank_seq += 1
+        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+        ctx.scroll_row = _sr
+        ctx.scroll_col = _sc
         ctx.pending_action = ShellAction.None
         if op == OpKind.Delete {
             ctx.hist = history.commit(ctx.hist, ctx.buf, "delete ${lbl}")
@@ -1007,8 +1089,10 @@ pub strict machine Editor {
         } else {
             ctx.status = "yanked ${lbl} (${len(y)} bytes)"
         }
-        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
-        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+        ctx.scroll_row = _sr
+        ctx.scroll_col = _sc
+        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
         if go_ins {
             Insert
         } else {
@@ -1052,7 +1136,9 @@ pub strict machine Editor {
                                 ctx.status = "already at newest change"
                             },
                         }
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         Normal
                     } else if ch == "d" {
                         let half = if ctx.view_rows > 2 {
@@ -1061,7 +1147,9 @@ pub strict machine Editor {
                             1
                         }
                         ctx.buf = buffer.move_down(ctx.buf, half, false)
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         Normal
                     } else if ch == "u" {
                         let half = if ctx.view_rows > 2 {
@@ -1070,7 +1158,9 @@ pub strict machine Editor {
                             1
                         }
                         ctx.buf = buffer.move_up(ctx.buf, half, false)
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         Normal
                     } else if ch == "s" {
                         ctx.pending_action = ShellAction.Save(ctx.buf.path)
@@ -1125,45 +1215,65 @@ pub strict machine Editor {
             Term.Key.Left => {
                 ctx.count_buf = 0
                 ctx.buf = buffer.move_left(ctx.buf, cnt, false)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Normal
             },
             Term.Key.Right => {
                 ctx.count_buf = 0
                 ctx.buf = buffer.move_right(ctx.buf, cnt, false)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Normal
             },
             Term.Key.Up => {
                 ctx.count_buf = 0
                 ctx.buf = buffer.move_up(ctx.buf, cnt, false)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Normal
             },
             Term.Key.Down => {
                 ctx.count_buf = 0
                 ctx.buf = buffer.move_down(ctx.buf, cnt, false)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Normal
             },
             Term.Key.Home => {
                 ctx.count_buf = 0
                 ctx.buf = buffer.move_line_start(ctx.buf)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Normal
             },
             Term.Key.End => {
                 ctx.count_buf = 0
                 ctx.buf = buffer.move_line_end(ctx.buf, false)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Normal
             },
             Term.Key.PageUp => {
                 ctx.count_buf = 0
                 ctx.buf = buffer.move_up(ctx.buf, ctx.view_rows, false)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Normal
             },
             Term.Key.PageDown => {
                 ctx.count_buf = 0
                 ctx.buf = buffer.move_down(ctx.buf, ctx.view_rows, false)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Normal
             },
             Term.Key.Char(ch) => {
@@ -1190,47 +1300,72 @@ pub strict machine Editor {
                 // Motions
                 if ch == "h" {
                     ctx.buf = buffer.move_left(ctx.buf, cnt, false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "l" {
                     ctx.buf = buffer.move_right(ctx.buf, cnt, false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "j" {
                     ctx.buf = buffer.move_down(ctx.buf, cnt, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "k" {
                     ctx.buf = buffer.move_up(ctx.buf, cnt, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "w" {
                     ctx.buf = buffer.move_word_next(ctx.buf, cnt)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "b" {
                     ctx.buf = buffer.move_word_prev(ctx.buf, cnt)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "e" {
                     ctx.buf = buffer.move_word_end(ctx.buf, cnt)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "0" {
                     ctx.buf = buffer.move_line_start(ctx.buf)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "^" {
                     ctx.buf = buffer.move_first_non_blank(ctx.buf)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "\$" {
                     ctx.buf = buffer.move_line_end(ctx.buf, false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "G" {
@@ -1239,7 +1374,9 @@ pub strict machine Editor {
                     } else {
                         ctx.buf = buffer.move_bottom(ctx.buf)
                     }
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 // Mode entries
@@ -1251,6 +1388,9 @@ pub strict machine Editor {
                 }
                 if ch == "I" {
                     ctx.buf = buffer.move_first_non_blank(ctx.buf)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.recording_change = Option.Some(ChangeKind.InsertEnter("I"))
                     ctx.recording_steps = []
                     return Insert
@@ -1260,12 +1400,18 @@ pub strict machine Editor {
                     if line_len > 0 {
                         ctx.buf = buffer.move_to(ctx.buf, ctx.buf.cursor.row, ctx.buf.cursor.col + 1, true)
                     }
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.recording_change = Option.Some(ChangeKind.InsertEnter("a"))
                     ctx.recording_steps = []
                     return Insert
                 }
                 if ch == "A" {
                     ctx.buf = buffer.move_line_end(ctx.buf, true)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.recording_change = Option.Some(ChangeKind.InsertEnter("A"))
                     ctx.recording_steps = []
                     return Insert
@@ -1273,7 +1419,9 @@ pub strict machine Editor {
                 if ch == "o" {
                     ctx.buf = buffer.open_line_below(ctx.buf)
                     ctx.edit_seq += 1
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.recording_change = Option.Some(ChangeKind.InsertEnter("o"))
                     ctx.recording_steps = []
                     return Insert
@@ -1281,7 +1429,9 @@ pub strict machine Editor {
                 if ch == "O" {
                     ctx.buf = buffer.open_line_above(ctx.buf)
                     ctx.edit_seq += 1
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.recording_change = Option.Some(ChangeKind.InsertEnter("O"))
                     ctx.recording_steps = []
                     return Insert
@@ -1319,6 +1469,9 @@ pub strict machine Editor {
                     ctx.edit_seq += 1
                     ctx.recording_change = Option.Some(ChangeKind.ChangeLines(cnt))
                     ctx.recording_steps = []
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Insert
                 }
                 if ch == "C" {
@@ -1337,6 +1490,9 @@ pub strict machine Editor {
                     ctx.edit_seq += 1
                     ctx.recording_change = Option.Some(ChangeKind.ChangeMotion(("$", 1)))
                     ctx.recording_steps = []
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Insert
                 }
                 if ch == "D" {
@@ -1359,6 +1515,9 @@ pub strict machine Editor {
                         kind: ChangeKind.DeleteMotion(("$", 1)),
                         insert_steps: [],
                     }
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "s" {
@@ -1382,6 +1541,9 @@ pub strict machine Editor {
                     ctx.edit_seq += 1
                     ctx.recording_change = Option.Some(ChangeKind.ChangeMotion(("l", cnt)))
                     ctx.recording_steps = []
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Insert
                 }
                 if ch == "f" {
@@ -1410,6 +1572,9 @@ pub strict machine Editor {
                             } else {
                                 buffer.find_char_backward(ctx.buf, fch, ftill)
                             }
+                            let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                            ctx.scroll_row = _sr
+                            ctx.scroll_col = _sc
                         },
                         Option.None => {},
                     }
@@ -1417,7 +1582,9 @@ pub strict machine Editor {
                 }
                 if ch == "%" {
                     ctx.buf = buffer.find_matching_bracket(ctx.buf)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "r" {
@@ -1460,7 +1627,9 @@ pub strict machine Editor {
                             ctx.hist = history.commit(ctx.hist, ctx.buf, "repeat (.)")
                             ctx.edit_seq += 1
                             ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "repeat (.)"))
-                            ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                            let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                            ctx.scroll_row = _sr
+                            ctx.scroll_col = _sc
                         },
                         Option.None => {},
                     }
@@ -1484,6 +1653,9 @@ pub strict machine Editor {
                         kind: ChangeKind.DeleteChar(cnt),
                         insert_steps: [],
                     }
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "J" {
@@ -1495,6 +1667,9 @@ pub strict machine Editor {
                         kind: ChangeKind.JoinLine,
                         insert_steps: [],
                     }
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 if ch == "P" {
@@ -1507,7 +1682,9 @@ pub strict machine Editor {
                         ctx.hist = history.commit(ctx.hist, ctx.buf, "paste above")
                         ctx.edit_seq += 1
                         ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "paste above"))
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                     }
                     return Normal
                 }
@@ -1529,7 +1706,9 @@ pub strict machine Editor {
                             kind: ChangeKind.Paste,
                             insert_steps: [],
                         }
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                     }
                     return Normal
                 }
@@ -1546,7 +1725,9 @@ pub strict machine Editor {
                             ctx.status = "already at oldest change"
                         },
                     }
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Normal
                 }
                 // Next / prev var lifecycle event (when gv active) or search match
@@ -1568,7 +1749,9 @@ pub strict machine Editor {
                             buffer.first_non_blank(line_txt)
                         }
                         ctx.buf = buffer.move_to(ctx.buf, target_row, target_col, false)
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         ctx.tape_pending = Option.Some((tape.TapeKind.Search, "var ${vev.symbol} v${vev.version}"))
                         ctx.status = "var '${vev.symbol}' [${idx + 1}/${len(ctx.var_events)}] line ${vev.line}: v${vev.version} ${vev.kind} (n/N jump, Esc clear)"
                         return Normal
@@ -1583,7 +1766,9 @@ pub strict machine Editor {
                             Result.Ok(opt) => match opt {
                                 Option.Some(pos) => {
                                     ctx.buf = buffer.move_to(ctx.buf, pos.row, pos.col, false)
-                                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                                    ctx.scroll_row = _sr
+                                    ctx.scroll_col = _sc
                                     ctx.tape_pending = Option.Some((tape.TapeKind.Search, "/${ctx.last_search}"))
                                     ctx.status = "/${ctx.last_search}"
                                 },
@@ -1655,20 +1840,19 @@ pub strict machine Editor {
                 }
             },
             Term.MouseKind.Down => {
-                if m.row >= top_off && m.row - top_off < ctx.view_rows {
-                    let target_row = ctx.scroll_row + (m.row - top_off)
+                let active_h = _active_view_rows(ctx.view_rows, ctx.split, len(ctx.tabs))
+                if m.row >= top_off && m.row - top_off < active_h {
                     let gutter_w = if ctx.cfg.number {
                         8
                     } else {
                         3
                     }
-                    let vis_col = if m.col >= gutter_w {
-                        m.col - gutter_w
-                    } else {
-                        0
-                    }
-                    let target_col = buffer.visual_to_byte_col(buffer.line_at(ctx.buf, target_row), vis_col, ctx.cfg.tabstop)
+                    let cw = _content_width(ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    let (target_row, target_col) = types.screen_click_to_doc_pos(ctx.buf, ctx.scroll_row, ctx.scroll_col, active_h, cw, gutter_w, m.row - top_off, m.col, ctx.cfg.wrap, ctx.cfg.showbreak, ctx.cfg.tabstop)
                     ctx.buf = buffer.move_to(ctx.buf, target_row, target_col, false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                 }
             },
             _ => {},
@@ -1714,7 +1898,7 @@ pub strict machine Editor {
                     return Picker(types.PickerMode.Grep, "Live Project Grep (<Space>/)", "", 0)
                 }
                 if ch == "b" {
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     ctx.picker_items = _buffer_picker_items(ctx.tabs, ctx.active_tab)
                     ctx.picker_loading = false
                     return Picker(types.PickerMode.Buffers, "Open Buffers (${len(ctx.tabs)})", "", ctx.active_tab)
@@ -1811,7 +1995,9 @@ pub strict machine Editor {
                         ctx.hist = res.0
                         ctx.buf = buffer.clamp_cursor(res.1, false)
                         ctx.edit_seq += 1
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         ctx.status = "jumped to rev #${target_id} (${history.badge(ctx.hist)})"
                     },
                     Option.None => {},
@@ -1918,18 +2104,22 @@ pub strict machine Editor {
                 let existing = _find_tab_by_path(ctx.tabs, chosen.path)
                 if chosen.path == "" || chosen.path == ctx.buf.path || Str.ends_with(chosen.path, "/${ctx.buf.path}") {
                     ctx.buf = buffer.move_to(ctx.buf, row0, chosen.col, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.status = "jumped to tape #${chosen.seq} (line ${row0 + 1})"
                     return Normal
                 }
                 if existing >= 0 {
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     ctx.active_tab = existing
                     let tab = ctx.tabs[existing]
                     ctx.buf = buffer.move_to(tab.buf, row0, chosen.col, false)
                     ctx.hist = tab.hist
-                    ctx.scroll_row = _clamp_scroll(tab.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     ctx.var_events = []
                     ctx.status = "jumped to tape #${chosen.seq} (${chosen.path}:${row0 + 1})"
                     return Normal
@@ -2018,31 +2208,37 @@ pub strict machine Editor {
                         dirty: true,
                     } |> buffer.clamp_cursor(false)
                     let existing = _find_tab_by_path(ctx.tabs, chosen.path)
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     if chosen.path == "" || chosen.path == ctx.buf.path || Str.ends_with(chosen.path, "/${ctx.buf.path}") {
                         ctx.buf = restored_buf
                         ctx.hist = history.commit(ctx.hist, ctx.buf, "tape #${chosen.seq}")
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                     } else if existing >= 0 {
                         ctx.active_tab = existing
                         let tab = ctx.tabs[existing]
                         ctx.buf = restored_buf
                         ctx.hist = history.commit(tab.hist, ctx.buf, "tape #${chosen.seq}")
-                        ctx.scroll_row = _clamp_scroll(tab.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                     } else {
                         let nh = history.init(restored_buf)
-                        let sr = _clamp_scroll(0, restored_buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(restored_buf))
+                        let (sr, sc) = _clamp_view(0, 0, restored_buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs) + 1)
                         ctx.tabs = push(ctx.tabs, types.BufferTab {
                             buf: restored_buf,
                             hist: nh,
                             scroll_row: sr,
+                            scroll_col: sc,
                         })
                         ctx.active_tab = len(ctx.tabs) - 1
                         ctx.buf = restored_buf
                         ctx.hist = nh
                         ctx.scroll_row = sr
+                        ctx.scroll_col = sc
                     }
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     ctx.edit_seq += 1
                     ctx.var_events = []
                     ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "restore #${chosen.seq}"))
@@ -2185,19 +2381,23 @@ pub strict machine Editor {
                 if mode == types.PickerMode.Buffers {
                     let idx = _find_tab_by_path(ctx.tabs, chosen.path)
                     if idx >= 0 {
-                        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                         ctx.active_tab = idx
                         let tab = ctx.tabs[idx]
                         ctx.buf = tab.buf
                         ctx.hist = tab.hist
-                        ctx.scroll_row = tab.scroll_row
+                        let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         ctx.status = "buffer ${idx + 1}/${len(ctx.tabs)}: ${chosen.path}"
                     }
                     return Normal
                 }
                 if chosen.path == "" || chosen.path == ctx.buf.path || Str.ends_with(chosen.path, "/${ctx.buf.path}") {
                     ctx.buf = buffer.move_to(ctx.buf, row0, chosen.col, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.status = "${chosen.title} @ line ${row0 + 1}"
                     return Normal
                 }
@@ -2332,6 +2532,9 @@ pub strict machine Editor {
                     ctx.completion_items = []
                     ctx.completion_sel = 0
                     ctx.buf = buffer.move_left(ctx.buf, 1, false) |> buffer.clamp_cursor(false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     match ctx.recording_change {
                         Option.Some(ck) => {
                             ctx.last_change = RepeatRecord {
@@ -2361,6 +2564,9 @@ pub strict machine Editor {
                     return Insert
                 }
                 ctx.buf = buffer.move_left(ctx.buf, 1, false) |> buffer.clamp_cursor(false)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 match ctx.recording_change {
                     Option.Some(ck) => {
                         ctx.last_change = RepeatRecord {
@@ -2405,12 +2611,17 @@ pub strict machine Editor {
                     ctx.edit_seq += 1
                     ctx.completion_items = []
                     ctx.completion_sel = 0
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Insert
                 }
                 ctx.buf = buffer.insert_newline(ctx.buf)
                 ctx.edit_seq += 1
                 ctx.recording_steps = push(ctx.recording_steps, InsertStep.Newline)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Insert
             },
             Term.Key.Backspace => {
@@ -2419,7 +2630,9 @@ pub strict machine Editor {
                 ctx.buf = buffer.backspace(ctx.buf)
                 ctx.edit_seq += 1
                 ctx.recording_steps = push(ctx.recording_steps, InsertStep.Backspace)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Insert
             },
             Term.Key.Tab => {
@@ -2435,6 +2648,9 @@ pub strict machine Editor {
                 ctx.buf = buffer.insert_str(ctx.buf, tab_txt)
                 ctx.edit_seq += 1
                 ctx.recording_steps = push(ctx.recording_steps, InsertStep.Tab)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Insert
             },
             Term.Key.Left => {
@@ -2442,6 +2658,9 @@ pub strict machine Editor {
                 ctx.completion_sel = 0
                 ctx.buf = buffer.move_left(ctx.buf, 1, true)
                 ctx.recording_steps = push(ctx.recording_steps, InsertStep.Left)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Insert
             },
             Term.Key.Right => {
@@ -2449,6 +2668,9 @@ pub strict machine Editor {
                 ctx.completion_sel = 0
                 ctx.buf = buffer.move_right(ctx.buf, 1, true)
                 ctx.recording_steps = push(ctx.recording_steps, InsertStep.Right)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Insert
             },
             Term.Key.Up => {
@@ -2459,7 +2681,9 @@ pub strict machine Editor {
                 }
                 ctx.buf = buffer.move_up(ctx.buf, 1, true)
                 ctx.recording_steps = push(ctx.recording_steps, InsertStep.Up)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Insert
             },
             Term.Key.Down => {
@@ -2469,7 +2693,9 @@ pub strict machine Editor {
                 }
                 ctx.buf = buffer.move_down(ctx.buf, 1, true)
                 ctx.recording_steps = push(ctx.recording_steps, InsertStep.Down)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Insert
             },
             Term.Key.Char(ch) => {
@@ -2478,6 +2704,9 @@ pub strict machine Editor {
                 ctx.buf = buffer.insert_str(ctx.buf, ch)
                 ctx.edit_seq += 1
                 ctx.recording_steps = push(ctx.recording_steps, InsertStep.Text(ch))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Insert
             },
             _ => Insert,
@@ -2487,7 +2716,9 @@ pub strict machine Editor {
         ctx.buf = buffer.insert_str(ctx.buf, text)
         ctx.edit_seq += 1
         ctx.recording_steps = push(ctx.recording_steps, InsertStep.Text(text))
-        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+        ctx.scroll_row = _sr
+        ctx.scroll_col = _sc
         ctx.hist = history.commit(ctx.hist, ctx.buf, "paste")
         Insert
     }
@@ -2507,20 +2738,30 @@ pub strict machine Editor {
             },
             Term.Key.Left => {
                 ctx.buf = buffer.move_left(ctx.buf, 1, false)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Visual(anchor)
             },
             Term.Key.Right => {
                 ctx.buf = buffer.move_right(ctx.buf, 1, false)
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Visual(anchor)
             },
             Term.Key.Down => {
                 ctx.buf = buffer.move_down(ctx.buf, 1, false)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Visual(anchor)
             },
             Term.Key.Up => {
                 ctx.buf = buffer.move_up(ctx.buf, 1, false)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 Visual(anchor)
             },
             Term.Key.Char(ch) => {
@@ -2533,54 +2774,86 @@ pub strict machine Editor {
                 if ch == "o" {
                     let old_cur = ctx.buf.cursor
                     ctx.buf = buffer.move_to(ctx.buf, anchor.row, anchor.col, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(old_cur)
                 }
                 if ch == "h" {
                     ctx.buf = buffer.move_left(ctx.buf, 1, false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "l" {
                     ctx.buf = buffer.move_right(ctx.buf, 1, false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "j" {
                     ctx.buf = buffer.move_down(ctx.buf, 1, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "k" {
                     ctx.buf = buffer.move_up(ctx.buf, 1, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "w" {
                     ctx.buf = buffer.move_word_next(ctx.buf, 1)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "b" {
                     ctx.buf = buffer.move_word_prev(ctx.buf, 1)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "e" {
                     ctx.buf = buffer.move_word_end(ctx.buf, 1)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "0" {
                     ctx.buf = buffer.move_line_start(ctx.buf)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "^" {
                     ctx.buf = buffer.move_first_non_blank(ctx.buf)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "$" {
                     ctx.buf = buffer.move_line_end(ctx.buf, false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == "G" {
                     ctx.buf = buffer.move_bottom(ctx.buf)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return Visual(anchor)
                 }
                 if ch == ">" || ch == "<" {
@@ -2624,7 +2897,9 @@ pub strict machine Editor {
                     ctx.register_linewise = true
                     ctx.yank_seq += 1
                     ctx.edit_seq += 1
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.recording_change = Option.Some(ChangeKind.ChangeLines(r1 - r0 + 1))
                     ctx.recording_steps = []
                     return Insert
@@ -2699,12 +2974,16 @@ pub strict machine Editor {
             Term.Key.Esc => Normal,
             Term.Key.Down => {
                 ctx.buf = buffer.move_down(ctx.buf, 1, false)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 VisualLine(anchor_row)
             },
             Term.Key.Up => {
                 ctx.buf = buffer.move_up(ctx.buf, 1, false)
-                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
                 VisualLine(anchor_row)
             },
             Term.Key.Char(ch) => {
@@ -2720,22 +2999,30 @@ pub strict machine Editor {
                 if ch == "o" {
                     let old_row = ctx.buf.cursor.row
                     ctx.buf = buffer.move_to(ctx.buf, anchor_row, ctx.buf.cursor.col, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return VisualLine(old_row)
                 }
                 if ch == "j" {
                     ctx.buf = buffer.move_down(ctx.buf, 1, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return VisualLine(anchor_row)
                 }
                 if ch == "k" {
                     ctx.buf = buffer.move_up(ctx.buf, 1, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return VisualLine(anchor_row)
                 }
                 if ch == "G" {
                     ctx.buf = buffer.move_bottom(ctx.buf)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     return VisualLine(anchor_row)
                 }
                 if ch == ">" || ch == "<" {
@@ -2779,7 +3066,9 @@ pub strict machine Editor {
                     ctx.register_linewise = true
                     ctx.yank_seq += 1
                     ctx.edit_seq += 1
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.recording_change = Option.Some(ChangeKind.ChangeLines(r1 - r0 + 1))
                     ctx.recording_steps = []
                     return Insert
@@ -2809,7 +3098,9 @@ pub strict machine Editor {
                         ctx.yank_seq += 1
                         ctx.hist = history.commit(ctx.hist, ctx.buf, "delete lines")
                         ctx.edit_seq += 1
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         ctx.last_change = RepeatRecord {
                             kind: ChangeKind.DeleteLines(r1 - r0 + 1),
                             insert_steps: [],
@@ -3021,6 +3312,9 @@ pub strict machine Editor {
                 } else {
                     buffer.find_char_backward(ctx.buf, ch, till)
                 }
+                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                ctx.scroll_row = _sr
+                ctx.scroll_col = _sc
             },
             _ => {},
         }
@@ -3082,33 +3376,105 @@ pub strict machine Editor {
     on ViewPending, Key(ev: Term.KeyEvent) -> {
         ctx.pending_action = ShellAction.None
         let total = buffer.line_count(ctx.buf)
-        let vh = if ctx.view_rows < 1 {
-            1
-        } else {
-            ctx.view_rows
-        }
+        let vh = _active_view_rows(ctx.view_rows, ctx.split, len(ctx.tabs))
+        let cw = _content_width(ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
         let max_sr = if total > vh {
             total - vh
         } else {
             0
         }
+        let line = buffer.line_at(ctx.buf, ctx.buf.cursor.row)
+        let cur_vc = buffer.byte_to_visual_col(line, ctx.buf.cursor.col, ctx.cfg.tabstop)
         match ev.key {
+            Term.Key.Left => {
+                if !ctx.cfg.wrap {
+                    let nsc = if ctx.scroll_col > 0 {
+                        ctx.scroll_col - 1
+                    } else {
+                        0
+                    }
+                    ctx.scroll_col = nsc
+                    if cur_vc >= nsc + cw {
+                        let target_bc = buffer.visual_to_byte_col(line, nsc + cw - 1, ctx.cfg.tabstop)
+                        ctx.buf = buffer.move_to(ctx.buf, ctx.buf.cursor.row, target_bc, false)
+                    }
+                }
+            },
+            Term.Key.Right => {
+                if !ctx.cfg.wrap {
+                    let nsc = ctx.scroll_col + 1
+                    ctx.scroll_col = nsc
+                    if cur_vc < nsc {
+                        let target_bc = buffer.visual_to_byte_col(line, nsc, ctx.cfg.tabstop)
+                        ctx.buf = buffer.move_to(ctx.buf, ctx.buf.cursor.row, target_bc, false)
+                    }
+                }
+            },
             Term.Key.Char(ch) => {
-                var sr = ctx.scroll_row
-                if ch == "z" {
-                    sr = ctx.buf.cursor.row - (vh / 2)
-                } else if ch == "t" {
-                    sr = ctx.buf.cursor.row
-                } else if ch == "b" {
-                    sr = ctx.buf.cursor.row - vh + 1
+                if ch == "z" || ch == "t" || ch == "b" {
+                    var sr = ctx.scroll_row
+                    if ch == "z" {
+                        sr = ctx.buf.cursor.row - (vh / 2)
+                    } else if ch == "t" {
+                        sr = ctx.buf.cursor.row
+                    } else if ch == "b" {
+                        sr = ctx.buf.cursor.row - vh + 1
+                    }
+                    if sr < 0 {
+                        sr = 0
+                    }
+                    if sr > max_sr {
+                        sr = max_sr
+                    }
+                    ctx.scroll_row = if ctx.cfg.wrap {
+                        types.clamp_scroll_wrapped(ctx.buf, sr, vh, 0, ctx.cfg.tabstop, cw, ctx.cfg.showbreak)
+                    } else {
+                        sr
+                    }
+                } else if !ctx.cfg.wrap && (ch == "l" || ch == "h" || ch == "L" || ch == "H" || ch == "s" || ch == "e") {
+                    let half = if cw > 2 {
+                        cw / 2
+                    } else {
+                        1
+                    }
+                    var nsc = ctx.scroll_col
+                    if ch == "l" {
+                        nsc = ctx.scroll_col + 1
+                    } else if ch == "h" {
+                        nsc = if ctx.scroll_col > 0 {
+                            ctx.scroll_col - 1
+                        } else {
+                            0
+                        }
+                    } else if ch == "L" {
+                        nsc = ctx.scroll_col + half
+                    } else if ch == "H" {
+                        nsc = if ctx.scroll_col > half {
+                            ctx.scroll_col - half
+                        } else {
+                            0
+                        }
+                    } else if ch == "s" {
+                        nsc = cur_vc
+                    } else if ch == "e" {
+                        nsc = if cur_vc >= cw {
+                            cur_vc - cw + 1
+                        } else {
+                            0
+                        }
+                    }
+                    if nsc < 0 {
+                        nsc = 0
+                    }
+                    ctx.scroll_col = nsc
+                    if cur_vc < nsc {
+                        let target_bc = buffer.visual_to_byte_col(line, nsc, ctx.cfg.tabstop)
+                        ctx.buf = buffer.move_to(ctx.buf, ctx.buf.cursor.row, target_bc, false)
+                    } else if cur_vc >= nsc + cw {
+                        let target_bc = buffer.visual_to_byte_col(line, nsc + cw - 1, ctx.cfg.tabstop)
+                        ctx.buf = buffer.move_to(ctx.buf, ctx.buf.cursor.row, target_bc, false)
+                    }
                 }
-                if sr < 0 {
-                    sr = 0
-                }
-                if sr > max_sr {
-                    sr = max_sr
-                }
-                ctx.scroll_row = sr
             },
             _ => {},
         }
@@ -3122,7 +3488,7 @@ pub strict machine Editor {
         match ev.key {
             Term.Key.Char(ch) => {
                 if ch == "v" {
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     let other = if len(ctx.tabs) > 1 {
                         (ctx.active_tab + 1) % len(ctx.tabs)
                     } else {
@@ -3132,9 +3498,12 @@ pub strict machine Editor {
                         dir: types.SplitDir.Vertical,
                         other_tab: other,
                     })
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.status = "vertical split (Ctrl+W w switch pane, Ctrl+W q close)"
                 } else if ch == "s" {
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     let other = if len(ctx.tabs) > 1 {
                         (ctx.active_tab + 1) % len(ctx.tabs)
                     } else {
@@ -3144,22 +3513,27 @@ pub strict machine Editor {
                         dir: types.SplitDir.Horizontal,
                         other_tab: other,
                     })
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.status = "horizontal split (Ctrl+W w switch pane, Ctrl+W q close)"
                 } else if ch == "w" || ch == "h" || ch == "j" || ch == "k" || ch == "l" {
                     match ctx.split {
                         Option.Some(sp) => {
                             if sp.other_tab >= 0 && sp.other_tab < len(ctx.tabs) {
-                                ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                                ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                                 let prev_active = ctx.active_tab
                                 ctx.active_tab = sp.other_tab
                                 let tab = ctx.tabs[sp.other_tab]
                                 ctx.buf = tab.buf
                                 ctx.hist = tab.hist
-                                ctx.scroll_row = tab.scroll_row
                                 ctx.split = Option.Some(types.SplitPane {
                                     dir: sp.dir,
                                     other_tab: prev_active,
                                 })
+                                let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                                ctx.scroll_row = _sr
+                                ctx.scroll_col = _sc
                                 ctx.var_events = []
                                 ctx.status = "pane focus: ${if ctx.buf.path != "" {
                                     ctx.buf.path
@@ -3174,6 +3548,9 @@ pub strict machine Editor {
                     }
                 } else if ch == "q" || ch == "c" || ch == "o" {
                     ctx.split = Option.None
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.status = "closed split"
                 }
             },
@@ -3214,7 +3591,9 @@ pub strict machine Editor {
                     let msg = "[review ${nxt + 1}/${rn}] ${it.title}"
                     if it.path == "" || it.path == ctx.buf.path || Str.ends_with(it.path, "/${ctx.buf.path}") {
                         ctx.buf = buffer.move_to(ctx.buf, row0, it.col, false)
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         ctx.status = msg
                     } else {
                         ctx.status = msg
@@ -3250,7 +3629,9 @@ pub strict machine Editor {
                                         col: ctx.buf.cursor.col,
                                     })
                                     ctx.buf = buffer.move_to(ctx.buf, target_r, 0, false)
-                                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                                    ctx.scroll_row = _sr
+                                    ctx.scroll_col = _sc
                                     ctx.status = "hunk ${idx + 1}/${len(summary.hunks)} (+${h.new_count} -${h.old_count})"
                                 },
                             }
@@ -3298,7 +3679,9 @@ pub strict machine Editor {
                         0
                     }
                     ctx.buf = buffer.move_to(ctx.buf, row0, d.col, false)
-                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.status = "[${pick_idx + 1}/${n}] ${d.message}"
                     ctx.status_is_err = d.severity == 1
                     return Normal
@@ -3390,12 +3773,14 @@ pub strict machine Editor {
                                 buffer.first_non_blank(buffer.line_at(ctx.buf, clamped_r))
                             }
                             ctx.buf = buffer.move_to(ctx.buf, clamped_r, target_col, false)
-                            ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
-                            ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                            let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                            ctx.scroll_row = _sr
+                            ctx.scroll_col = _sc
+                            ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                             ctx.status = "jumped to mark '${ch}' (line ${clamped_r + 1})"
                             ctx.status_is_err = false
                         } else {
-                            ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                            ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                             let existing = _find_tab_by_path(ctx.tabs, loc.path)
                             if existing >= 0 {
                                 ctx.active_tab = existing
@@ -3415,8 +3800,10 @@ pub strict machine Editor {
                                 }
                                 ctx.buf = buffer.move_to(tab.buf, clamped_r, target_col, false)
                                 ctx.hist = tab.hist
-                                ctx.scroll_row = _clamp_scroll(tab.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
-                                ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                                let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                                ctx.scroll_row = _sr
+                                ctx.scroll_col = _sc
+                                ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                                 ctx.status = "jumped to global mark '${ch}' (${loc.path}:${clamped_r + 1})"
                                 ctx.status_is_err = false
                             } else {
@@ -3445,6 +3832,30 @@ pub strict machine Editor {
                 if ch == "g" {
                     ctx.buf = buffer.move_top(ctx.buf)
                     ctx.scroll_row = 0
+                    ctx.scroll_col = 0
+                } else if ch == "j" || ch == "k" {
+                    let cnt = if ctx.count_buf > 0 {
+                        ctx.count_buf
+                    } else {
+                        1
+                    }
+                    ctx.count_buf = 0
+                    let cw = _content_width(ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    let delta = if ch == "j" {
+                        cnt
+                    } else {
+                        -cnt
+                    }
+                    ctx.buf = types.move_visual_row(ctx.buf, delta, cw, ctx.cfg.wrap, ctx.cfg.showbreak, ctx.cfg.tabstop)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
+                } else if ch == "0" || ch == "$" {
+                    let cw = _content_width(ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.buf = types.move_visual_line_edge(ctx.buf, ch == "$", cw, ctx.cfg.wrap, ctx.cfg.showbreak, ctx.cfg.tabstop)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                 } else if ch == "c" {
                     let cnt = if ctx.count_buf > 0 {
                         ctx.count_buf
@@ -3479,7 +3890,7 @@ pub strict machine Editor {
                     }
                 } else if ch == "t" || ch == "T" {
                     if len(ctx.tabs) > 1 {
-                        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                         let n = len(ctx.tabs)
                         let next_i = if ch == "t" {
                             (ctx.active_tab + 1) % n
@@ -3490,7 +3901,9 @@ pub strict machine Editor {
                         let tab = ctx.tabs[next_i]
                         ctx.buf = tab.buf
                         ctx.hist = tab.hist
-                        ctx.scroll_row = tab.scroll_row
+                        let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         ctx.var_events = []
                         ctx.tape_pending = Option.Some((tape.TapeKind.Open, "switch tab"))
                         ctx.status = "buffer ${next_i + 1}/${n}: ${ctx.buf.path}"
@@ -3571,12 +3984,14 @@ pub strict machine Editor {
                 }
                 if cmd == "bn" || cmd == "bnext" {
                     if len(ctx.tabs) > 1 {
-                        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                         ctx.active_tab = (ctx.active_tab + 1) % len(ctx.tabs)
                         let tab = ctx.tabs[ctx.active_tab]
                         ctx.buf = tab.buf
                         ctx.hist = tab.hist
-                        ctx.scroll_row = tab.scroll_row
+                        let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         ctx.var_events = []
                         ctx.status = "buffer ${ctx.active_tab + 1}/${len(ctx.tabs)}: ${ctx.buf.path}"
                     }
@@ -3584,13 +3999,15 @@ pub strict machine Editor {
                 }
                 if cmd == "bp" || cmd == "bprev" {
                     if len(ctx.tabs) > 1 {
-                        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                        ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                         let n = len(ctx.tabs)
                         ctx.active_tab = (ctx.active_tab - 1 + n) % n
                         let tab = ctx.tabs[ctx.active_tab]
                         ctx.buf = tab.buf
                         ctx.hist = tab.hist
-                        ctx.scroll_row = tab.scroll_row
+                        let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         ctx.var_events = []
                         ctx.status = "buffer ${ctx.active_tab + 1}/${n}: ${ctx.buf.path}"
                     }
@@ -3608,10 +4025,12 @@ pub strict machine Editor {
                         ctx.buf = fresh
                         ctx.hist = history.init(fresh)
                         ctx.scroll_row = 0
+                        ctx.scroll_col = 0
                         ctx.tabs = [types.BufferTab {
                             buf: fresh,
                             hist: ctx.hist,
                             scroll_row: 0,
+                            scroll_col: 0,
                         }]
                         ctx.active_tab = 0
                     } else {
@@ -3626,7 +4045,9 @@ pub strict machine Editor {
                         let tab = ctx.tabs[next_idx]
                         ctx.buf = tab.buf
                         ctx.hist = tab.hist
-                        ctx.scroll_row = tab.scroll_row
+                        let (_sr, _sc) = _clamp_view(tab.scroll_row, tab.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                     }
                     // Keep split.other_tab strictly in-bounds after closing a tab
                     match ctx.split {
@@ -3655,7 +4076,7 @@ pub strict machine Editor {
                     return Normal
                 }
                 if cmd == "ls" || cmd == "buffers" {
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     ctx.picker_items = _buffer_picker_items(ctx.tabs, ctx.active_tab)
                     ctx.picker_loading = false
                     return Picker(types.PickerMode.Buffers, "Open Buffers (${len(ctx.tabs)})", "", ctx.active_tab)
@@ -3691,6 +4112,9 @@ pub strict machine Editor {
                     match config.apply_set(ctx.cfg, arg) {
                         Result.Ok(res) => {
                             ctx.cfg = res.0
+                            let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                            ctx.scroll_row = _sr
+                            ctx.scroll_col = _sc
                             ctx.status = res.1
                             ctx.status_is_err = false
                         },
@@ -3862,7 +4286,7 @@ pub strict machine Editor {
                     return Normal
                 }
                 if cmd == "vsplit" || cmd == "vs" || Str.starts_with(cmd, "vsplit ") || Str.starts_with(cmd, "vs ") {
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     let sp_idx = Str.find(cmd, " ")
                     let target = if sp_idx > 0 {
                         Str.trim(Str.substr(cmd, sp_idx + 1, len(cmd) - sp_idx - 1))
@@ -3888,7 +4312,7 @@ pub strict machine Editor {
                     return Normal
                 }
                 if cmd == "split" || cmd == "sp" || Str.starts_with(cmd, "split ") || Str.starts_with(cmd, "sp ") {
-                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row)
+                    ctx.tabs = _sync_tabs(ctx.tabs, ctx.active_tab, ctx.buf, ctx.hist, ctx.scroll_row, ctx.scroll_col)
                     let sp_idx = Str.find(cmd, " ")
                     let target = if sp_idx > 0 {
                         Str.trim(Str.substr(cmd, sp_idx + 1, len(cmd) - sp_idx - 1))
@@ -4070,7 +4494,9 @@ pub strict machine Editor {
                             0
                         }
                         ctx.buf = buffer.move_to(ctx.buf, target_row, 0, false)
-                        ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                        let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                        ctx.scroll_row = _sr
+                        ctx.scroll_col = _sc
                         ctx.status = "line ${ctx.buf.cursor.row + 1}"
                         return Normal
                     },
@@ -4120,7 +4546,9 @@ pub strict machine Editor {
                         Result.Ok(opt) => match opt {
                             Option.Some(pos) => {
                                 ctx.buf = buffer.move_to(ctx.buf, pos.row, pos.col, false)
-                                ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                                let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                                ctx.scroll_row = _sr
+                                ctx.scroll_col = _sc
                                 ctx.tape_pending = Option.Some((tape.TapeKind.Search, "/${query}"))
                                 ctx.status = "/${query}"
                             },
@@ -4298,7 +4726,9 @@ pub strict machine Editor {
                                     ctx.buf = git_hunks.reset_hunk_buffer(ctx.buf, pair.1)
                                     ctx.hist = history.commit(ctx.hist, ctx.buf, "reset git hunk")
                                     ctx.edit_seq += 1
-                                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                                    ctx.scroll_row = _sr
+                                    ctx.scroll_col = _sc
                                     ctx.tape_pending = Option.Some((tape.TapeKind.Edit, "reset hunk"))
                                     ctx.status = "reset git hunk ${pair.0 + 1}/${len(summary.hunks)} (press u to undo)"
                                 },
@@ -4326,7 +4756,9 @@ pub strict machine Editor {
                                         col: ctx.buf.cursor.col,
                                     })
                                     ctx.buf = buffer.move_to(ctx.buf, target_r, 0, false)
-                                    ctx.scroll_row = _clamp_scroll(ctx.scroll_row, ctx.buf.cursor.row, ctx.view_rows, ctx.cfg.scrolloff, buffer.line_count(ctx.buf))
+                                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                                    ctx.scroll_row = _sr
+                                    ctx.scroll_col = _sc
                                     ctx.status = "hunk ${pair.0 + 1}/${len(summary.hunks)} (+${h.new_count} -${h.old_count})"
                                 },
                                 Option.None => {
@@ -4393,6 +4825,9 @@ pub strict machine Editor {
                         col: ctx.buf.cursor.col,
                     })
                     ctx.buf = buffer.move_to(ctx.buf, t.row, t.col, false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.status = "flash → Ln ${t.row + 1}, Col ${t.col + 1}"
                 } else {
                     ctx.status = "flash: no matches for '${query}'"
@@ -4413,6 +4848,9 @@ pub strict machine Editor {
                                 col: ctx.buf.cursor.col,
                             })
                             ctx.buf = buffer.move_to(ctx.buf, t.row, t.col, false)
+                            let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                            ctx.scroll_row = _sr
+                            ctx.scroll_col = _sc
                             ctx.status = "flash [${ch}] → Ln ${t.row + 1}, Col ${t.col + 1}"
                             return match visual_anchor {
                                 Option.Some(anc) => Visual(anc),
@@ -4432,6 +4870,9 @@ pub strict machine Editor {
                         col: ctx.buf.cursor.col,
                     })
                     ctx.buf = buffer.move_to(ctx.buf, t.row, t.col, false)
+                    let (_sr, _sc) = _clamp_view(ctx.scroll_row, ctx.scroll_col, ctx.buf, ctx.view_rows, ctx.view_cols, ctx.cfg, ctx.split, len(ctx.tabs))
+                    ctx.scroll_row = _sr
+                    ctx.scroll_col = _sc
                     ctx.status = "flash → Ln ${t.row + 1}, Col ${t.col + 1}"
                     return match visual_anchor {
                         Option.Some(anc) => Visual(anc),
@@ -4459,6 +4900,7 @@ pub fn make_editor(buf: buffer.Buffer, cols: i64, rows: i64) -> Editor {
         buf: buf,
         hist: h,
         scroll_row: 0,
+        scroll_col: 0,
     }
     return Editor.new(EditorCtx {
         buf: buf,
@@ -4470,6 +4912,7 @@ pub fn make_editor(buf: buffer.Buffer, cols: i64, rows: i64) -> Editor {
         register_linewise: false,
         count_buf: 0,
         scroll_row: 0,
+        scroll_col: 0,
         view_cols: cols,
         view_rows: vr,
         last_search: "",
@@ -4588,11 +5031,12 @@ pub fn replace_tab_buffer(ed: Editor, target_path: str, updated_buf: buffer.Buff
         dirty: true,
     } |> buffer.clamp_cursor(false)
     let nh = history.commit(tab.hist, nb, label)
-    let nsr = _clamp_scroll(tab.scroll_row, nb.cursor.row, ed.ctx.view_rows, ed.ctx.cfg.scrolloff, buffer.line_count(nb))
+    let (nsr, nsc) = _clamp_view(tab.scroll_row, tab.scroll_col, nb, ed.ctx.view_rows, ed.ctx.view_cols, ed.ctx.cfg, ed.ctx.split, len(ed.ctx.tabs))
     let ntabs = Array.set(ed.ctx.tabs, idx, types.BufferTab {
         buf: nb,
         hist: nh,
         scroll_row: nsr,
+        scroll_col: nsc,
     })
     return (Editor {
         state: ed.state,
@@ -4747,7 +5191,7 @@ pub fn apply_resize(ed: Editor, cols: i64, rows: i64) -> Editor {
     } else {
         1
     }
-    let sr = _clamp_scroll(ed.ctx.scroll_row, ed.ctx.buf.cursor.row, vr, ed.ctx.cfg.scrolloff, buffer.line_count(ed.ctx.buf))
+    let (sr, sc) = _clamp_view(ed.ctx.scroll_row, ed.ctx.scroll_col, ed.ctx.buf, vr, cols, ed.ctx.cfg, ed.ctx.split, len(ed.ctx.tabs))
     return Editor {
         state: ed.state,
         ctx: EditorCtx {
@@ -4755,6 +5199,7 @@ pub fn apply_resize(ed: Editor, cols: i64, rows: i64) -> Editor {
             view_cols: cols,
             view_rows: vr,
             scroll_row: sr,
+            scroll_col: sc,
         },
     }
 }
@@ -4772,7 +5217,7 @@ pub fn set_diagnostics(ed: Editor, diags: [types.DiagItem]) -> Editor {
 
 // Update active tab entry (for rendering tab bar with live dirty state).
 pub fn synced_tabs(ed: Editor) -> [types.BufferTab] {
-    return _sync_tabs(ed.ctx.tabs, ed.ctx.active_tab, ed.ctx.buf, ed.ctx.hist, ed.ctx.scroll_row)
+    return _sync_tabs(ed.ctx.tabs, ed.ctx.active_tab, ed.ctx.buf, ed.ctx.hist, ed.ctx.scroll_row, ed.ctx.scroll_col)
 }
 
 // Helper for pure unit tests: replay a raw VT keystroke string through the strict machine.

@@ -10,11 +10,13 @@ import std.Os
 import std.Set
 import std.Str
 import std.Test
+import taza_db
 import ts_client
 
 pub struct DiffResult {
     items: [ast_diff.DiffItem],
     files_checked: i64,
+    files_skipped: i64,
     ref_label: str,
 }
 
@@ -99,11 +101,8 @@ fn _collect_changed_files!(root_dir: str, cmd: ast_diff.DiffCmd) -> Result<(str,
 }
 
 // Run semantic AST diff between git base revision and working tree (or staged / head_ref / unsaved open buffers).
+// Parses .taza files natively in pure Taza and delegates other languages to the dew-ts Tree-sitter sidecar.
 pub fn run_diff!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_diff.DiffCmd, open_buffers: Map<str, buffer.Buffer>) -> Result<DiffResult, str> {
-    let tc = match ts_opt {
-        Option.Some(c) => c,
-        Option.None => return Result.Err("dew diff requires the dew-ts sidecar (build sidecar/dew-ts.c -> ./dew-ts)"),
-    }
     let (base_ref, head_ref, raw_paths) = _collect_changed_files!(root_dir, cmd)?
     // Also include any dirty open editor buffers even if git hasn't seen them yet
     var seen: Set<str> = Set.new()
@@ -124,17 +123,45 @@ pub fn run_diff!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_dif
     var before_snaps: [ast_diff.DeclSnap] = []
     var after_snaps: [ast_diff.DeclSnap] = []
     var checked = 0
+    var skipped = 0
     for rel in paths {
-        let lang = ts_client.detect_ts_language(rel)
-        if lang == "" || lang == "taza" || !ts_client.has_parser!(tc, lang) {
-            continue
+        let is_taza = Str.ends_with(rel, ".taza")
+        var use_ts: Option<ts_client.TsClient> = Option.None
+        if !is_taza {
+            let lang = ts_client.detect_ts_language(rel)
+            if lang == "" || lang == "taza" {
+                skipped += 1
+                continue
+            }
+            match ts_opt {
+                Option.Some(tc) => {
+                    if !ts_client.has_parser!(tc, lang) {
+                        skipped += 1
+                        continue
+                    }
+                    use_ts = Option.Some(tc)
+                },
+                Option.None => {
+                    skipped += 1
+                    continue
+                },
+            }
         }
         checked += 1
         // 1. Base revision AST declarations (from git show <base_ref>:<rel>)
         match _git_show_blob!(root_dir, "${base_ref}:${rel}") {
             Option.Some(old_txt) => {
-                let old_nodes = ts_client.parse_ast_in_memory!(tc, rel, old_txt)
-                before_snaps = before_snaps + ast_diff.nodes_to_decl_snaps(rel, old_nodes)
+                if is_taza {
+                    before_snaps = before_snaps + ast_diff.parse_taza_decl_snaps(rel, old_txt)
+                } else {
+                    match use_ts {
+                        Option.Some(tc) => {
+                            let old_nodes = ts_client.parse_ast_in_memory!(tc, rel, old_txt)
+                            before_snaps = before_snaps + ast_diff.nodes_to_decl_snaps(rel, old_nodes)
+                        },
+                        Option.None => {},
+                    }
+                }
             },
             Option.None => {},
         }
@@ -164,8 +191,17 @@ pub fn run_diff!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_dif
         }
         match new_txt_opt {
             Option.Some(new_txt) => {
-                let new_nodes = ts_client.parse_ast_in_memory!(tc, rel, new_txt)
-                after_snaps = after_snaps + ast_diff.nodes_to_decl_snaps(rel, new_nodes)
+                if is_taza {
+                    after_snaps = after_snaps + ast_diff.parse_taza_decl_snaps(rel, new_txt)
+                } else {
+                    match use_ts {
+                        Option.Some(tc) => {
+                            let new_nodes = ts_client.parse_ast_in_memory!(tc, rel, new_txt)
+                            after_snaps = after_snaps + ast_diff.nodes_to_decl_snaps(rel, new_nodes)
+                        },
+                        Option.None => {},
+                    }
+                }
             },
             Option.None => {},
         }
@@ -179,6 +215,7 @@ pub fn run_diff!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_dif
     return Result.Ok(DiffResult {
         items: items,
         files_checked: checked,
+        files_skipped: skipped,
         ref_label: ref_lbl,
     })
 }
@@ -209,9 +246,10 @@ pub fn diff_to_picker(root_dir: str, items: [ast_diff.DiffItem]) -> [types.Picke
 }
 
 // Compute impact-ranked semantic review entries (highest blast-radius [SIG] changes at the top!).
-pub fn run_review!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_diff.DiffCmd, open_buffers: Map<str, buffer.Buffer>) -> Result<([ast_diff.ReviewEntry], i64, str), str> {
+// Combines call-graph edges from both .dew/index.db (Tree-sitter) and .taza/taza.db (Taza compiler AST).
+pub fn run_review!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_diff.DiffCmd, open_buffers: Map<str, buffer.Buffer>) -> Result<([ast_diff.ReviewEntry], i64, i64, str), str> {
     let res = run_diff!(root_dir, ts_opt, cmd, open_buffers)?
-    let edges = ast_db.load_all_call_edges!(root_dir)
+    let edges = ast_db.load_all_call_edges!(root_dir) + taza_db.load_all_call_edges!(root_dir)
     var imp_counts: Map<str, i64> = Map.new()
     for it in res.items {
         if it.name != "" {
@@ -225,7 +263,7 @@ pub fn run_review!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_d
         }
     }
     let ranked = ast_diff.rank_review_items(res.items, imp_counts)
-    return Result.Ok((ranked, res.files_checked, res.ref_label))
+    return Result.Ok((ranked, res.files_checked, res.files_skipped, res.ref_label))
 }
 
 pub fn review_to_picker(root_dir: str, entries: [ast_diff.ReviewEntry]) -> [types.PickerItem] {
@@ -259,11 +297,16 @@ pub fn review_to_picker(root_dir: str, entries: [ast_diff.ReviewEntry]) -> [type
     return out
 }
 
-pub fn format_review_text(entries: [ast_diff.ReviewEntry], files_checked: i64, ref_label: str) -> str {
-    if len(entries) == 0 {
-        return "dew review (${ref_label}): no semantic changes (${files_checked} file(s) inspected)"
+pub fn format_review_text(entries: [ast_diff.ReviewEntry], files_checked: i64, files_skipped: i64, ref_label: str) -> str {
+    let skip_note = if files_skipped > 0 {
+        ", ${files_skipped} skipped (no parser)"
+    } else {
+        ""
     }
-    var lines: [str] = ["dew review (${ref_label}): ${len(entries)} changed symbol(s) across ${files_checked} file(s), ranked by risk:"]
+    if len(entries) == 0 {
+        return "dew review (${ref_label}): no semantic changes (${files_checked} file(s) inspected${skip_note})"
+    }
+    var lines: [str] = ["dew review (${ref_label}): ${len(entries)} changed symbol(s) across ${files_checked} file(s)${skip_note}, ranked by risk:"]
     for e in entries {
         let it = e.item
         let tag = ast_diff.diff_kind_tag(it.kind)
@@ -297,8 +340,13 @@ pub fn format_review_json(entries: [ast_diff.ReviewEntry]) -> str {
 }
 
 pub fn format_diff_text(res: DiffResult) -> str {
+    let skip_note = if res.files_skipped > 0 {
+        ", ${res.files_skipped} skipped (no parser)"
+    } else {
+        ""
+    }
     if len(res.items) == 0 {
-        return "dew diff (${res.ref_label}): no semantic AST changes (${res.files_checked} file(s) inspected)"
+        return "dew diff (${res.ref_label}): no semantic AST changes (${res.files_checked} file(s) inspected${skip_note})"
     }
     var lines: [str] = []
     for it in res.items {
@@ -435,5 +483,74 @@ fn test_semantic_diff_git_e2e!() -> void {
             Test.assert_false!(saw_body, "--sig-only hides body_fn")
         },
         Result.Err(e) => Test.fail!("sig-only run_diff! failed: ${e}"),
+    }
+}
+
+fn test_semantic_diff_taza_git_e2e!() -> void {
+    let tmp = match Fs.temp_dir!("dew-diff-taza-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let _ = _git_exec!(tmp, ["init", "-q"])
+    let _ = _git_exec!(tmp, ["config", "user.email", "dew@test.local"])
+    let _ = _git_exec!(tmp, ["config", "user.name", "dew"])
+    let base_a = "import std.Str\n\npub fn fmt_only(x: i64) -> i64 {\n    return x + 1\n}\n\npub fn sig_fn(a: i64) -> i64 {\n    return a * 2\n}\n\npub fn body_fn(a: i64) -> i64 {\n    return a + 3\n}\n\npub fn moved_fn(a: i64) -> i64 {\n    return a + 7\n}\n\npub fn gone_fn() -> i64 {\n    return 0\n}\n"
+    let base_b = "pub fn keep_b() -> i64 {\n    return 1\n}\n"
+    let _ = Fs.write_file!("${tmp}/a.taza", base_a)
+    let _ = Fs.write_file!("${tmp}/b.taza", base_b)
+    let _ = _git_exec!(tmp, ["add", "a.taza", "b.taza"])
+    let _ = _git_exec!(tmp, ["commit", "-q", "-m", "base"])
+    let next_a = "import std.Str\n\n// comment only\npub fn fmt_only(  x: i64 ) -> i64 {\n    return   x  +  1\n}\n\npub fn sig_fn(a: str) -> i64 {\n    return a * 2\n}\n\npub fn body_fn(a: i64) -> i64 {\n    return a + 99\n}\n"
+    let next_b = "pub fn keep_b() -> i64 {\n    return 1\n}\n\npub fn moved_fn(a: i64) -> i64 {\n    return a + 7\n}\n\npub fn brand_new!(z: i64) -> i64 {\n    return z * 4\n}\n"
+    let _ = Fs.write_file!("${tmp}/a.taza", next_a)
+    let _ = Fs.write_file!("${tmp}/b.taza", next_b)
+    let _ = Fs.write_file!("${tmp}/notes.bin", "unparsed")
+    let cmd = ast_diff.DiffCmd {
+        git_ref: "HEAD",
+        staged: false,
+        sig_only: false,
+        json_out: false,
+    }
+    // Works with Option.None (no dew-ts sidecar required for .taza files!)
+    match run_diff!(tmp, Option.None, cmd, Map.new()) {
+        Result.Ok(res) => {
+            Test.assert_eq_i64!(res.files_checked, 2, "2 .taza files inspected")
+            Test.assert_eq_i64!(res.files_skipped, 1, "1 non-source file skipped")
+            Test.assert_eq_i64!(len(res.items), 5, "expected SIG, BODY, MOVED, ADD, DEL (fmt_only ignored)")
+            var saw_sig = false
+            var saw_body = false
+            var saw_moved = false
+            var saw_add = false
+            var saw_del = false
+            var saw_fmt = false
+            for it in res.items {
+                if it.name == "sig_fn" && it.kind == ast_diff.DiffKind.SigChanged {
+                    saw_sig = true
+                } else if it.name == "body_fn" && it.kind == ast_diff.DiffKind.BodyChanged {
+                    saw_body = true
+                } else if it.name == "moved_fn" && it.kind == ast_diff.DiffKind.Moved && it.old_path == "a.taza" && it.new_path == "b.taza" {
+                    saw_moved = true
+                } else if it.name == "brand_new!" && it.kind == ast_diff.DiffKind.Added {
+                    saw_add = true
+                } else if it.name == "gone_fn" && it.kind == ast_diff.DiffKind.Deleted {
+                    saw_del = true
+                } else if it.name == "fmt_only" {
+                    saw_fmt = true
+                }
+            }
+            Test.assert_true!(saw_sig, "detected SIG change on sig_fn")
+            Test.assert_true!(saw_body, "detected BODY change on body_fn")
+            Test.assert_true!(saw_moved, "detected cross-file MOVED on moved_fn")
+            Test.assert_true!(saw_add, "detected ADD on brand_new!")
+            Test.assert_true!(saw_del, "detected DEL on gone_fn")
+            Test.assert_false!(saw_fmt, "formatting/comment-only edit on fmt_only ignored")
+        },
+        Result.Err(e) => Test.fail!("taza run_diff! failed: ${e}"),
     }
 }

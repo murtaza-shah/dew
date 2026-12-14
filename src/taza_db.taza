@@ -1,8 +1,10 @@
+import core.ast_graph
 import core.types
 import std.Db
 import std.Fs
 import std.Map
 import std.Os
+import std.Set
 import std.Str
 
 extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
@@ -521,4 +523,61 @@ pub fn refresh_file_state!(file_path: str) -> (Map<i64, str>, [types.DiagItem], 
         ""
     }
     return (authors, diags, summary)
+}
+
+fn _extract_caller_name(qname: str) -> str {
+    if qname == "" || Str.starts_with(qname, "/") {
+        return ""
+    }
+    let slash = Str.find(qname, "/")
+    let head = if slash >= 0 {
+        Str.substr(qname, 0, slash)
+    } else {
+        qname
+    }
+    let dot = Str.find(head, ".")
+    return if dot >= 0 {
+        Str.substr(head, 0, dot)
+    } else {
+        head
+    }
+}
+
+// Load cross-file call and type-usage edges from .taza/taza.db for transitive impact ranking in `dew review`.
+pub fn load_all_call_edges!(root_dir: str) -> [ast_graph.CallEdgeRef] {
+    var out: [ast_graph.CallEdgeRef] = []
+    let found = match find_project_db!(root_dir) {
+        Option.Some(pair) => pair,
+        Option.None => return out,
+    }
+    let db = match Db.open!(found.0) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return out,
+    }
+    let stmt = taza_db_prepare!(db, "SELECT COALESCE(r.qname, ''), m.path, COALESCE(c.name, ''), COALESCE(r.start_line, 1) FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN modules m ON m.id = r.module_id JOIN nodes c ON c.id = e.dst_node_id WHERE e.kind IN ('calls', 'uses_type') AND m.origin = 'project' AND r.tombstoned = 0 AND c.tombstoned = 0 AND c.name != ''")
+    var seen: Set<str> = Set.new()
+    while taza_db_step!(stmt) == 1 {
+        let src_q = taza_db_col_str(stmt, 0)
+        let mpath = taza_db_col_str(stmt, 1)
+        let callee = taza_db_col_str(stmt, 2)
+        let ln = taza_db_col_i64(stmt, 3)
+        let caller = _extract_caller_name(src_q)
+        if caller == "" || callee == "" || caller == callee {
+            continue
+        }
+        let rel = _rel_to_root(mpath, found.1)
+        let key = "${rel}::${caller}->${callee}"
+        if Set.has(seen, key) {
+            continue
+        }
+        seen = Set.add(seen, key)
+        out = push(out, ast_graph.CallEdgeRef {
+            caller: caller,
+            caller_path: rel,
+            callee: callee,
+            line: ln,
+            dst_raw: callee,
+        })
+    }
+    return out
 }

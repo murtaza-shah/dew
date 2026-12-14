@@ -652,6 +652,437 @@ pub fn parse_slice_cmd(raw: str, allow_empty_sym: bool) -> Result<SliceCmd, str>
     return parse_slice_tokens(toks, allow_empty_sym)
 }
 
+// ==================== PURE TAZA DECLARATION EXTRACTOR ====================
+// Tokenizes Taza source (skipping comments & normalizing whitespace while respecting nested
+// interpolated strings) and extracts top-level fn/extern_fn/struct/enum/table/machine/const DeclSnaps.
+struct TazaTok {
+    text: str,
+    line: i64,
+}
+
+fn _is_ident_start(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn _is_ident_cont(b: i64) -> bool {
+    return _is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn _scan_taza_string(src: str, start_i: i64, start_line: i64) -> (i64, i64) {
+    let n = len(src)
+    // Triple-quoted string """..."""
+    if start_i + 2 < n && Str.byte_at(src, start_i + 1) == 34 && Str.byte_at(src, start_i + 2) == 34 {
+        var i = start_i + 3
+        var ln = start_line
+        while i < n {
+            if i + 2 < n && Str.byte_at(src, i) == 34 && Str.byte_at(src, i + 1) == 34 && Str.byte_at(src, i + 2) == 34 {
+                return (i + 3, ln)
+            }
+            if Str.byte_at(src, i) == 10 {
+                ln += 1
+            }
+            i += 1
+        }
+        return (n, ln)
+    }
+    var i = start_i + 1
+    var ln = start_line
+    while i < n {
+        let b = Str.byte_at(src, i)
+        if b == 92 {
+            // Backslash escape: skip next byte
+            if i + 1 < n && Str.byte_at(src, i + 1) == 10 {
+                ln += 1
+            }
+            i += 2
+            continue
+        }
+        if b == 34 {
+            return (i + 1, ln)
+        }
+        if b == 36 && i + 1 < n && Str.byte_at(src, i + 1) == 123 {
+            // Balanced string interpolation ${...} (may contain nested strings & braces)
+            i += 2
+            var depth = 1
+            while i < n && depth > 0 {
+                let ib = Str.byte_at(src, i)
+                if ib == 34 {
+                    let (ni, nln) = _scan_taza_string(src, i, ln)
+                    i = ni
+                    ln = nln
+                    continue
+                }
+                if ib == 123 {
+                    depth += 1
+                } else if ib == 125 {
+                    depth -= 1
+                } else if ib == 10 {
+                    ln += 1
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == 10 {
+            ln += 1
+        }
+        i += 1
+    }
+    return (n, ln)
+}
+
+fn _tokenize_taza(src: str) -> [TazaTok] {
+    var out: [TazaTok] = []
+    let n = len(src)
+    var i = 0
+    var ln = 1
+    while i < n {
+        let b = Str.byte_at(src, i)
+        // Whitespace
+        if b == 32 || b == 9 || b == 13 {
+            i += 1
+            continue
+        }
+        if b == 10 {
+            ln += 1
+            i += 1
+            continue
+        }
+        // Line comment //
+        if b == 47 && i + 1 < n && Str.byte_at(src, i + 1) == 47 {
+            i += 2
+            while i < n && Str.byte_at(src, i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        // Block comment /* ... */
+        if b == 47 && i + 1 < n && Str.byte_at(src, i + 1) == 42 {
+            i += 2
+            while i + 1 < n {
+                if Str.byte_at(src, i) == 42 && Str.byte_at(src, i + 1) == 47 {
+                    i += 2
+                    break
+                }
+                if Str.byte_at(src, i) == 10 {
+                    ln += 1
+                }
+                i += 1
+            }
+            continue
+        }
+        // String literal
+        if b == 34 {
+            let tok_ln = ln
+            let (ni, nln) = _scan_taza_string(src, i, ln)
+            out = push(out, TazaTok {
+                text: Str.substr(src, i, ni - i),
+                line: tok_ln,
+            })
+            i = ni
+            ln = nln
+            continue
+        }
+        // Identifier (plus trailing '!' for effectful fns / machine! when not '!=')
+        if _is_ident_start(b) {
+            let s = i
+            i += 1
+            while i < n && _is_ident_cont(Str.byte_at(src, i)) {
+                i += 1
+            }
+            if i < n && Str.byte_at(src, i) == 33 && !(i + 1 < n && Str.byte_at(src, i + 1) == 61) {
+                i += 1
+            }
+            out = push(out, TazaTok {
+                text: Str.substr(src, s, i - s),
+                line: ln,
+            })
+            continue
+        }
+        // Number literal
+        if b >= 48 && b <= 57 {
+            let s = i
+            i += 1
+            while i < n && _is_ident_cont(Str.byte_at(src, i)) {
+                i += 1
+            }
+            out = push(out, TazaTok {
+                text: Str.substr(src, s, i - s),
+                line: ln,
+            })
+            continue
+        }
+        // Two-char operators
+        if i + 1 < n {
+            let b2 = Str.byte_at(src, i + 1)
+            let is_two = (b == 45 && b2 == 62) || (b == 61 && b2 == 62) || (b == 124 && b2 == 62) || (b == 61 && b2 == 61) || (b == 33 && b2 == 61) || (b == 60 && b2 == 61) || (b == 62 && b2 == 61) || (b == 38 && b2 == 38) || (b == 124 && b2 == 124) || (b == 43 && b2 == 61) || (b == 45 && b2 == 61) || (b == 42 && b2 == 61) || (b == 47 && b2 == 61) || (b == 46 && b2 == 46)
+            if is_two {
+                out = push(out, TazaTok {
+                    text: Str.substr(src, i, 2),
+                    line: ln,
+                })
+                i += 2
+                continue
+            }
+        }
+        out = push(out, TazaTok {
+            text: Str.substr(src, i, 1),
+            line: ln,
+        })
+        i += 1
+    }
+    return out
+}
+
+fn _hash_taza_toks(toks: [TazaTok], start_i: i64, end_i: i64) -> str {
+    if start_i >= end_i {
+        return ""
+    }
+    var h1 = 5381
+    var h2 = 2166136261
+    var i = start_i
+    while i < end_i {
+        let t = toks[i].text
+        let n = len(t)
+        var j = 0
+        while j < n {
+            let b = Str.byte_at(t, j)
+            h1 = (h1 * 33 + b + 1) % 2147483647
+            h2 = (h2 * 131 + b + 7) % 2147483629
+            j += 1
+        }
+        h1 = (h1 * 33 + 31) % 2147483647
+        h2 = (h2 * 131 + 29) % 2147483629
+        i += 1
+    }
+    return "${h1}-${h2}"
+}
+
+fn _skip_balanced_braces(toks: [TazaTok], open_i: i64) -> i64 {
+    let n = len(toks)
+    if open_i >= n || toks[open_i].text != "{" {
+        return open_i
+    }
+    var depth = 1
+    var i = open_i + 1
+    while i < n && depth > 0 {
+        let t = toks[i].text
+        if t == "{" {
+            depth += 1
+        } else if t == "}" {
+            depth -= 1
+        }
+        i += 1
+    }
+    return i
+}
+
+fn _is_top_level_starter(toks: [TazaTok], idx: i64) -> bool {
+    let n = len(toks)
+    if idx >= n {
+        return true
+    }
+    let t = toks[idx].text
+    if t == "pub" || t == "import" || t == "fn" || t == "extern" || t == "struct" || t == "enum" || t == "table" || t == "const" || t == "strict" || t == "machine" || t == "machine!" || t == "expect" {
+        return true
+    }
+    if idx + 2 < n && toks[idx + 1].text == "=" && toks[idx + 2].text == "|" {
+        return true
+    }
+    return false
+}
+
+fn _skip_line_or_expr(toks: [TazaTok], start_i: i64) -> i64 {
+    let n = len(toks)
+    var i = start_i
+    var depth = 0
+    while i < n {
+        let t = toks[i].text
+        if depth == 0 && i > start_i && toks[i].line > toks[i - 1].line && _is_top_level_starter(toks, i) {
+            return i
+        }
+        if t == "{" || t == "(" || t == "[" {
+            depth += 1
+        } else if (t == "}" || t == ")" || t == "]") && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    return i
+}
+
+// Parse top-level Taza declarations from source text into semantic DeclSnaps (pure, no sidecar needed).
+pub fn parse_taza_decl_snaps(rel_path: str, src: str) -> [DeclSnap] {
+    let toks = _tokenize_taza(src)
+    let n = len(toks)
+    var out: [DeclSnap] = []
+    var i = 0
+    while i < n {
+        let decl_start = i
+        let start_line = toks[i].line
+        if toks[i].text == "pub" {
+            i += 1
+            if i >= n {
+                break
+            }
+        }
+        let kw = toks[i].text
+        if kw == "import" {
+            i = _skip_line_or_expr(toks, i + 1)
+            continue
+        }
+        if kw == "expect" {
+            if i + 1 < n && toks[i + 1].text == "{" {
+                i = _skip_balanced_braces(toks, i + 1)
+            } else {
+                i = _skip_line_or_expr(toks, i + 1)
+            }
+            continue
+        }
+        if kw == "extern" && i + 2 < n && toks[i + 1].text == "fn" {
+            let name = toks[i + 2].text
+            let end_i = _skip_line_or_expr(toks, i + 3)
+            let end_ln = if end_i > decl_start {
+                toks[end_i - 1].line
+            } else {
+                start_line
+            }
+            out = push(out, DeclSnap {
+                path: rel_path,
+                kind: "extern_fn",
+                name: name,
+                start_line: start_line,
+                end_line: end_ln,
+                sig_hash: _hash_taza_toks(toks, decl_start, end_i),
+                body_hash: "",
+            })
+            i = end_i
+            continue
+        }
+        let is_machine = (kw == "strict" && i + 2 < n && (toks[i + 1].text == "machine" || toks[i + 1].text == "machine!")) || kw == "machine" || kw == "machine!"
+        if kw == "fn" || kw == "struct" || kw == "enum" || kw == "table" || is_machine {
+            let (kind_lbl, name_i) = if kw == "strict" {
+                ("machine", i + 2)
+            } else if kw == "machine!" {
+                ("machine", i + 1)
+            } else {
+                (kw, i + 1)
+            }
+            if name_i >= n {
+                break
+            }
+            let name = toks[name_i].text
+            var j = name_i + 1
+            var pdepth = 0
+            while j < n {
+                let tj = toks[j].text
+                if tj == "(" || tj == "[" {
+                    pdepth += 1
+                } else if (tj == ")" || tj == "]") && pdepth > 0 {
+                    pdepth -= 1
+                } else if tj == "{" && pdepth == 0 {
+                    break
+                }
+                j += 1
+            }
+            if j < n && toks[j].text == "{" {
+                let body_end = _skip_balanced_braces(toks, j)
+                let end_ln = if body_end > decl_start {
+                    toks[body_end - 1].line
+                } else {
+                    start_line
+                }
+                out = push(out, DeclSnap {
+                    path: rel_path,
+                    kind: kind_lbl,
+                    name: name,
+                    start_line: start_line,
+                    end_line: end_ln,
+                    sig_hash: _hash_taza_toks(toks, decl_start, j),
+                    body_hash: _hash_taza_toks(toks, j, body_end),
+                })
+                i = body_end
+            } else {
+                i = j
+            }
+            continue
+        }
+        if kw == "const" && i + 1 < n {
+            let name = toks[i + 1].text
+            var eq_i = i + 2
+            while eq_i < n && toks[eq_i].text != "=" {
+                eq_i += 1
+            }
+            let end_i = _skip_line_or_expr(toks, if eq_i < n {
+                eq_i + 1
+            } else {
+                i + 2
+            })
+            let end_ln = if end_i > decl_start {
+                toks[end_i - 1].line
+            } else {
+                start_line
+            }
+            out = push(out, DeclSnap {
+                path: rel_path,
+                kind: "const",
+                name: name,
+                start_line: start_line,
+                end_line: end_ln,
+                sig_hash: _hash_taza_toks(toks, decl_start, eq_i),
+                body_hash: _hash_taza_toks(toks, eq_i, end_i),
+            })
+            i = end_i
+            continue
+        }
+        // Roc-style top-level fn: [pub] name = |x| expr
+        if i + 2 < n && toks[i + 1].text == "=" && toks[i + 2].text == "|" {
+            let name = kw
+            var p_end = i + 3
+            while p_end < n && toks[p_end].text != "|" {
+                p_end += 1
+            }
+            let sig_end = if p_end < n {
+                p_end + 1
+            } else {
+                i + 3
+            }
+            let end_i = _skip_line_or_expr(toks, sig_end)
+            let end_ln = if end_i > decl_start {
+                toks[end_i - 1].line
+            } else {
+                start_line
+            }
+            out = push(out, DeclSnap {
+                path: rel_path,
+                kind: "fn",
+                name: name,
+                start_line: start_line,
+                end_line: end_ln,
+                sig_hash: _hash_taza_toks(toks, decl_start, sig_end),
+                body_hash: _hash_taza_toks(toks, sig_end, end_i),
+            })
+            i = end_i
+            continue
+        }
+        i += 1
+    }
+    return out
+}
+
+expect {
+    // Pure Taza parser extracts fn/struct/enum/machine/const and ignores formatting & comment changes
+    let src1 = "import std.Str\n// old comment\npub struct Foo { a: i64 }\npub fn bar!(x: i64) -> i64 {\n    return x + 1\n}\nexpect { 1 == 1 }\n"
+    let src2 = "import std.Str\n// new comment\npub struct Foo {\n    a: i64\n}\npub fn bar!(  x: i64  ) -> i64 {\n    // inline comment\n    return   x  +  1\n}\nexpect { 2 == 2 }\n"
+    let s1 = parse_taza_decl_snaps("a.taza", src1)
+    let s2 = parse_taza_decl_snaps("a.taza", src2)
+    let src3 = "pub struct Foo { a: i64, b: bool }\npub fn bar!(x: str) -> i64 {\n    return 42\n}\npub fn added() -> i64 { return 0 }\n"
+    let s3 = parse_taza_decl_snaps("a.taza", src3)
+    let diff_same = compute_semantic_diff(s1, s2, false)
+    let diff_chg = compute_semantic_diff(s1, s3, false)
+    len(s1) == 2 && len(diff_same) == 0 && len(diff_chg) == 3
+}
+
 expect {
     // Formatting-only change (same sig_hash & body_hash) -> empty semantic diff
     let a = [DeclSnap {

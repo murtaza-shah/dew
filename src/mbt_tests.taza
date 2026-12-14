@@ -342,6 +342,9 @@ pub fn modal_editor_mbt_spec() -> Prop.Model<i64, modal.Editor, str> {
             if ed.ctx.scroll_row < 0 {
                 return Prop.Verdict.Fail("negative scroll_row=${ed.ctx.scroll_row}")
             }
+            if ed.ctx.scroll_col < 0 {
+                return Prop.Verdict.Fail("negative scroll_col=${ed.ctx.scroll_col}")
+            }
             // Render the full terminal frame at every step — must never panic!
             let fr = render.render_editor(ed, 80, 24, Map.new())
             if fr.cols != 80 || fr.rows != 24 {

@@ -171,7 +171,7 @@ fn test_prop_parse_dew_toml_total!() -> void {
 
 // ==================== core.config PROPERTIES ====================
 fn test_prop_config_bool_toggle_involution!() -> void {
-    let bool_keys = Prop.one_of_vals(["number", "relativenumber", "expandtab", "syntax", "live_preview", "provenance", "mouse"])
+    let bool_keys = Prop.one_of_vals(["number", "relativenumber", "expandtab", "syntax", "live_preview", "provenance", "mouse", "wrap"])
     Prop.for_all!("toggling any boolean Config option twice returns original Config + JSON round-trip", bool_keys, |k| {
         let c0 = config.default_config()
         let c1 = match config.apply_set(c0, "${k}!") {
@@ -1349,5 +1349,68 @@ fn test_prop_mutate_bounds_and_comment_safety!() -> void {
             }
         }
         true
+    })
+}
+
+fn test_prop_horiz_scroll_and_wrap_invariants!() -> void {
+    let g_line = Prop.str_lower(1, 120)
+    let g_cols = Prop.int_range(20, 70)
+    let g_wrap = Prop.bool()
+    let g_sb = Prop.one_of_vals(["~", "↪", "↳ ", "", "»"])
+    let g = Prop.zip2(Prop.zip2(g_line, g_cols), Prop.zip2(g_wrap, g_sb))
+    Prop.for_all!("cursor stays visible on exact character across horizontal scroll and line wrapping with any showbreak", g, |t| {
+        let p0 = t.0
+        let p1 = t.1
+        let line = p0.0
+        let cols = p0.1
+        let wrap_on = p1.0
+        let sb = p1.1
+        let rows = 12
+        let b = buffer.from_text("t.taza", "${line}\nshort\n")
+        var ed = modal.make_editor(b, cols, rows)
+        let set_cmd = if wrap_on {
+            ":set wrap\r:set showbreak=\"${sb}\"\r"
+        } else {
+            ":set nowrap\r"
+        }
+        ed = match modal.replay_keys(ed, set_cmd) {
+            Result.Ok(e) => e,
+            Result.Err(_) => return false,
+        }
+        // Jump to end of long line, render, verify cursor is strictly inside editor pane and sits on exact character
+        let at_end = match modal.replay_keys(ed, "\$") {
+            Result.Ok(e) => e,
+            Result.Err(_) => return false,
+        }
+        let fr = render.render_editor(at_end, cols, rows, Map.new())
+        let expected_ch = Str.substr(line, len(line) - 1, 1)
+        let cur_ok = fr.cursor.col >= 8 && fr.cursor.col < cols && fr.cursor.row >= 0 && fr.cursor.row < rows - 2 && fr.lines[fr.cursor.row][fr.cursor.col].ch == expected_ch
+        let sc_ok = if wrap_on {
+            at_end.ctx.scroll_col == 0
+        } else {
+            at_end.ctx.scroll_col >= 0
+        }
+        // In wrap mode when line wraps (> content_w) and showbreak is non-empty, row 1 col 8 must show first char of showbreak
+        let content_w = cols - 8
+        let delim_ok = if wrap_on && len(line) > content_w && sb != "" && fr.cursor.row >= 1 {
+            // Only check row 1 if start_sub == 0 (i.e. cursor didn't push sub_row 0 offscreen)
+            let (fw, cw, eff_sb, sbw) = types.wrap_metrics(content_w, sb)
+            let (cur_sub, _) = types.wrap_vis_col_pos(len(line) - 1, fw, cw, sbw)
+            if cur_sub < rows - 2 {
+                fr.lines[1][8].ch == types.utf8_prefix(eff_sb, 1)
+            } else {
+                true
+            }
+        } else {
+            true
+        }
+        // Moving back to col 0 returns cursor to col 8 on row 0
+        let at_start = match modal.replay_keys(at_end, "0") {
+            Result.Ok(e) => e,
+            Result.Err(_) => return false,
+        }
+        let fr0 = render.render_editor(at_start, cols, rows, Map.new())
+        let start_ok = fr0.cursor.col == 8 && fr0.cursor.row == 0 && fr0.lines[0][8].ch == Str.substr(line, 0, 1) && at_start.ctx.scroll_col == 0
+        cur_ok && sc_ok && delim_ok && start_ok
     })
 }

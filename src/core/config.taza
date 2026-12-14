@@ -16,6 +16,9 @@ pub struct Config {
     gitsigns: bool,
     sticky_context: bool,
     scrolloff: i64,
+    sidescrolloff: i64,
+    wrap: bool,
+    showbreak: str,
 }
 
 pub fn default_config() -> Config {
@@ -33,6 +36,9 @@ pub fn default_config() -> Config {
         gitsigns: true,
         sticky_context: true,
         scrolloff: 3,
+        sidescrolloff: 0,
+        wrap: true,
+        showbreak: "~",
     }
 }
 
@@ -54,14 +60,66 @@ pub fn option_names() -> [str] {
     return out
 }
 
+fn _resolve_alias(key: str) -> str {
+    if key == "sbr" || key == "wrap_char" || key == "wrapchar" {
+        return "showbreak"
+    }
+    if key == "siso" {
+        return "sidescrolloff"
+    }
+    if key == "nu" {
+        return "number"
+    }
+    if key == "rnu" {
+        return "relativenumber"
+    }
+    if key == "ts" {
+        return "tabstop"
+    }
+    if key == "et" {
+        return "expandtab"
+    }
+    if key == "so" {
+        return "scrolloff"
+    }
+    return key
+}
+
+fn _trim_left(s: str) -> str {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(s, i)
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    return Str.substr(s, i, n - i)
+}
+
+fn _parse_str_option(raw: str) -> str {
+    let trimmed = Str.trim(raw)
+    if len(trimmed) >= 2 {
+        let first = Str.substr(trimmed, 0, 1)
+        let last = Str.substr(trimmed, len(trimmed) - 1, 1)
+        if (first == "\"" && last == "\"") || (first == "'" && last == "'") {
+            return Str.substr(trimmed, 1, len(trimmed) - 2)
+        }
+    }
+    return Str.replace(raw, "\\ ", " ")
+}
+
 // Look up a single option value as a string via comptime reflection.
-pub fn get_option(cfg: Config, key: str) -> Result<str, str> {
+pub fn get_option(cfg: Config, key_raw: str) -> Result<str, str> {
+    let key = _resolve_alias(key_raw)
     comptime for f in fields_of(Config) {
         if key == f.name {
             return Result.Ok("${cfg.(f.name)}")
         }
     }
-    return Result.Err("unknown option: ${key}")
+    return Result.Err("unknown option: ${key_raw}")
 }
 
 fn _parse_bool(raw: str) -> Result<bool, str> {
@@ -75,25 +133,22 @@ fn _parse_bool(raw: str) -> Result<bool, str> {
     return Result.Err("expected bool (true/false), got '${raw}'")
 }
 
-// Apply a Vim-style :set argument ("number", "nonumber", "number!", "tabstop=2", "scrolloff?").
+// Apply a Vim-style :set argument ("number", "nonumber", "number!", "tabstop=2", "wrap", "showbreak=↪ ", "scrolloff?").
 // Returns (updated_config, status_message).
 pub fn apply_set(cfg: Config, arg_raw: str) -> Result<(Config, str), str> {
     let arg = Str.trim(arg_raw)
     if arg == "" {
         return Result.Ok((cfg, Str.join(list_options(cfg), "  ")))
     }
-    // Query syntax: :set tabstop?
-    if Str.ends_with(arg, "?") {
-        let k = Str.substr(arg, 0, len(arg) - 1)
-        let v = get_option(cfg, k)?
-        return Result.Ok((cfg, "${k}=${v}"))
-    }
-    var next = cfg
-    // Key=Value syntax: :set tabstop=2 or :set syntax=false
-    let eq = Str.find(arg, "=")
+    let arg_lead = _trim_left(arg_raw)
+    // Key=Value syntax: :set tabstop=2, :set syntax=false, :set showbreak=↪\ , :set showbreak="↪ "
+    let eq = Str.find(arg_lead, "=")
     if eq >= 0 {
-        let key = Str.trim(Str.substr(arg, 0, eq))
-        let val_str = Str.trim(Str.substr(arg, eq + 1, len(arg) - eq - 1))
+        let key_in = Str.trim(Str.substr(arg_lead, 0, eq))
+        let key = _resolve_alias(key_in)
+        let raw_val = Str.substr(arg_lead, eq + 1, len(arg_lead) - eq - 1)
+        let val_str = Str.trim(raw_val)
+        var next = cfg
         comptime for f in fields_of(Config) {
             if key == f.name {
                 comptime if is_bool(f.type) {
@@ -108,16 +163,26 @@ pub fn apply_set(cfg: Config, arg_raw: str) -> Result<(Config, str), str> {
                     next.(f.name) = n
                     return Result.Ok((next, "set ${key}=${n}"))
                 } else comptime if is_str(f.type) {
-                    next.(f.name) = val_str
-                    return Result.Ok((next, "set ${key}=${val_str}"))
+                    let sv = _parse_str_option(raw_val)
+                    next.(f.name) = sv
+                    return Result.Ok((next, "set ${key}=${sv}"))
                 }
             }
         }
-        return Result.Err("unknown option: ${key}")
+        return Result.Err("unknown option: ${key_in}")
     }
+    // Query syntax: :set tabstop?
+    if Str.ends_with(arg, "?") {
+        let k_in = Str.substr(arg, 0, len(arg) - 1)
+        let k = _resolve_alias(k_in)
+        let v = get_option(cfg, k)?
+        return Result.Ok((cfg, "${k}=${v}"))
+    }
+    var next = cfg
     // Toggle syntax: :set number!
     if Str.ends_with(arg, "!") {
-        let key = Str.substr(arg, 0, len(arg) - 1)
+        let key_in = Str.substr(arg, 0, len(arg) - 1)
+        let key = _resolve_alias(key_in)
         comptime for f in fields_of(Config) {
             if key == f.name {
                 comptime if is_bool(f.type) {
@@ -129,11 +194,12 @@ pub fn apply_set(cfg: Config, arg_raw: str) -> Result<(Config, str), str> {
                 }
             }
         }
-        return Result.Err("unknown option: ${key}")
+        return Result.Err("unknown option: ${key_in}")
     }
-    // Negated bool syntax: :set nonumber
+    // Negated bool syntax: :set nonumber / :set nowrap
     if Str.starts_with(arg, "no") && len(arg) > 2 {
-        let key = Str.substr(arg, 2, len(arg) - 2)
+        let key_in = Str.substr(arg, 2, len(arg) - 2)
+        let key = _resolve_alias(key_in)
         comptime for f in fields_of(Config) {
             if key == f.name {
                 comptime if is_bool(f.type) {
@@ -145,14 +211,15 @@ pub fn apply_set(cfg: Config, arg_raw: str) -> Result<(Config, str), str> {
             }
         }
     }
-    // Bare bool syntax: :set number
+    // Bare bool syntax: :set number / :set wrap
+    let bare_key = _resolve_alias(arg)
     comptime for f in fields_of(Config) {
-        if arg == f.name {
+        if bare_key == f.name {
             comptime if is_bool(f.type) {
                 next.(f.name) = true
-                return Result.Ok((next, "set ${arg}=true"))
+                return Result.Ok((next, "set ${bare_key}=true"))
             } else {
-                return Result.Ok((next, "${arg}=${next.(f.name)}"))
+                return Result.Ok((next, "${bare_key}=${next.(f.name)}"))
             }
         }
     }
@@ -179,6 +246,26 @@ expect {
     let c = default_config()
     match apply_set(c, "live_preview!") {
         Result.Ok(res) => !res.0.live_preview,
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    let c = default_config()
+    c.wrap && c.showbreak == "~" && match apply_set(c, "nowrap") {
+        Result.Ok(r1) => !r1.0.wrap && match apply_set(r1.0, "wrap") {
+            Result.Ok(r2) => r2.0.wrap && match apply_set(r2.0, "showbreak=↪\\ ") {
+                Result.Ok(r3) => r3.0.showbreak == "↪ " && match apply_set(r3.0, "sbr=\"↳ \"") {
+                    Result.Ok(r4) => r4.0.showbreak == "↳ " && match apply_set(r4.0, "showbreak=") {
+                        Result.Ok(r5) => r5.0.showbreak == "",
+                        Result.Err(_) => false,
+                    },
+                    Result.Err(_) => false,
+                },
+                Result.Err(_) => false,
+            },
+            Result.Err(_) => false,
+        },
         Result.Err(_) => false,
     }
 }

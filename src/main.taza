@@ -1014,7 +1014,12 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
             match diff.run_diff!(root_dir, ts_opt, dcmd, _open_buffers_map(ed)) {
                 Result.Ok(res) => {
                     if len(res.items) == 0 {
-                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("diff (${res.ref_label}): no semantic AST changes (${res.files_checked} file(s))", false)), authors, ts_hl)
+                        let skip_s = if res.files_skipped > 0 {
+                            ", ${res.files_skipped} skipped"
+                        } else {
+                            ""
+                        }
+                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("diff (${res.ref_label}): no semantic AST changes (${res.files_checked} file(s)${skip_s})", false)), authors, ts_hl)
                     }
                     let items = diff.diff_to_picker(root_dir, res.items)
                     (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Query, "Semantic Diff (${res.ref_label})", items, false)), authors, ts_hl)
@@ -1047,9 +1052,15 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                 Result.Ok(res) => {
                     let entries = res.0
                     let nfiles = res.1
-                    let rlbl = res.2
+                    let nskip = res.2
+                    let rlbl = res.3
                     if len(entries) == 0 {
-                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("review (${rlbl}): no semantic AST changes (${nfiles} file(s))", false)), authors, ts_hl)
+                        let skip_s = if nskip > 0 {
+                            ", ${nskip} skipped"
+                        } else {
+                            ""
+                        }
+                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("review (${rlbl}): no semantic AST changes (${nfiles} file(s)${skip_s})", false)), authors, ts_hl)
                     }
                     let items = diff.review_to_picker(root_dir, entries)
                     (_send_or_keep(ed, modal.EditorEvent.SetReviewQueue("Review (${rlbl} · ]r/[r step)", items)), authors, ts_hl)
@@ -1495,11 +1506,11 @@ fn _run_dew_review_cli!(args: [str]) -> Result<i64, str> {
         },
         Option.None => {},
     }
-    let (entries, nfiles, rlbl) = diff.run_review!(cwd, ts_opt, cmd, Map.new())?
+    let (entries, nfiles, nskip, rlbl) = diff.run_review!(cwd, ts_opt, cmd, Map.new())?
     if cmd.json_out {
         Io.println!(diff.format_review_json(entries))
     } else {
-        Io.println!(diff.format_review_text(entries, nfiles, rlbl))
+        Io.println!(diff.format_review_text(entries, nfiles, nskip, rlbl))
     }
     return Result.Ok(0)
 }

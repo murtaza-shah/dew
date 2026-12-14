@@ -463,10 +463,10 @@ fn _var_badge_on_line(events: [types.VarEventInfo], line1: i64) -> str {
     }
 }
 
-fn _line_spans(line: str, toks: [highlight.TokenSpan], tabstop: i64, base_bg: Term.Color, has_bg: bool, has_visual: bool, st: modal.EditorState, cur: buffer.Pos, doc_r: i64, content_w: i64) -> [Term.Span] {
+fn _line_spans_window(line: str, toks: [highlight.TokenSpan], tabstop: i64, base_bg: Term.Color, has_bg: bool, has_visual: bool, st: modal.EditorState, cur: buffer.Pos, doc_r: i64, start_vcol: i64, slice_w: i64) -> ([Term.Span], i64) {
     let n = len(line)
-    if n == 0 {
-        return []
+    if n == 0 || slice_w <= 0 {
+        return ([], 0)
     }
     let st_plain = if has_bg {
         Term.style() |> Term.bg(base_bg)
@@ -474,36 +474,27 @@ fn _line_spans(line: str, toks: [highlight.TokenSpan], tabstop: i64, base_bg: Te
         Term.style()
     }
     let st_visual = Term.style() |> Term.bg(Term.Color.Ansi256(60)) |> Term.fg(Term.Color.White)
-    if !has_visual && !Str.contains(line, "\t") {
-        var spans: [Term.Span] = []
-        var pos = 0
-        for tok in toks {
-            if tok.start > pos {
-                spans = push(spans, Term.span(Str.substr(line, pos, tok.start - pos), st_plain))
-            }
-            let tstyle = if has_bg {
-                Term.bg(tok.style, base_bg)
-            } else {
-                tok.style
-            }
-            spans = push(spans, Term.span(Str.substr(line, tok.start, tok.end - tok.start), tstyle))
-            pos = tok.end
-        }
-        if pos < n {
-            spans = push(spans, Term.span(Str.substr(line, pos, n - pos), st_plain))
-        }
-        return spans
-    }
-    var spans: [Term.Span] = []
-    var tok_idx = 0
-    var col = 0
-    var byte_i = 0
     let ts = if tabstop < 1 {
         4
     } else {
         tabstop
     }
-    while byte_i < n && col < content_w {
+    let sv = if start_vcol < 0 {
+        0
+    } else {
+        start_vcol
+    }
+    let end_vcol = sv + slice_w
+    var spans: [Term.Span] = []
+    var tok_idx = 0
+    var col = 0
+    var byte_i = 0
+    var used = 0
+    var has_run = false
+    var run_start = 0
+    var run_end = 0
+    var run_style = st_plain
+    while byte_i < n && col < end_vcol {
         while tok_idx < len(toks) && toks[tok_idx].end <= byte_i {
             tok_idx += 1
         }
@@ -522,9 +513,30 @@ fn _line_spans(line: str, toks: [highlight.TokenSpan], tabstop: i64, base_bg: Te
         }
         let b = Str.byte_at(line, byte_i)
         if b == 9 {
+            if has_run {
+                spans = push(spans, Term.span(Str.substr(line, run_start, run_end - run_start), run_style))
+                has_run = false
+            }
             let adv = ts - (col % ts)
-            spans = push(spans, Term.span(Str.repeat(" ", adv), cell_style))
-            col += adv
+            let tab_end = col + adv
+            if tab_end > sv {
+                let vis_s = if col < sv {
+                    sv
+                } else {
+                    col
+                }
+                let vis_e = if tab_end > end_vcol {
+                    end_vcol
+                } else {
+                    tab_end
+                }
+                let w_sp = vis_e - vis_s
+                if w_sp > 0 {
+                    spans = push(spans, Term.span(Str.repeat(" ", w_sp), cell_style))
+                    used += w_sp
+                }
+            }
+            col = tab_end
             byte_i += 1
         } else {
             let slen = if b < 128 {
@@ -541,19 +553,168 @@ fn _line_spans(line: str, toks: [highlight.TokenSpan], tabstop: i64, base_bg: Te
             } else {
                 n - byte_i
             }
-            spans = push(spans, Term.span(Str.substr(line, byte_i, step), cell_style))
+            if col >= sv {
+                if has_run && run_style == cell_style && run_end == byte_i {
+                    run_end = byte_i + step
+                } else {
+                    if has_run {
+                        spans = push(spans, Term.span(Str.substr(line, run_start, run_end - run_start), run_style))
+                    }
+                    has_run = true
+                    run_start = byte_i
+                    run_end = byte_i + step
+                    run_style = cell_style
+                }
+                used += 1
+            }
             col += 1
             byte_i += step
         }
     }
-    return spans
+    if has_run {
+        spans = push(spans, Term.span(Str.substr(line, run_start, run_end - run_start), run_style))
+    }
+    return (spans, used)
+}
+
+fn _plain_spans_window(line: str, style: Term.Style, tabstop: i64, start_vcol: i64, slice_w: i64) -> ([Term.Span], i64) {
+    let n = len(line)
+    if n == 0 || slice_w <= 0 {
+        return ([], 0)
+    }
+    let ts = if tabstop < 1 {
+        4
+    } else {
+        tabstop
+    }
+    let sv = if start_vcol < 0 {
+        0
+    } else {
+        start_vcol
+    }
+    let end_vcol = sv + slice_w
+    var parts: [str] = []
+    var col = 0
+    var byte_i = 0
+    var used = 0
+    var has_run = false
+    var run_start = 0
+    var run_end = 0
+    while byte_i < n && col < end_vcol {
+        let b = Str.byte_at(line, byte_i)
+        if b == 9 {
+            if has_run {
+                parts = push(parts, Str.substr(line, run_start, run_end - run_start))
+                has_run = false
+            }
+            let adv = ts - (col % ts)
+            let tab_end = col + adv
+            if tab_end > sv {
+                let vis_s = if col < sv {
+                    sv
+                } else {
+                    col
+                }
+                let vis_e = if tab_end > end_vcol {
+                    end_vcol
+                } else {
+                    tab_end
+                }
+                let w_sp = vis_e - vis_s
+                if w_sp > 0 {
+                    parts = push(parts, Str.repeat(" ", w_sp))
+                    used += w_sp
+                }
+            }
+            col = tab_end
+            byte_i += 1
+        } else {
+            let slen = if b < 128 {
+                1
+            } else if b < 224 {
+                2
+            } else if b < 240 {
+                3
+            } else {
+                4
+            }
+            let step = if byte_i + slen <= n {
+                slen
+            } else {
+                n - byte_i
+            }
+            if col >= sv {
+                if has_run && run_end == byte_i {
+                    run_end = byte_i + step
+                } else {
+                    if has_run {
+                        parts = push(parts, Str.substr(line, run_start, run_end - run_start))
+                    }
+                    has_run = true
+                    run_start = byte_i
+                    run_end = byte_i + step
+                }
+                used += 1
+            }
+            col += 1
+            byte_i += step
+        }
+    }
+    if has_run {
+        parts = push(parts, Str.substr(line, run_start, run_end - run_start))
+    }
+    if len(parts) == 0 {
+        return ([], 0)
+    }
+    return ([Term.span(Str.join(parts, ""), style)], used)
+}
+
+fn _clip_span_cols(text: str, style: Term.Style, rem_cols: i64) -> (Option<Term.Span>, i64) {
+    if rem_cols <= 0 || text == "" {
+        return (Option.None, 0)
+    }
+    let cnt = types.utf8_char_count(text)
+    if cnt <= rem_cols {
+        return (Option.Some(Term.span(text, style)), cnt)
+    }
+    return (Option.Some(Term.span(types.utf8_prefix(text, rem_cols), style)), rem_cols)
+}
+
+fn _doc_to_screen(line_screen_map: Map<i64, (i64, i64)>, doc_r: i64, vis_col: i64, wrap_on: bool, eff_scroll_col: i64, first_w: i64, cont_w: i64, sb_w: i64, gutter_w: i64, editor_w: i64, top_off: i64, active_rows: i64) -> Option<(i64, i64)> {
+    return match Map.get(line_screen_map, doc_r) {
+        Option.None => Option.None,
+        Option.Some(entry) => {
+            let base_sr = entry.0
+            let base_sub = entry.1
+            if !wrap_on {
+                if vis_col < eff_scroll_col {
+                    return Option.None
+                }
+                let sx = gutter_w + (vis_col - eff_scroll_col)
+                if sx < gutter_w || sx >= editor_w || base_sr < top_off || base_sr >= top_off + active_rows {
+                    return Option.None
+                }
+                return Option.Some((sx, base_sr))
+            }
+            let (sub_r, col_in_row) = types.wrap_vis_col_pos(vis_col, first_w, cont_w, sb_w)
+            if sub_r < base_sub {
+                return Option.None
+            }
+            let sr = base_sr + (sub_r - base_sub)
+            let sx = gutter_w + col_in_row
+            if sr < top_off || sr >= top_off + active_rows || sx < gutter_w || sx >= editor_w {
+                return Option.None
+            }
+            return Option.Some((sx, sr))
+        },
+    }
 }
 
 // Pure which-key hint table for every pending prefix state in modal.Editor.
 pub fn which_key_hints(st: modal.EditorState) -> Option<(str, [(str, str)])> {
     return match st {
         modal.EditorState.LeaderPending => Option.Some(("<Space> Leader", [("f", "files"), ("/", "grep"), ("s", "symbols"), ("j", "flash jump"), ("h", "git hunk"), ("u", "undo tree"), ("t", "replay tape"), ("e", "AST expand"), ("r", "rename"), ("v", "var lifecycle"), ("d", "diagnostics"), ("m", "marks"), ("b", "buffers"), ("?", "help")])),
-        modal.EditorState.GoPending => Option.Some(("g — Go / Code", [("g", "top of file"), ("d", "go to def"), ("r", "callers/refs"), ("c", "comment (gcc)"), ("s", "flash jump"), ("v", "var lifecycle"), ("t", "next tab"), ("T", "prev tab"), ("-", "prev undo branch"), ("+", "next undo branch")])),
+        modal.EditorState.GoPending => Option.Some(("g — Go / Code", [("g", "top of file"), ("j/k", "visual line down/up"), ("0/$", "visual line edge"), ("d", "go to def"), ("r", "callers/refs"), ("c", "comment (gcc)"), ("s", "flash jump"), ("v", "var lifecycle"), ("t", "next tab"), ("T", "prev tab"), ("-", "prev undo branch"), ("+", "next undo branch")])),
         modal.EditorState.BracketPending(fwd) => Option.Some((if fwd {
             "] — Jump Next"
         } else {
@@ -568,7 +729,7 @@ pub fn which_key_hints(st: modal.EditorState) -> Option<(str, [(str, str)])> {
         modal.EditorState.CommentPending(_) => Option.Some(("gc — Toggle Comment", [("c", "current line(s)"), ("j/k", "down/up lines"), ("G", "to end of file"), ("w/b", "word motion")])),
         modal.EditorState.HunkPending => Option.Some(("<Space>h — Git Hunk", [("p", "preview hunk"), ("r", "reset hunk"), ("n/j", "next hunk"), ("N/k", "prev hunk")])),
         modal.EditorState.VisualGoPending(_,_) => Option.Some(("Visual g", [("c", "toggle comment"), ("s", "flash extend"), ("g", "top of file")])),
-        modal.EditorState.ViewPending => Option.Some(("z — Viewport", [("z", "center cursor"), ("t", "cursor to top"), ("b", "cursor to bottom")])),
+        modal.EditorState.ViewPending => Option.Some(("z — Viewport", [("z", "center cursor"), ("t", "cursor to top"), ("b", "cursor to bottom"), ("h/l", "scroll left/right"), ("H/L", "half-page horiz"), ("s/e", "cursor left/right edge")])),
         modal.EditorState.MarkSetPending => Option.Some(("m — Set Mark", [("a-z", "local buffer mark"), ("A-Z", "global cross-file mark")])),
         modal.EditorState.MarkJumpPending(_) => Option.Some(("` / ' — Jump to Mark", [("a-z", "local mark"), ("A-Z", "global mark"), ("`", "bounce back")])),
         _ => Option.None,
@@ -576,7 +737,7 @@ pub fn which_key_hints(st: modal.EditorState) -> Option<(str, [(str, str)])> {
 }
 
 fn _help_lines() -> [(str, str)] {
-    return [("#", "LEADER MENU  (<Space>)"), ("  <Space> ?", "Open this temporary help buffer (Esc / q to close)"), ("  <Space> t", "Session Replay Tape panel (scrub, animated playback, diff, R restore)"), ("  <Space> u", "Visual Undo Tree side panel with live COW timeline preview"), ("  <Space> f", "Async fuzzy file finder (also Ctrl+P)"), ("  <Space> /", "Async live regex project grep"), ("  <Space> b", "Open buffers picker (also :ls)"), ("  <Space> s", "AST workspace symbols picker (.taza/taza.db or .dew/index.db, :symbols)"), ("  <Space> e", "AST expand selection (Enter/Backspace in Visual to expand/shrink node)"), ("  <Space> r", "Rename symbol across workspace (LSP or AST, also :rename <new>)"), ("  <Space> d", "Diagnostics picker for current file (also :diag, ]d/[d jump)"), ("  <Space> v", "Highlight variable lifecycle (.taza/taza.db or .dew/index.db, also gv)"), ("  <Space> j / gs", "Flash 2-char viewport jump (type 1-2 chars + label key; works in Visual!)"), ("  <Space> h", "Git hunk menu (p preview, r reset, n/N jump; also ]c/[c)"), ("  gcc / gc<m>", "Toggle language-aware comments (Normal gcc/gc<motion> or Visual gc)"), ("", ""), ("#", "TAZA DB & MULTI-LANGUAGE LSP / TREE-SITTER AST"), ("  K / gd / gr", "Hover / Go to definition / Callers & References (.taza/taza.db, LSP, or TS)"), ("  Ctrl+Space", "Autocomplete popup in Insert mode (LSP or AST symbols; Tab/Enter accept)"), ("  ]f / [f", "Jump to next / previous function or declaration in file (AST)"), ("  :ts / :reindex", "Inspect Tree-sitter sidecar & Neovim parsers / re-index .dew/index.db"), ("  :check / :rules", "Run dew.toml [[rule]] architecture checks across .dew/index.db"), ("  :query / :impact", "AST queries (callers, callees, impact, dupes, unused, imports, decls, mutations)"), ("  :apply / :apply!", "Structural AST edit (replace, delete, rename, add, move, edit)"), ("  :diff [ref]", "Semantic AST diff vs git ref (--staged, --sig-only; ignores formatting)"), ("  :review [ref]", "Impact-ranked semantic review picker + ]r/[r step through changed symbols"), ("  :slice [sym]", "Open surgical N-hop callee context slice (--depth N, --no-doc)"), ("  :lock / :unlock", "Seal AST symbol hash (--sig-only, --for 15m) enforced by dew check & apply"), ("  :lsp", "Inspect active language servers & Mason bin discovery"), ("  gv / n / N", "Variable lifecycle overlay / jump next or prev match"), ("  Gutter", "│ human  ◆ agent  · tool   |   ● error  ▲ warning"), ("", ""), ("#", "MODAL EDITING & MOTIONS"), ("  h j k l", "Move left / down / up / right (supports counts, e.g. 5j)"), ("  w / b / e / %", "Word motions & matching bracket jump ()[]{}"), ("  0 / ^ / $", "Start of line / first non-blank / end of line"), ("  gg / G / zz", "Top / bottom (<N>G line N) / viewport center (zz, zt, zb)"), ("  f/t/F/T ; ,", "Find/till char forward/backward & repeat (;) / reverse (,)"), ("  Ctrl+d / Ctrl+u", "Half-page down / up  (also PageDown / PageUp / mouse scroll)"), ("  i I a A o O", "Enter Insert mode (before, BOL, after, EOL, open below/above)"), ("  v / V", "Visual char / line (d/c/y/>/<, Enter/Backspace AST expand/shrink)"), ("  d / c / y + m", "Operators with motions (dw, cw, d$, dd, cc, yy, C, D, S, s)"), ("  diw daw ca\"", "Inner (i) & around (a) text objects: w, \", ', (, [, {  |  AST: f (fn), c (type), a (arg)"), ("  r<c> >> <<", "Replace char / indent & dedent lines (also Visual > / <)"), ("  x / p / P / J", "Delete char / paste below-after / paste above-before / join line"), ("  OSC-52 yank", "Yanks auto-copy to system clipboard (:set noclipboard to disable)"), ("  . / <N>.", "Repeat last edit (supports count override, e.g. 3., or /pat + ciw + n.)"), ("  m<a-z / A-Z>", "Set buffer-local mark (a-z) or global cross-buffer mark (A-Z)"), ("  `<k> ~<k> '<k>", "Jump to mark exact col (` or ~) / line start (')  |  `` / ~~ bounce back"), ("  :marks / <Sp>m", "Open fuzzy Marks picker (:delmarks / :delmarks! to clear)"), ("", ""), ("#", "BRANCHING UNDO TREE (ARC + COW)"), ("  u / Ctrl+r", "Undo / redo along active branch"), ("  g- / g+", "Switch between sibling undo timelines without losing edits"), ("  <Space> u", "Open Visual Undo Tree (j/k live preview, Enter jump, Esc cancel)"), ("", ""), ("#", "MULTI-BUFFER TABS & PICKERS"), ("  Ctrl+P", "Async fuzzy file finder (opens in a new tab or switches)"), ("  gt / gT", "Next / previous open buffer tab (also :bn / :bp)"), ("  Ctrl+W v/s/w/q", "Vertical / horizontal split, switch pane (h/j/k/l/w), close split (:vsplit/:split)"), ("  Picker keys", "Type to filter, Up/Down or Ctrl+J/K move, Tab trunc (end/mid/start), Enter open"), ("", ""), ("#", "OIL DIRECTORY MODE  (dew <dir> / '-')"), ("  dew <dir>", "Open directory as an editable buffer (trailing '/' = folder)"), ("  - / Enter", "Open parent directory / open file or enter subdirectory under cursor"), ("  o / dd / ciw", "Add new files or dirs/, delete entries, rename in-place (or :%s/.../g)"), ("  :w", "Apply filesystem changes (create files/dirs, rename, delete) & refresh"), ("", ""), ("#", "COMMANDS  (:)"), ("  :w [file]", "Write buffer (runs async taza sync + check for .taza files)"), ("  :q / :q! / :wq", "Quit / force quit / save and quit  (also Ctrl+s save, Ctrl+q quit)"), ("  :e <file>", "Open file in a buffer tab"), ("  :bn :bp :bd :ls", "Next tab / prev tab / close tab (:bd! force) / list buffers"), ("  :s/pat/repl/g", "Regex substitute on current line with live speculative COW preview"), ("  :%s/pat/repl/g", "Regex substitute across whole file with live COW preview"), ("  :set [opt]", "Inspect or change Config via comptime reflection (e.g. :set tabstop=2)"), ("  :set opt! / no", "Toggle (:set syntax!) or disable (:set norelativenumber) bool option"), ("  :undo / :branch", "Open Visual Undo Tree / cycle sibling undo branch"), ("  :tape / :replay", "Open Session Replay Tape (p play, +/- speed, f filter, Enter jump, R restore)"), ("  :diag / :help", "Open diagnostics picker / open this help buffer"), ("  :<N> / /<pat>", "Jump to line N / regex search forward (n / N next / prev)"), ("", ""), ("#", "PERSISTENT SESSIONS & REPLAY TAPES  (PER-DIRECTORY)"), ("  dew -p [path]", "Persist session & SQLite replay tape scoped to current dir (--persistent)"), ("  dew -c", "Continue this dir's session (or open session picker if none here)"), ("  dew -c -a", "Open interactive session picker across all directories (--continue --all)"), ("  dew -d / -d -a", "Delete this dir's session / delete all saved sessions (--delete --all)")]
+    return [("#", "LEADER MENU  (<Space>)"), ("  <Space> ?", "Open this temporary help buffer (Esc / q to close)"), ("  <Space> t", "Session Replay Tape panel (scrub, animated playback, diff, R restore)"), ("  <Space> u", "Visual Undo Tree side panel with live COW timeline preview"), ("  <Space> f", "Async fuzzy file finder (also Ctrl+P)"), ("  <Space> /", "Async live regex project grep"), ("  <Space> b", "Open buffers picker (also :ls)"), ("  <Space> s", "AST workspace symbols picker (.taza/taza.db or .dew/index.db, :symbols)"), ("  <Space> e", "AST expand selection (Enter/Backspace in Visual to expand/shrink node)"), ("  <Space> r", "Rename symbol across workspace (LSP or AST, also :rename <new>)"), ("  <Space> d", "Diagnostics picker for current file (also :diag, ]d/[d jump)"), ("  <Space> v", "Highlight variable lifecycle (.taza/taza.db or .dew/index.db, also gv)"), ("  <Space> j / gs", "Flash 2-char viewport jump (type 1-2 chars + label key; works in Visual!)"), ("  <Space> h", "Git hunk menu (p preview, r reset, n/N jump; also ]c/[c)"), ("  gcc / gc<m>", "Toggle language-aware comments (Normal gcc/gc<motion> or Visual gc)"), ("", ""), ("#", "TAZA DB & MULTI-LANGUAGE LSP / TREE-SITTER AST"), ("  K / gd / gr", "Hover / Go to definition / Callers & References (.taza/taza.db, LSP, or TS)"), ("  Ctrl+Space", "Autocomplete popup in Insert mode (LSP or AST symbols; Tab/Enter accept)"), ("  ]f / [f", "Jump to next / previous function or declaration in file (AST)"), ("  :ts / :reindex", "Inspect Tree-sitter sidecar & Neovim parsers / re-index .dew/index.db"), ("  :check / :rules", "Run dew.toml [[rule]] architecture checks across .dew/index.db"), ("  :query / :impact", "AST queries (callers, callees, impact, dupes, unused, imports, decls, mutations)"), ("  :apply / :apply!", "Structural AST edit (replace, delete, rename, add, move, edit)"), ("  :diff [ref]", "Semantic AST diff vs git ref (--staged, --sig-only; ignores formatting)"), ("  :review [ref]", "Impact-ranked semantic review picker + ]r/[r step through changed symbols"), ("  :slice [sym]", "Open surgical N-hop callee context slice (--depth N, --no-doc)"), ("  :lock / :unlock", "Seal AST symbol hash (--sig-only, --for 15m) enforced by dew check & apply"), ("  :lsp", "Inspect active language servers & Mason bin discovery"), ("  gv / n / N", "Variable lifecycle overlay / jump next or prev match"), ("  Gutter", "│ human  ◆ agent  · tool   |   ● error  ▲ warning"), ("", ""), ("#", "MODAL EDITING & MOTIONS"), ("  h j k l", "Move left / down / up / right (supports counts, e.g. 5j)"), ("  w / b / e / %", "Word motions & matching bracket jump ()[]{}"), ("  0 / ^ / $", "Start of line / first non-blank / end of line"), ("  gg / G / zz", "Top / bottom (<N>G line N) / viewport center (zz, zt, zb)"), ("  f/t/F/T ; ,", "Find/till char forward/backward & repeat (;) / reverse (,)"), ("  Ctrl+d / Ctrl+u", "Half-page down / up  (also PageDown / PageUp / mouse scroll)"), ("  i I a A o O", "Enter Insert mode (before, BOL, after, EOL, open below/above)"), ("  v / V", "Visual char / line (d/c/y/>/<, Enter/Backspace AST expand/shrink)"), ("  d / c / y + m", "Operators with motions (dw, cw, d$, dd, cc, yy, C, D, S, s)"), ("  diw daw ca\"", "Inner (i) & around (a) text objects: w, \", ', (, [, {  |  AST: f (fn), c (type), a (arg)"), ("  r<c> >> <<", "Replace char / indent & dedent lines (also Visual > / <)"), ("  x / p / P / J", "Delete char / paste below-after / paste above-before / join line"), ("  OSC-52 yank", "Yanks auto-copy to system clipboard (:set noclipboard to disable)"), ("  . / <N>.", "Repeat last edit (supports count override, e.g. 3., or /pat + ciw + n.)"), ("  m<a-z / A-Z>", "Set buffer-local mark (a-z) or global cross-buffer mark (A-Z)"), ("  `<k> ~<k> '<k>", "Jump to mark exact col (` or ~) / line start (')  |  `` / ~~ bounce back"), ("  :marks / <Sp>m", "Open fuzzy Marks picker (:delmarks / :delmarks! to clear)"), ("", ""), ("#", "BRANCHING UNDO TREE (ARC + COW)"), ("  u / Ctrl+r", "Undo / redo along active branch"), ("  g- / g+", "Switch between sibling undo timelines without losing edits"), ("  <Space> u", "Open Visual Undo Tree (j/k live preview, Enter jump, Esc cancel)"), ("", ""), ("#", "MULTI-BUFFER TABS & PICKERS"), ("  Ctrl+P", "Async fuzzy file finder (opens in a new tab or switches)"), ("  gt / gT", "Next / previous open buffer tab (also :bn / :bp)"), ("  Ctrl+W v/s/w/q", "Vertical / horizontal split, switch pane (h/j/k/l/w), close split (:vsplit/:split)"), ("  Picker keys", "Type to filter, Up/Down or Ctrl+J/K move, Tab trunc (end/mid/start), Enter open"), ("", ""), ("#", "OIL DIRECTORY MODE  (dew <dir> / '-')"), ("  dew <dir>", "Open directory as an editable buffer (trailing '/' = folder)"), ("  - / Enter", "Open parent directory / open file or enter subdirectory under cursor"), ("  o / dd / ciw", "Add new files or dirs/, delete entries, rename in-place (or :%s/.../g)"), ("  :w", "Apply filesystem changes (create files/dirs, rename, delete) & refresh"), ("", ""), ("#", "COMMANDS  (:)"), ("  :w [file]", "Write buffer (runs async taza sync + check for .taza files)"), ("  :q / :q! / :wq", "Quit / force quit / save and quit  (also Ctrl+s save, Ctrl+q quit)"), ("  :e <file>", "Open file in a buffer tab"), ("  :bn :bp :bd :ls", "Next tab / prev tab / close tab (:bd! force) / list buffers"), ("  :s/pat/repl/g", "Regex substitute on current line with live speculative COW preview"), ("  :%s/pat/repl/g", "Regex substitute across whole file with live COW preview"), ("  :set [opt]", "Inspect or change Config via comptime reflection (e.g. :set tabstop=2)"), ("  :set opt! / no", "Toggle (:set syntax!, :set wrap!) or disable (:set nowrap, :set norelativenumber)"), ("  :set showbreak=", "Configure wrapped-line delimiter character (default ~, alias :set sbr=↪ )"), ("  zh / zl / gj / gk", "Horizontal scroll (zh/zl/zH/zL/zs/ze) and wrapped display-line motions (gj/gk/g0/g$)"), ("  :undo / :branch", "Open Visual Undo Tree / cycle sibling undo branch"), ("  :tape / :replay", "Open Session Replay Tape (p play, +/- speed, f filter, Enter jump, R restore)"), ("  :diag / :help", "Open diagnostics picker / open this help buffer"), ("  :<N> / /<pat>", "Jump to line N / regex search forward (n / N next / prev)"), ("", ""), ("#", "PERSISTENT SESSIONS & REPLAY TAPES  (PER-DIRECTORY)"), ("  dew -p [path]", "Persist session & SQLite replay tape scoped to current dir (--persistent)"), ("  dew -c", "Continue this dir's session (or open session picker if none here)"), ("  dew -c -a", "Open interactive session picker across all directories (--continue --all)"), ("  dew -d / -d -a", "Delete this dir's session / delete all saved sessions (--delete --all)")]
 }
 
 // Render the entire Editor state into a pure Term.Frame using std.Term's zero-clone batch DrawOp builder.
@@ -742,18 +903,41 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
             ti += 1
         }
     }
-    // Main Editor Pane
+    // Main Editor Pane (supports both horizontal scrolling when !wrap and soft line wrapping with configurable showbreak!)
+    let wrap_on = ed.ctx.cfg.wrap
+    let cur_line_str0 = buffer.line_at(disp_buf, disp_buf.cursor.row)
+    let cur_vis_col0 = buffer.byte_to_visual_col(cur_line_str0, disp_buf.cursor.col, ed.ctx.cfg.tabstop)
+    let cur_line_vis0 = types.line_visual_len(cur_line_str0, ed.ctx.cfg.tabstop)
+    let (first_w, cont_w, eff_sb, eff_sb_w) = types.wrap_metrics(content_w, ed.ctx.cfg.showbreak)
+    let (cur_sub0, _) = types.wrap_vis_col_pos(cur_vis_col0, first_w, cont_w, eff_sb_w)
+    let eff_scroll_row = if wrap_on && !is_preview {
+        types.clamp_scroll_wrapped(disp_buf, view_scroll, active_rows, ed.ctx.cfg.scrolloff, ed.ctx.cfg.tabstop, content_w, ed.ctx.cfg.showbreak)
+    } else {
+        view_scroll
+    }
+    let eff_scroll_col = if wrap_on || is_preview {
+        0
+    } else {
+        types.clamp_scroll_col(ed.ctx.scroll_col, cur_vis_col0, cur_line_vis0, content_w, ed.ctx.cfg.sidescrolloff)
+    }
+    let start_sub = if wrap_on {
+        types.wrap_start_sub_row(disp_buf.cursor.row, eff_scroll_row, cur_sub0, active_rows)
+    } else {
+        0
+    }
     let dir_orig_set = if disp_buf.is_dir {
         Set.from_array(disp_buf.dir_orig)
     } else {
         Set.new()
     }
     let total = buffer.line_count(disp_buf)
+    var line_screen_map: Map<i64, (i64, i64)> = Map.new()
     var screen_i = 0
+    var doc_r = eff_scroll_row
+    var sub_r_init = start_sub
     while screen_i < active_rows {
-        let screen_r = top_off + screen_i
-        let doc_r = view_scroll + screen_i
         if doc_r >= total {
+            let screen_r = top_off + screen_i
             ops = push(ops, Term.op_cell(0, screen_r, "~", st_tilde))
             screen_i += 1
             continue
@@ -761,6 +945,7 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
         let line1 = doc_r + 1
         let is_cur = doc_r == disp_buf.cursor.row
         let line = buffer.line_at(disp_buf, doc_r)
+        let line_vis = types.line_visual_len(line, ed.ctx.cfg.tabstop)
         let orig_line = if is_preview {
             buffer.line_at(diff_base, doc_r)
         } else {
@@ -810,157 +995,16 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
         } else {
             Term.Color.Ansi256(235)
         }
-        if has_bg {
-            ops = push(ops, Term.op_fill(gutter_w, screen_r, content_w, 1, " ", Term.style() |> Term.bg(bg_col)))
-        }
-        // Col 0: Diff marker during Tape preview (+ / ~), '+' for unsaved new oil entry, otherwise provenance gutter
         let oil_clean = if disp_buf.is_dir {
             oil.clean_entry(line)
         } else {
             ""
         }
         let oil_is_new = disp_buf.is_dir && oil_clean != "" && !Set.has(dir_orig_set, oil_clean)
-        if in_tape && preview_changed {
-            let dmark = if doc_r >= buffer.line_count(diff_base) {
-                "+"
-            } else {
-                "~"
-            }
-            ops = push(ops, Term.op_cell(0, screen_r, dmark, st_gutter_prev))
-        } else if oil_is_new {
-            ops = push(ops, Term.op_cell(0, screen_r, "+", st_gutter_prev))
-        } else if ed.ctx.cfg.provenance && !in_tape && !disp_buf.is_dir {
-            match Map.get(line_authors, line1) {
-                Option.Some(author) => {
-                    if author == "agent" {
-                        ops = push(ops, Term.op_cell(0, screen_r, "◆", st_prov_agent))
-                    } else if author == "human" {
-                        ops = push(ops, Term.op_cell(0, screen_r, "│", st_prov_human))
-                    } else {
-                        ops = push(ops, Term.op_cell(0, screen_r, "·", st_prov_tool))
-                    }
-                },
-                Option.None => {},
-            }
-        }
-        // Col 1: Diagnostic gutter marker (from .taza/taza.db or LSP!)
         let line_diag = _diag_on_line(ed.ctx.diagnostics, line1)
-        match line_diag {
-            Option.Some(d) => {
-                if d.severity == 1 {
-                    ops = push(ops, Term.op_cell(1, screen_r, "●", st_diag_err))
-                } else if d.severity == 2 {
-                    ops = push(ops, Term.op_cell(1, screen_r, "▲", st_diag_warn))
-                } else {
-                    ops = push(ops, Term.op_cell(1, screen_r, "●", st_diag_info))
-                }
-            },
-            Option.None => {},
-        }
-        // Col 2: Live gitsigns gutter bar (green added, yellow modified, red deleted-below)
-        match Map.get(hunk_marks, line1) {
-            Option.Some(hm) => match hm {
-                git_hunks.HunkMark.Added => {
-                    ops = push(ops, Term.op_cell(2, screen_r, "▎", st_git_add))
-                },
-                git_hunks.HunkMark.Modified => {
-                    ops = push(ops, Term.op_cell(2, screen_r, "▎", st_git_mod))
-                },
-                git_hunks.HunkMark.DeletedBelow => {
-                    ops = push(ops, Term.op_cell(2, screen_r, "▁", st_git_del))
-                },
-            },
-            Option.None => {},
-        }
-        // Col 3..7: Line numbers
-        if ed.ctx.cfg.number {
-            let shown = if is_cur || !ed.ctx.cfg.relativenumber {
-                line1
-            } else if doc_r > disp_buf.cursor.row {
-                doc_r - disp_buf.cursor.row
-            } else {
-                disp_buf.cursor.row - doc_r
-            }
-            let num_str = _pad_left(Conv.i64_to_str(shown), 4) + " "
-            let gstyle = if preview_changed {
-                st_gutter_prev
-            } else if is_cur {
-                st_gutter_cur
-            } else {
-                st_gutter
-            }
-            ops = push(ops, Term.op_text(3, screen_r, num_str, gstyle))
-        }
-        // Syntax-highlighted line spans (or styled directory entries in oil mode / slice cards!)
-        var spans: [Term.Span] = if disp_buf.is_dir {
-            let entry_style = if oil_is_new {
-                if has_bg {
-                    Term.style()
-                        |> Term.fg(Term.Color.Green)
-                        |> Term.bold
-                        |> Term.bg(bg_col)
-                } else {
-                    Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
-                }
-            } else if oil.is_dir_entry(oil_clean) {
-                if has_bg {
-                    Term.style()
-                        |> Term.fg(Term.Color.BrightCyan)
-                        |> Term.bold
-                        |> Term.bg(bg_col)
-                } else {
-                    Term.style() |> Term.fg(Term.Color.BrightCyan) |> Term.bold
-                }
-            } else {
-                if has_bg {
-                    Term.style() |> Term.bg(bg_col)
-                } else {
-                    st_plain
-                }
-            }
-            if line == "" {
-                []
-            } else {
-                [Term.span(line, entry_style)]
-            }
-        } else if is_slice_banner || is_slice_box || is_slice_tree_hdr || is_slice_tree_root || is_slice_tree_row || is_slice_nav {
-            let s_fg = if is_slice_banner {
-                if Str.contains(line, "] ROOT ") {
-                    Term.Color.BrightYellow
-                } else {
-                    Term.Color.BrightCyan
-                }
-            } else if is_slice_box {
-                Term.Color.BrightCyan
-            } else if is_slice_tree_hdr {
-                Term.Color.Yellow
-            } else if is_slice_tree_root {
-                Term.Color.BrightGreen
-            } else if is_slice_tree_row {
-                Term.Color.Cyan
-            } else {
-                Term.Color.BrightBlack
-            }
-            let s_base = if is_slice_nav {
-                Term.style() |> Term.fg(s_fg) |> Term.italic
-            } else if is_slice_banner || is_slice_box || is_slice_tree_hdr || is_slice_tree_root {
-                Term.style() |> Term.fg(s_fg) |> Term.bold
-            } else {
-                Term.style() |> Term.fg(s_fg)
-            }
-            let s_st = if has_bg {
-                s_base |> Term.bg(bg_col)
-            } else {
-                s_base
-            }
-            let clipped_s = types.truncate_for_picker(line, content_w, types.PickerTruncMode.End)
-            if clipped_s == "" {
-                []
-            } else {
-                [Term.span(clipped_s, s_st)]
-            }
-        } else {
-            let toks = if ed.ctx.cfg.syntax && !is_preview {
+        let is_special_slice = is_slice_banner || is_slice_box || is_slice_tree_hdr || is_slice_tree_root || is_slice_tree_row || is_slice_nav
+        let toks = if !disp_buf.is_dir && !is_special_slice {
+            if ed.ctx.cfg.syntax && !is_preview {
                 match Map.get(ts_highlights, doc_r) {
                     Option.Some(ts_spans) => ts_spans,
                     Option.None => highlight.highlight_line(line, true),
@@ -968,72 +1012,259 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
             } else {
                 highlight.highlight_line(line, ed.ctx.cfg.syntax)
             }
-            _line_spans(line, toks, ed.ctx.cfg.tabstop, bg_col, has_bg, has_visual, ed.state, disp_buf.cursor, doc_r, content_w)
+        } else {
+            []
         }
-        // Inline virtual variable lifecycle badge (gv)
-        if var_badge != "" {
-            let vstyle = Term.style()
-                |> Term.fg(Term.Color.BrightCyan)
-                |> Term.bold
-                |> Term.bg(bg_col)
-            spans = push(spans, Term.span(var_badge, vstyle))
+        let num_subs = if wrap_on {
+            let min_r = if is_cur {
+                cur_sub0 + 1
+            } else {
+                1
+            }
+            types.wrapped_line_rows(line_vis, first_w, cont_w, min_r)
+        } else {
+            1
         }
-        // Inline virtual diagnostic text on the line
-        match line_diag {
-            Option.Some(d) => {
-                let dstyle = if d.severity == 1 {
-                    if has_bg {
+        var sub_r = sub_r_init
+        sub_r_init = 0
+        line_screen_map = Map.set(line_screen_map, doc_r, (top_off + screen_i, sub_r))
+        while sub_r < num_subs && screen_i < active_rows {
+            let screen_r = top_off + screen_i
+            if has_bg {
+                ops = push(ops, Term.op_fill(gutter_w, screen_r, content_w, 1, " ", Term.style() |> Term.bg(bg_col)))
+            }
+            // Gutter markers & line numbers only on the first visual row (sub_r == 0) of each logical line
+            if sub_r == 0 {
+                // Col 0: Diff marker during Tape preview (+ / ~), '+' for unsaved new oil entry, otherwise provenance gutter
+                if in_tape && preview_changed {
+                    let dmark = if doc_r >= buffer.line_count(diff_base) {
+                        "+"
+                    } else {
+                        "~"
+                    }
+                    ops = push(ops, Term.op_cell(0, screen_r, dmark, st_gutter_prev))
+                } else if oil_is_new {
+                    ops = push(ops, Term.op_cell(0, screen_r, "+", st_gutter_prev))
+                } else if ed.ctx.cfg.provenance && !in_tape && !disp_buf.is_dir {
+                    match Map.get(line_authors, line1) {
+                        Option.Some(author) => {
+                            if author == "agent" {
+                                ops = push(ops, Term.op_cell(0, screen_r, "◆", st_prov_agent))
+                            } else if author == "human" {
+                                ops = push(ops, Term.op_cell(0, screen_r, "│", st_prov_human))
+                            } else {
+                                ops = push(ops, Term.op_cell(0, screen_r, "·", st_prov_tool))
+                            }
+                        },
+                        Option.None => {},
+                    }
+                }
+                // Col 1: Diagnostic gutter marker (from .taza/taza.db or LSP!)
+                match line_diag {
+                    Option.Some(d) => {
+                        if d.severity == 1 {
+                            ops = push(ops, Term.op_cell(1, screen_r, "●", st_diag_err))
+                        } else if d.severity == 2 {
+                            ops = push(ops, Term.op_cell(1, screen_r, "▲", st_diag_warn))
+                        } else {
+                            ops = push(ops, Term.op_cell(1, screen_r, "●", st_diag_info))
+                        }
+                    },
+                    Option.None => {},
+                }
+                // Col 2: Live gitsigns gutter bar (green added, yellow modified, red deleted-below)
+                match Map.get(hunk_marks, line1) {
+                    Option.Some(hm) => match hm {
+                        git_hunks.HunkMark.Added => {
+                            ops = push(ops, Term.op_cell(2, screen_r, "▎", st_git_add))
+                        },
+                        git_hunks.HunkMark.Modified => {
+                            ops = push(ops, Term.op_cell(2, screen_r, "▎", st_git_mod))
+                        },
+                        git_hunks.HunkMark.DeletedBelow => {
+                            ops = push(ops, Term.op_cell(2, screen_r, "▁", st_git_del))
+                        },
+                    },
+                    Option.None => {},
+                }
+                // Col 3..7: Line numbers
+                if ed.ctx.cfg.number {
+                    let shown = if is_cur || !ed.ctx.cfg.relativenumber {
+                        line1
+                    } else if doc_r > disp_buf.cursor.row {
+                        doc_r - disp_buf.cursor.row
+                    } else {
+                        disp_buf.cursor.row - doc_r
+                    }
+                    let num_str = _pad_left(Conv.i64_to_str(shown), 4) + " "
+                    let gstyle = if preview_changed {
+                        st_gutter_prev
+                    } else if is_cur {
+                        st_gutter_cur
+                    } else {
+                        st_gutter
+                    }
+                    ops = push(ops, Term.op_text(3, screen_r, num_str, gstyle))
+                }
+            }
+            // Wrap delimiter prefix (Neovim showbreak, default "~") on wrapped continuation rows
+            let (text_x, slice_start_vcol, slice_w) = if wrap_on && sub_r > 0 {
+                if eff_sb != "" {
+                    let st_wrap_delim = if has_bg {
                         Term.style()
-                            |> Term.fg(Term.Color.Red)
-                            |> Term.italic
+                            |> Term.fg(Term.Color.BrightBlack)
                             |> Term.bg(bg_col)
                     } else {
-                        Term.style() |> Term.fg(Term.Color.Red) |> Term.italic
+                        st_tilde
+                    }
+                    ops = push(ops, Term.op_text(gutter_w, screen_r, eff_sb, st_wrap_delim))
+                }
+                let (sv, sw) = types.wrap_sub_row_range(sub_r, first_w, cont_w)
+                (gutter_w + eff_sb_w, sv, sw)
+            } else {
+                (gutter_w, if wrap_on {
+                    0
+                } else {
+                    eff_scroll_col
+                }, content_w)
+            }
+            // Syntax-highlighted line spans (or styled directory entries in oil mode / slice cards!)
+            let (base_spans, used0) = if disp_buf.is_dir {
+                let entry_style = if oil_is_new {
+                    if has_bg {
+                        Term.style()
+                            |> Term.fg(Term.Color.Green)
+                            |> Term.bold
+                            |> Term.bg(bg_col)
+                    } else {
+                        Term.style() |> Term.fg(Term.Color.Green) |> Term.bold
+                    }
+                } else if oil.is_dir_entry(oil_clean) {
+                    if has_bg {
+                        Term.style()
+                            |> Term.fg(Term.Color.BrightCyan)
+                            |> Term.bold
+                            |> Term.bg(bg_col)
+                    } else {
+                        Term.style()
+                            |> Term.fg(Term.Color.BrightCyan)
+                            |> Term.bold
                     }
                 } else {
                     if has_bg {
-                        Term.style()
-                            |> Term.fg(Term.Color.Yellow)
-                            |> Term.italic
-                            |> Term.bg(bg_col)
+                        Term.style() |> Term.bg(bg_col)
                     } else {
-                        Term.style()
-                            |> Term.fg(Term.Color.Yellow)
-                            |> Term.italic
+                        st_plain
                     }
                 }
-                spans = push(spans, Term.span("  ■ ${d.message}", dstyle))
-            },
-            Option.None => {},
-        }
-        if len(spans) > 0 {
-            // Clip spans to editor_w by trimming when side panel (UndoTree, Tape, or Vertical Split) is open
-            if show_undo_tree || show_tape || split_v {
-                var clipped: [Term.Span] = []
-                var used = 0
-                for sp in spans {
-                    if used >= content_w {
-                        break
-                    }
-                    let rem = content_w - used
-                    if len(sp.text) <= rem {
-                        clipped = push(clipped, sp)
-                        used += len(sp.text)
+                _plain_spans_window(line, entry_style, ed.ctx.cfg.tabstop, slice_start_vcol, slice_w)
+            } else if is_special_slice {
+                let s_fg = if is_slice_banner {
+                    if Str.contains(line, "] ROOT ") {
+                        Term.Color.BrightYellow
                     } else {
-                        clipped = push(clipped, Term.span(Str.substr(sp.text, 0, rem), sp.style))
-                        used = content_w
+                        Term.Color.BrightCyan
                     }
+                } else if is_slice_box {
+                    Term.Color.BrightCyan
+                } else if is_slice_tree_hdr {
+                    Term.Color.Yellow
+                } else if is_slice_tree_root {
+                    Term.Color.BrightGreen
+                } else if is_slice_tree_row {
+                    Term.Color.Cyan
+                } else {
+                    Term.Color.BrightBlack
                 }
-                ops = push(ops, Term.op_spans(gutter_w, screen_r, clipped))
+                let s_base = if is_slice_nav {
+                    Term.style() |> Term.fg(s_fg) |> Term.italic
+                } else if is_slice_banner || is_slice_box || is_slice_tree_hdr || is_slice_tree_root {
+                    Term.style() |> Term.fg(s_fg) |> Term.bold
+                } else {
+                    Term.style() |> Term.fg(s_fg)
+                }
+                let s_st = if has_bg {
+                    s_base |> Term.bg(bg_col)
+                } else {
+                    s_base
+                }
+                _plain_spans_window(line, s_st, ed.ctx.cfg.tabstop, slice_start_vcol, slice_w)
             } else {
-                ops = push(ops, Term.op_spans(gutter_w, screen_r, spans))
+                _line_spans_window(line, toks, ed.ctx.cfg.tabstop, bg_col, has_bg, has_visual, ed.state, disp_buf.cursor, doc_r, slice_start_vcol, slice_w)
             }
+            var spans = base_spans
+            var used = used0
+            let show_virtual = sub_r == num_subs - 1 && (wrap_on || line_vis >= slice_start_vcol)
+            if show_virtual {
+                // Inline virtual variable lifecycle badge (gv)
+                if var_badge != "" && used < slice_w {
+                    let vstyle = Term.style()
+                        |> Term.fg(Term.Color.BrightCyan)
+                        |> Term.bold
+                        |> Term.bg(bg_col)
+                    let (vsp_opt, vw) = _clip_span_cols(var_badge, vstyle, slice_w - used)
+                    match vsp_opt {
+                        Option.Some(vsp) => {
+                            spans = push(spans, vsp)
+                            used += vw
+                        },
+                        Option.None => {},
+                    }
+                }
+                // Inline virtual diagnostic text on the line
+                match line_diag {
+                    Option.Some(d) => {
+                        if used < slice_w {
+                            let dstyle = if d.severity == 1 {
+                                if has_bg {
+                                    Term.style()
+                                        |> Term.fg(Term.Color.Red)
+                                        |> Term.italic
+                                        |> Term.bg(bg_col)
+                                } else {
+                                    Term.style()
+                                        |> Term.fg(Term.Color.Red)
+                                        |> Term.italic
+                                }
+                            } else {
+                                if has_bg {
+                                    Term.style()
+                                        |> Term.fg(Term.Color.Yellow)
+                                        |> Term.italic
+                                        |> Term.bg(bg_col)
+                                } else {
+                                    Term.style()
+                                        |> Term.fg(Term.Color.Yellow)
+                                        |> Term.italic
+                                }
+                            }
+                            let (dsp_opt, dw) = _clip_span_cols("  ■ ${d.message}", dstyle, slice_w - used)
+                            match dsp_opt {
+                                Option.Some(dsp) => {
+                                    spans = push(spans, dsp)
+                                    used += dw
+                                },
+                                Option.None => {},
+                            }
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            if len(spans) > 0 {
+                ops = push(ops, Term.op_spans(text_x, screen_r, spans))
+            }
+            sub_r += 1
+            screen_i += 1
         }
-        screen_i += 1
+        doc_r += 1
     }
     // Sticky Enclosing Context Header (nvim-treesitter-context style: pins enclosing fn/struct at top when scrolled down)
     if ed.ctx.cfg.sticky_context && !disp_buf.is_dir && !is_preview && len(ed.ctx.sticky_lines) > 0 && active_rows >= 6 {
-        let cur_rel_r = disp_buf.cursor.row - view_scroll
+        let cur_rel_r = match _doc_to_screen(line_screen_map, disp_buf.cursor.row, cur_vis_col0, wrap_on, eff_scroll_col, first_w, cont_w, eff_sb_w, gutter_w, editor_w, top_off, active_rows) {
+            Option.Some(pos) => pos.1 - top_off,
+            Option.None => disp_buf.cursor.row - eff_scroll_row,
+        }
         let show_n = if len(ed.ctx.sticky_lines) > 2 {
             2
         } else {
@@ -1066,7 +1297,7 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
     match ed.state {
         modal.EditorState.Flash(fquery,_) => {
             if fquery != "" {
-                let targets = flash.compute_flash_targets(disp_buf, view_scroll, active_rows, fquery)
+                let targets = flash.compute_flash_targets(disp_buf, eff_scroll_row, active_rows, fquery)
                 let st_fmatch = Term.style()
                     |> Term.bg(Term.Color.Ansi256(58))
                     |> Term.fg(Term.Color.BrightYellow)
@@ -1076,34 +1307,37 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
                     |> Term.fg(Term.Color.White)
                     |> Term.bold
                 for t in targets {
-                    let sr = top_off + (t.row - view_scroll)
-                    if sr >= top_off && sr < top_off + active_rows {
-                        let line_s = buffer.line_at(disp_buf, t.row)
-                        let vcol = buffer.byte_to_visual_col(line_s, t.col, ed.ctx.cfg.tabstop)
-                        let sx = gutter_w + vcol
-                        if sx < editor_w {
-                            let mtxt = Str.substr(line_s, t.col, if t.col + t.match_len <= len(line_s) {
+                    let line_s = buffer.line_at(disp_buf, t.row)
+                    let vcol = buffer.byte_to_visual_col(line_s, t.col, ed.ctx.cfg.tabstop)
+                    match _doc_to_screen(line_screen_map, t.row, vcol, wrap_on, eff_scroll_col, first_w, cont_w, eff_sb_w, gutter_w, editor_w, top_off, active_rows) {
+                        Option.Some(pos) => {
+                            let sx = pos.0
+                            let sr = pos.1
+                            let raw_mtxt = Str.substr(line_s, t.col, if t.col + t.match_len <= len(line_s) {
                                 t.match_len
                             } else {
                                 len(line_s) - t.col
                             })
-                            if len(mtxt) > 0 {
+                            let mtxt = types.utf8_prefix(raw_mtxt, editor_w - sx)
+                            let mlen = types.utf8_char_count(mtxt)
+                            if mlen > 0 {
                                 ops = push(ops, Term.op_text(sx, sr, mtxt, st_fmatch))
                             }
-                            let lx = if sx + len(mtxt) < editor_w {
-                                sx + len(mtxt)
+                            let lx = if sx + mlen < editor_w {
+                                sx + mlen
                             } else {
                                 sx
                             }
                             ops = push(ops, Term.op_cell(lx, sr, t.label, st_flabel))
-                        }
+                        },
+                        Option.None => {},
                     }
                 }
             }
         },
         modal.EditorState.Search(squery) => {
             if squery != "" && ed.ctx.cfg.live_preview {
-                let matches = flash.compute_search_matches(disp_buf, view_scroll, active_rows, squery)
+                let matches = flash.compute_search_matches(disp_buf, eff_scroll_row, active_rows, squery)
                 let next_pos_opt = match buffer.find_next(disp_buf, squery, disp_buf.cursor.row, disp_buf.cursor.col) {
                     Result.Ok(o) => o,
                     Result.Err(_) => Option.None,
@@ -1116,17 +1350,18 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
                     |> Term.fg(Term.Color.Black)
                     |> Term.bold
                 for m in matches {
-                    let sr = top_off + (m.0 - view_scroll)
-                    if sr >= top_off && sr < top_off + active_rows {
-                        let line_s = buffer.line_at(disp_buf, m.0)
-                        let vcol = buffer.byte_to_visual_col(line_s, m.1, ed.ctx.cfg.tabstop)
-                        let sx = gutter_w + vcol
-                        if sx < editor_w {
-                            let mtxt = Str.substr(line_s, m.1, if m.1 + m.2 <= len(line_s) {
+                    let line_s = buffer.line_at(disp_buf, m.0)
+                    let vcol = buffer.byte_to_visual_col(line_s, m.1, ed.ctx.cfg.tabstop)
+                    match _doc_to_screen(line_screen_map, m.0, vcol, wrap_on, eff_scroll_col, first_w, cont_w, eff_sb_w, gutter_w, editor_w, top_off, active_rows) {
+                        Option.Some(pos) => {
+                            let sx = pos.0
+                            let sr = pos.1
+                            let raw_mtxt = Str.substr(line_s, m.1, if m.1 + m.2 <= len(line_s) {
                                 m.2
                             } else {
                                 len(line_s) - m.1
                             })
+                            let mtxt = types.utf8_prefix(raw_mtxt, editor_w - sx)
                             let is_first = match next_pos_opt {
                                 Option.Some(np) => np.row == m.0 && np.col == m.1,
                                 Option.None => false,
@@ -1138,7 +1373,8 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
                                     st_smatch
                                 }))
                             }
-                        }
+                        },
+                        Option.None => {},
                     }
                 }
             }
@@ -1190,18 +1426,52 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
                 }, types.PickerTruncMode.Start)
                 ops = push(ops, Term.op_text(p2_x, top_off, hdr_s, st_shdr))
                 var r2 = 1
+                var doc_r2 = p2_scroll
+                var sub_r2 = 0
+                let cw2 = p2_w - 5
+                let (p2_fw, p2_cw, p2_sb, p2_sbw) = types.wrap_metrics(if cw2 > 0 {
+                    cw2
+                } else {
+                    1
+                }, ed.ctx.cfg.showbreak)
                 while r2 < text_rows {
-                    let doc_r2 = p2_scroll + (r2 - 1)
                     let sy = top_off + r2
                     if doc_r2 < p2_total {
-                        let ln_s = _pad_left("${doc_r2 + 1}", 4) + " "
-                        ops = push(ops, Term.op_text(p2_x, sy, ln_s, st_slnum))
-                        let cw = p2_w - 5
-                        if cw > 0 {
-                            let sp2 = _preview_line_spans(buffer.line_at(p2_buf, doc_r2), cw, ed.ctx.cfg.syntax, ed.ctx.cfg.tabstop, st_sbg, Term.Color.White)
-                            if len(sp2) > 0 {
-                                ops = push(ops, Term.op_spans(p2_x + 5, sy, sp2))
+                        let line2 = buffer.line_at(p2_buf, doc_r2)
+                        let n_subs2 = if wrap_on && cw2 > 0 {
+                            types.wrapped_line_rows(types.line_visual_len(line2, ed.ctx.cfg.tabstop), p2_fw, p2_cw, 1)
+                        } else {
+                            1
+                        }
+                        if sub_r2 == 0 {
+                            let ln_s = _pad_left("${doc_r2 + 1}", 4) + " "
+                            ops = push(ops, Term.op_text(p2_x, sy, ln_s, st_slnum))
+                        }
+                        if cw2 > 0 {
+                            let (tx2, sv2, sw2) = if wrap_on && sub_r2 > 0 {
+                                if p2_sb != "" {
+                                    ops = push(ops, Term.op_text(p2_x + 5, sy, p2_sb, st_tilde))
+                                }
+                                let (sv, sw) = types.wrap_sub_row_range(sub_r2, p2_fw, p2_cw)
+                                (p2_x + 5 + p2_sbw, sv, sw)
+                            } else {
+                                (p2_x + 5, if wrap_on {
+                                    0
+                                } else {
+                                    p2_tab.scroll_col
+                                }, cw2)
                             }
+                            let toks2 = highlight.highlight_line(line2, ed.ctx.cfg.syntax)
+                            let (sp2, _) = _line_spans_window(line2, toks2, ed.ctx.cfg.tabstop, st_sbg, false, false, modal.EditorState.Normal, p2_buf.cursor, doc_r2, sv2, sw2)
+                            if len(sp2) > 0 {
+                                ops = push(ops, Term.op_spans(tx2, sy, sp2))
+                            }
+                        }
+                        if sub_r2 + 1 < n_subs2 {
+                            sub_r2 += 1
+                        } else {
+                            doc_r2 += 1
+                            sub_r2 = 0
                         }
                     } else {
                         ops = push(ops, Term.op_cell(p2_x, sy, "~", st_tilde))
@@ -1219,24 +1489,56 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
             }, types.PickerTruncMode.Start) + " "
             ops = push(ops, Term.op_text(1, div_y, hdr_s, st_shdr))
             var r2 = div_y + 1
-            var idx2 = 0
+            var doc_r2 = p2_scroll
+            var sub_r2 = 0
+            let cw2 = w - 5
+            let (p2_fw, p2_cw, p2_sb, p2_sbw) = types.wrap_metrics(if cw2 > 0 {
+                cw2
+            } else {
+                1
+            }, ed.ctx.cfg.showbreak)
             while r2 < top_off + text_rows {
-                let doc_r2 = p2_scroll + idx2
                 if doc_r2 < p2_total {
-                    let ln_s = _pad_left("${doc_r2 + 1}", 4) + " "
-                    ops = push(ops, Term.op_text(0, r2, ln_s, st_slnum))
-                    let cw = w - 5
-                    if cw > 0 {
-                        let sp2 = _preview_line_spans(buffer.line_at(p2_buf, doc_r2), cw, ed.ctx.cfg.syntax, ed.ctx.cfg.tabstop, st_sbg, Term.Color.White)
-                        if len(sp2) > 0 {
-                            ops = push(ops, Term.op_spans(5, r2, sp2))
+                    let line2 = buffer.line_at(p2_buf, doc_r2)
+                    let n_subs2 = if wrap_on && cw2 > 0 {
+                        types.wrapped_line_rows(types.line_visual_len(line2, ed.ctx.cfg.tabstop), p2_fw, p2_cw, 1)
+                    } else {
+                        1
+                    }
+                    if sub_r2 == 0 {
+                        let ln_s = _pad_left("${doc_r2 + 1}", 4) + " "
+                        ops = push(ops, Term.op_text(0, r2, ln_s, st_slnum))
+                    }
+                    if cw2 > 0 {
+                        let (tx2, sv2, sw2) = if wrap_on && sub_r2 > 0 {
+                            if p2_sb != "" {
+                                ops = push(ops, Term.op_text(5, r2, p2_sb, st_tilde))
+                            }
+                            let (sv, sw) = types.wrap_sub_row_range(sub_r2, p2_fw, p2_cw)
+                            (5 + p2_sbw, sv, sw)
+                        } else {
+                            (5, if wrap_on {
+                                0
+                            } else {
+                                p2_tab.scroll_col
+                            }, cw2)
                         }
+                        let toks2 = highlight.highlight_line(line2, ed.ctx.cfg.syntax)
+                        let (sp2, _) = _line_spans_window(line2, toks2, ed.ctx.cfg.tabstop, st_sbg, false, false, modal.EditorState.Normal, p2_buf.cursor, doc_r2, sv2, sw2)
+                        if len(sp2) > 0 {
+                            ops = push(ops, Term.op_spans(tx2, r2, sp2))
+                        }
+                    }
+                    if sub_r2 + 1 < n_subs2 {
+                        sub_r2 += 1
+                    } else {
+                        doc_r2 += 1
+                        sub_r2 = 0
                     }
                 } else {
                     ops = push(ops, Term.op_cell(0, r2, "~", st_tilde))
                 }
                 r2 += 1
-                idx2 += 1
             }
         }
     }
@@ -1753,9 +2055,10 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
     }
     // Autocomplete floating popup (Insert mode Ctrl+Space / Ctrl+n)
     if len(ed.ctx.completion_items) > 0 && text_rows >= 4 && w >= 24 {
-        let cur_line_c = buffer.line_at(disp_buf, disp_buf.cursor.row)
-        let cur_vc = buffer.byte_to_visual_col(cur_line_c, disp_buf.cursor.col, ed.ctx.cfg.tabstop)
-        let cur_sr = top_off + (disp_buf.cursor.row - view_scroll)
+        let (cur_sx, cur_sr) = match _doc_to_screen(line_screen_map, disp_buf.cursor.row, cur_vis_col0, wrap_on, eff_scroll_col, first_w, cont_w, eff_sb_w, gutter_w, editor_w, top_off, active_rows) {
+            Option.Some(pos) => pos,
+            Option.None => (gutter_w + cur_vis_col0, top_off + (disp_buf.cursor.row - eff_scroll_row)),
+        }
         let max_show = if len(ed.ctx.completion_items) < 8 {
             len(ed.ctx.completion_items)
         } else {
@@ -1773,7 +2076,7 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
         } else {
             18
         }
-        var pop_x = gutter_w + cur_vc
+        var pop_x = cur_sx
         if pop_x + pop_w > w {
             pop_x = if w > pop_w {
                 w - pop_w
@@ -2141,14 +2444,15 @@ pub fn render_editor_with_highlights(ed: modal.Editor, cols: i64, rows: i64, lin
                 ed.ctx.status
             }
             ops = push(ops, Term.op_text(0, cmd_row, msg, msg_style))
-            let cur_screen_r = top_off + (disp_buf.cursor.row - ed.ctx.scroll_row)
-            let cur_screen_c = gutter_w + cur_vis_col
-            if cur_screen_r >= top_off && cur_screen_r < top_off + text_rows && cur_screen_c < editor_w {
-                final_cursor = Term.Cursor {
-                    col: cur_screen_c,
-                    row: cur_screen_r,
-                    shape: cur_shape,
-                }
+            match _doc_to_screen(line_screen_map, disp_buf.cursor.row, cur_vis_col, wrap_on, eff_scroll_col, first_w, cont_w, eff_sb_w, gutter_w, editor_w, top_off, active_rows) {
+                Option.Some(pos) => {
+                    final_cursor = Term.Cursor {
+                        col: pos.0,
+                        row: pos.1,
+                        shape: cur_shape,
+                    }
+                },
+                Option.None => {},
             }
         },
     }
@@ -2240,4 +2544,86 @@ expect {
     let (sx, sy, sw, sh) = picker_layout(80, 21, 1, true)
     let (nx, ny, nw, nh) = picker_layout(244, 59, 1, false)
     lw >= 210 && lh >= 46 && lx > 0 && lx + lw <= 244 && ly > 1 && ly + lh <= 60 && sw == 76 && sh == 19 && sx == 2 && sy == 2 && nw >= 180 && nh == lh && nx > 0 && ny == ly
+}
+
+expect {
+    // Horizontal scrolling (:set nowrap): moving to EOL on a long line scrolls viewport and keeps cursor on exact glyph!
+    let long_line = "0123456789abcdefghij0123456789ABCDEFGHIJ0123456789XYZ"
+    let ed0 = modal.make_editor(buffer.from_text("t.taza", long_line), 30, 10)
+    match modal.replay_chunks(ed0, [":set nowrap\r", "\$"]) {
+        Result.Ok(at_end) => {
+            let fr_end = render_editor(at_end, 30, 10, Map.new())
+            // gutter_w = 8, content_w = 22, len = 53, cur col = 52 -> scroll_col = 52 - 22 + 1 = 31, cursor at col 29 ('Z')
+            let ok_end = at_end.ctx.scroll_col == 31 && fr_end.cursor.row == 0 && fr_end.cursor.col == 29 && fr_end.lines[0][29].ch == "Z" && fr_end.lines[0][28].ch == "Y"
+            match modal.replay_keys(at_end, "0") {
+                Result.Ok(at_start) => {
+                    let fr_start = render_editor(at_start, 30, 10, Map.new())
+                    ok_end && at_start.ctx.scroll_col == 0 && fr_start.cursor.col == 8 && fr_start.lines[0][8].ch == "0"
+                },
+                Result.Err(_) => false,
+            }
+        },
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    // Line wrapping (:set wrap) renders default '~' wrap delimiter on continuation rows and aligns cursor & next line!
+    let line0 = "0123456789abcdefGHIJKLMNOPQRSTUV"
+    let ed0 = modal.make_editor(buffer.from_text("t.taza", "${line0}\nsecond"), 24, 10)
+    match modal.replay_chunks(ed0, [":set wrap\r", "\$"]) {
+        Result.Ok(wrapped) => {
+            let fr = render_editor(wrapped, 24, 10, Map.new())
+            // gutter_w = 8, content_w = 16, showbreak = "~" (cont_w = 15):
+            // row 0: "0123456789abcdef" (cols 8..23)
+            // row 1: "~GHIJKLMNOPQRSTU" (col 8 = '~', cols 9..23 = 15 chars)
+            // row 2: "~V"               (col 8 = '~', col 9 = 'V', cursor at row 2 col 9)
+            // row 3: line 2 ("second")
+            fr.lines[0][8].ch == "0" && fr.lines[0][23].ch == "f" && fr.lines[1][6].ch == " " && fr.lines[1][8].ch == "~" && fr.lines[1][9].ch == "G" && fr.lines[2][8].ch == "~" && fr.lines[2][9].ch == "V" && fr.cursor.row == 2 && fr.cursor.col == 9 && fr.lines[3][8].ch == "s"
+        },
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    // Custom wrap delimiter (:set showbreak="↳ " and :set showbreak=) updates continuation prefix and cursor offset!
+    let line0 = "0123456789abcdefXYZ"
+    let ed0 = modal.make_editor(buffer.from_text("t.taza", line0), 24, 10)
+    match modal.replay_chunks(ed0, [":set wrap\r", ":set showbreak=\"↳ \"\r", "\$"]) {
+        Result.Ok(ed1) => {
+            let fr1 = render_editor(ed1, 24, 10, Map.new())
+            // row 1: col 8 = '↳', col 9 = ' ', col 10 = 'X', col 11 = 'Y', col 12 = 'Z' (cursor at row 1 col 12)
+            let ok1 = fr1.lines[1][8].ch == "↳" && fr1.lines[1][9].ch == " " && fr1.lines[1][10].ch == "X" && fr1.lines[1][12].ch == "Z" && fr1.cursor.row == 1 && fr1.cursor.col == 12
+            match modal.replay_chunks(ed1, [":set showbreak=\r"]) {
+                Result.Ok(ed2) => {
+                    let fr2 = render_editor(ed2, 24, 10, Map.new())
+                    // empty showbreak: row 1 starts directly at col 8 = 'X', col 10 = 'Z' (cursor at row 1 col 10)
+                    ok1 && fr2.lines[1][8].ch == "X" && fr2.lines[1][10].ch == "Z" && fr2.cursor.row == 1 && fr2.cursor.col == 10
+                },
+                Result.Err(_) => false,
+            }
+        },
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    // Single huge wrapped line taller than viewport still keeps cursor visible via sub-row scrolling and gj/gk!
+    let huge = Str.repeat("abcdefghij", 12)
+    let ed0 = modal.make_editor(buffer.from_text("t.taza", huge), 24, 7)
+    // rows = 7 -> active_rows = 5, content_w = 16, showbreak = "~" -> 120 chars = 8 wrapped rows (> 5)
+    match modal.replay_chunks(ed0, [":set wrap\r", "\$"]) {
+        Result.Ok(ed1) => {
+            let fr1 = render_editor(ed1, 24, 7, Map.new())
+            let ok_bot = fr1.cursor.row >= 0 && fr1.cursor.row < 5 && fr1.lines[fr1.cursor.row][fr1.cursor.col].ch == "j"
+            match modal.replay_keys(ed1, "gk") {
+                Result.Ok(ed2) => {
+                    let fr2 = render_editor(ed2, 24, 7, Map.new())
+                    ok_bot && ed2.ctx.buf.cursor.col < ed1.ctx.buf.cursor.col && fr2.cursor.row >= 0 && fr2.cursor.row < 5
+                },
+                Result.Err(_) => false,
+            }
+        },
+        Result.Err(_) => false,
+    }
 }
