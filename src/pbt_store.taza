@@ -1,3 +1,4 @@
+import core.mutate
 import core.oil
 import core.pbt_mutate
 import core.pbt_wire
@@ -67,8 +68,11 @@ pub fn open!(root_dir: str) -> Result<PbtStore, str> {
     let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS pbt_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, kind TEXT NOT NULL, started_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, cases_run INTEGER NOT NULL, status TEXT NOT NULL, seed INTEGER NOT NULL, git_head TEXT NOT NULL DEFAULT '')")?
     let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS pbt_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, kind TEXT NOT NULL, fingerprint TEXT NOT NULL, seed INTEGER NOT NULL, shrinks INTEGER NOT NULL, message TEXT NOT NULL, choices_json TEXT NOT NULL, input_json TEXT NOT NULL, raw_b64 TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open', created_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, UNIQUE(target, fingerprint))")?
     let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS fuzz_corpus (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, tape_hash TEXT NOT NULL, choices_json TEXT NOT NULL, raw_b64 TEXT NOT NULL, cov_count INTEGER NOT NULL DEFAULT 0, exec_us INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, UNIQUE(target, tape_hash))")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS mutate_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, cmd TEXT NOT NULL, started_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, baseline_ms INTEGER NOT NULL, killed INTEGER NOT NULL, timeouts INTEGER NOT NULL, survived INTEGER NOT NULL, errors INTEGER NOT NULL, kill_rate INTEGER NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS mutate_survivors (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, path TEXT NOT NULL, symbol TEXT NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL, kind TEXT NOT NULL, orig TEXT NOT NULL, repl TEXT NOT NULL, orig_line TEXT NOT NULL, mutated_line TEXT NOT NULL)")?
     let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_pbt_failures_target ON pbt_failures(target, status)")?
     let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_fuzz_corpus_target ON fuzz_corpus(target)")?
+    let _ = Db.exec!(db, "CREATE INDEX IF NOT EXISTS idx_mutate_survivors_run ON mutate_survivors(run_id, path)")?
     return Result.Ok(PbtStore {
         db: db,
         db_path: path,
@@ -85,6 +89,53 @@ pub fn record_run!(store: PbtStore, target: str, kind: str, started_ms: i64, dur
     taza_db_bind_str!(stmt, 6, status)
     taza_db_bind_i64!(stmt, 7, seed)
     let _ = taza_db_step!(stmt)
+}
+
+pub fn record_mutate_run!(store: PbtStore, scope: str, cmd: str, started_ms: i64, duration_ms: i64, baseline_ms: i64, killed: i64, timeouts: i64, survived: i64, errors: i64, kill_rate: i64, results: [mutate.MutantResult]) -> i64 {
+    {
+        let stmt = taza_db_prepare!(store.db, "INSERT INTO mutate_runs (scope, cmd, started_ms, duration_ms, baseline_ms, killed, timeouts, survived, errors, kill_rate) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")
+        taza_db_bind_str!(stmt, 1, scope)
+        taza_db_bind_str!(stmt, 2, cmd)
+        taza_db_bind_i64!(stmt, 3, started_ms)
+        taza_db_bind_i64!(stmt, 4, duration_ms)
+        taza_db_bind_i64!(stmt, 5, baseline_ms)
+        taza_db_bind_i64!(stmt, 6, killed)
+        taza_db_bind_i64!(stmt, 7, timeouts)
+        taza_db_bind_i64!(stmt, 8, survived)
+        taza_db_bind_i64!(stmt, 9, errors)
+        taza_db_bind_i64!(stmt, 10, kill_rate)
+        let _ = taza_db_step!(stmt)
+    }
+    var run_id = 0
+    {
+        let q = taza_db_prepare!(store.db, "SELECT MAX(id) FROM mutate_runs")
+        while taza_db_step!(q) == 1 {
+            run_id = taza_db_col_i64(q, 0)
+        }
+    }
+    if run_id > 0 {
+        for r in results {
+            match r.outcome {
+                mutate.MutantOutcome.Survived => {
+                    let m = r.mutant
+                    let ins = taza_db_prepare!(store.db, "INSERT INTO mutate_survivors (run_id, path, symbol, line, col, kind, orig, repl, orig_line, mutated_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")
+                    taza_db_bind_i64!(ins, 1, run_id)
+                    taza_db_bind_str!(ins, 2, m.rel_path)
+                    taza_db_bind_str!(ins, 3, m.symbol)
+                    taza_db_bind_i64!(ins, 4, m.line)
+                    taza_db_bind_i64!(ins, 5, m.col)
+                    taza_db_bind_str!(ins, 6, m.kind)
+                    taza_db_bind_str!(ins, 7, m.orig)
+                    taza_db_bind_str!(ins, 8, m.repl)
+                    taza_db_bind_str!(ins, 9, m.orig_line)
+                    taza_db_bind_str!(ins, 10, m.mutated_line)
+                    let _ = taza_db_step!(ins)
+                },
+                _ => {},
+            }
+        }
+    }
+    return run_id
 }
 
 pub fn save_failure!(store: PbtStore, target: str, kind: str, seed: i64, shrinks: i64, message: str, choices: [i64], input_json: str, raw_payload: str) -> i64 {

@@ -8,6 +8,7 @@ import core.git_hunks
 import core.highlight
 import core.history
 import core.modal
+import core.mutate
 import core.oil
 import core.pbt_gen
 import core.pbt_mutate
@@ -260,6 +261,12 @@ pub fn fuzz_pbt_parsers(raw: str) -> bool {
     let _ = pbt_scaffold.extract_param_list(raw)
     let _ = pbt_mutate.failure_fingerprint("t", raw)
     let _ = pbt_mutate.corrupt_json(raw, pbt_mutate.rng_new(42))
+    let _ = mutate.parse_mutate_config(raw)
+    let _ = mutate.parse_diff_line_ranges(raw)
+    let ms = mutate.generate_mutants("src/f.py", "python", raw, [], 1, 16)
+    for m in ms {
+        let _ = mutate.apply_mutant(raw, m)
+    }
     return true
 }
 

@@ -9,6 +9,7 @@ import core.flash
 import core.git_hunks
 import core.highlight
 import core.modal
+import core.mutate
 import core.oil
 import core.pbt_gen
 import core.pbt_mutate
@@ -1326,5 +1327,27 @@ fn test_prop_pbt_wire_and_mutate_invariants!() -> void {
             Result.Ok(s) => len(s.pbts) == 1 && s.pbts[0].name == "pbt-${pair.1}",
             Result.Err(_) => false,
         }
+    })
+}
+
+fn test_prop_mutate_bounds_and_comment_safety!() -> void {
+    let g_op = Prop.one_of_vals(["==", "!=", "<=", ">=", "&&", "||", " < ", " > ", " + ", " - "])
+    let g = Prop.zip3(Prop.str_lower(1, 8), g_op, Prop.str_lower(1, 8))
+    Prop.for_all!("generate_mutants never touches comments/strings, respects offset bounds, and produces distinct source", g, |t| {
+        let src = "// comment: ${t.0} ${t.1} ${t.2} && true\nlet s = \"${t.0} ${t.1} ${t.2}\"\nlet ok = ${t.0}${t.1}${t.2}\n"
+        let ms = mutate.generate_mutants("src/m.ts", "typescript", src, [], 1, 20)
+        if len(ms) < 1 {
+            return false
+        }
+        for m in ms {
+            if m.line != 3 || m.start_off < 0 || m.end_off > len(src) || m.start_off >= m.end_off {
+                return false
+            }
+            let applied = mutate.apply_mutant(src, m)
+            if applied == src {
+                return false
+            }
+        }
+        true
     })
 }

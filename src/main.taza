@@ -9,6 +9,7 @@ import core.buffer
 import core.config
 import core.highlight
 import core.modal
+import core.mutate
 import core.oil
 import core.pbt_spec
 import core.render
@@ -18,6 +19,7 @@ import core.tape
 import core.types
 import diff
 import lsp_client
+import mutate_runner
 import pbt_runner
 import pbt_store
 import query
@@ -1641,7 +1643,7 @@ fn _run_dew_example_cli!(args: [str]) -> Result<i64, str> {
         }
         i += 1
     }
-    let content = rules_parse.example_dew_toml() + "\n" + pbt_spec.example_pbt_toml_section()
+    let content = rules_parse.example_dew_toml() + "\n" + pbt_spec.example_pbt_toml_section() + "\n" + mutate.example_mutate_toml_section()
     if to_stdout {
         Io.print!(content)
         return Result.Ok(0)
@@ -1948,6 +1950,206 @@ fn _run_dew_fuzz_cli!(args: [str]) -> Result<i64, str> {
     })
 }
 
+fn _run_dew_mutate_cli!(args: [str]) -> Result<i64, str> {
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let root_dir = match rules.find_dew_toml!(cwd) {
+        Option.Some(p) => p.1,
+        Option.None => cwd,
+    }
+    // Subcommand: `dew mutate init [--cmd "..."] [--stdout] [--force]`
+    if len(args) >= 3 && args[2] == "init" {
+        var init_cmd = ""
+        var to_stdout = false
+        var force = false
+        var j = 3
+        while j < len(args) {
+            let a = args[j]
+            if a == "-h" || a == "--help" {
+                Io.println!("Usage: dew mutate init [--cmd \"...\"] [--stdout] [--force]\n\nAuto-detects test runner, source layout, and baseline timing, then adds a [mutate] section to dew.toml.")
+                return Result.Ok(0)
+            } else if a == "--cmd" && j + 1 < len(args) {
+                init_cmd = args[j + 1]
+                j += 2
+                continue
+            } else if a == "--stdout" {
+                to_stdout = true
+            } else if a == "--force" || a == "-f" {
+                force = true
+            } else {
+                return Result.Err("unknown option '${a}' (try 'dew mutate init --help')")
+            }
+            j += 1
+        }
+        let out_s = mutate_runner.run_mutate_init!(root_dir, init_cmd, to_stdout, force)?
+        if to_stdout {
+            Io.print!(out_s)
+        } else {
+            Io.println!(out_s)
+        }
+        return Result.Ok(0)
+    }
+    var targets: [str] = []
+    var cmd_override = ""
+    var base_ref = "HEAD"
+    var all_files = false
+    var jobs_override = 0
+    var max_override = -1
+    var timeout_override = 0
+    var min_kill_override = -1
+    var dry_run = false
+    var json_out = false
+    var strict = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage:\n  dew mutate [dir|file|file::symbol ...] [options]\n  dew mutate init [--cmd \"...\"] [--stdout] [--force]\n\nPolyglot mutation testing in isolated workspaces (never modifies your working tree).\nAudits changed lines vs HEAD by default, or pass --all / directories / files / symbols.\n\nOptions:\n  --cmd \"...\"           Test command to run (auto-detected or read from [mutate].cmd in dew.toml)\n  --changed [ref]       Mutate git diff against ref (default: HEAD)\n  --all                 Audit all non-test source files matching [mutate].files (unlimited by default)\n  -j, --jobs N          Parallel isolated workers (default: 4)\n  --max N               Cap mutants to evaluate (0 = unlimited; default: unlimited)\n  --timeout MS          Per-mutant timeout in ms (default: max(5000, 4*baseline))\n  --min-kill-rate PCT   Exit 1 if kill rate percentage is below PCT (0-100)\n  --strict              Exit 1 if any mutant survives\n  --dry-run             List generated mutants without running tests\n  --json                Emit machine-readable JSON report (includes per-file kill rates)\n  -h, --help            Show this help message")
+            return Result.Ok(0)
+        } else if a == "--cmd" && i + 1 < len(args) {
+            cmd_override = args[i + 1]
+            i += 2
+            continue
+        } else if a == "--changed" {
+            if i + 1 < len(args) && !Str.starts_with(args[i + 1], "-") {
+                base_ref = args[i + 1]
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        } else if a == "--all" {
+            all_files = true
+        } else if (a == "--jobs" || a == "-j") && i + 1 < len(args) {
+            jobs_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--max" && i + 1 < len(args) {
+            max_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--timeout" && i + 1 < len(args) {
+            timeout_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--min-kill-rate" && i + 1 < len(args) {
+            min_kill_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--dry-run" {
+            dry_run = true
+        } else if a == "--json" {
+            json_out = true
+        } else if a == "--strict" {
+            strict = true
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("unknown option '${a}' (try 'dew mutate --help')")
+        } else {
+            targets = push(targets, a)
+        }
+        i += 1
+    }
+    let clean = oil.strip_trailing_slash(root_dir)
+    let toml_path = if clean == "" || clean == "/" {
+        "/dew.toml"
+    } else {
+        "${clean}/dew.toml"
+    }
+    let cfg = if Fs.is_file!(toml_path) {
+        let raw = Fs.read_file!(toml_path)?
+        mutate.parse_mutate_config(raw)?
+    } else {
+        mutate.default_mutate_config()
+    }
+    let mutants = mutate_runner.collect_mutants!(root_dir, cfg, targets, base_ref, all_files, max_override)?
+    if len(mutants) == 0 {
+        if json_out {
+            Io.println!(mutate.format_results_json([], 100, 0))
+        } else {
+            Io.println!("dew mutate: 0 mutants found in scope (edit a file, pass a dir/file/symbol, or pass --all)")
+        }
+        return Result.Ok(0)
+    }
+    if dry_run {
+        Io.println!("dew mutate --dry-run: ${len(mutants)} mutant(s)")
+        for m in mutants {
+            Io.println!("  #${m.id} ${mutate.format_mutant_short(m)}")
+            Io.println!("       - ${m.orig_line}")
+            Io.println!("       + ${m.mutated_line}")
+        }
+        return Result.Ok(0)
+    }
+    let test_cmd = mutate_runner.detect_test_cmd!(root_dir, cfg, cmd_override)?
+    let eff_jobs = if jobs_override > 0 {
+        jobs_override
+    } else if cfg.jobs > 0 {
+        cfg.jobs
+    } else {
+        4
+    }
+    let eff_timeout = if timeout_override > 0 {
+        timeout_override
+    } else {
+        cfg.timeout_ms
+    }
+    let min_kr = if min_kill_override >= 0 {
+        min_kill_override
+    } else {
+        cfg.min_kill_rate
+    }
+    if !json_out {
+        Io.println!("dew mutate: running ${len(mutants)} mutant(s) with '${test_cmd}' (${eff_jobs} worker(s))...")
+    }
+    let started_ms = Time.now_ms!()
+    let rep = mutate_runner.run_mutation_suite!(root_dir, test_cmd, mutants, eff_timeout, eff_jobs)?
+    let scope_label = if len(targets) > 0 {
+        Str.join(targets, ",")
+    } else if all_files {
+        "--all"
+    } else {
+        "diff:${base_ref}"
+    }
+    match pbt_store.open!(root_dir) {
+        Result.Ok(st) => {
+            let _ = pbt_store.record_mutate_run!(st, scope_label, test_cmd, started_ms, rep.total_ms, rep.baseline_ms, rep.killed, rep.timeouts, rep.survived, rep.errors, rep.kill_rate, rep.results)
+        },
+        Result.Err(_) => {},
+    }
+    if json_out {
+        Io.println!(mutate.format_results_json(rep.results, rep.kill_rate, rep.baseline_ms))
+    } else {
+        for r in rep.results {
+            match r.outcome {
+                mutate.MutantOutcome.Survived => {
+                    Io.eprintln!("SURVIVED #${r.mutant.id} ${mutate.format_mutant_short(r.mutant)} (${r.duration_ms}ms)")
+                    Io.eprintln!("  - ${r.mutant.orig_line}")
+                    Io.eprintln!("  + ${r.mutant.mutated_line}")
+                },
+                mutate.MutantOutcome.Error => {
+                    Io.eprintln!("ERROR    #${r.mutant.id} ${mutate.format_mutant_short(r.mutant)}")
+                },
+                _ => {},
+            }
+        }
+        let file_sums = mutate.summarize_by_file(rep.results)
+        if len(file_sums) > 1 {
+            Io.println!(mutate.format_file_summaries(file_sums))
+        }
+        let caught = rep.killed + rep.timeouts
+        let evaluated = caught + rep.survived
+        Io.println!("dew mutate: ${caught}/${evaluated} caught (${rep.kill_rate}% kill rate: ${rep.killed} killed, ${rep.timeouts} timeout, ${rep.survived} survived, baseline ${rep.baseline_ms}ms, total ${rep.total_ms}ms)")
+    }
+    if strict && rep.survived > 0 {
+        return Result.Ok(1)
+    }
+    if min_kr > 0 && rep.kill_rate < min_kr {
+        if !json_out {
+            Io.eprintln!("dew mutate: kill rate ${rep.kill_rate}% is below required threshold ${min_kr}%")
+        }
+        return Result.Ok(1)
+    }
+    return Result.Ok(0)
+}
+
 fn run!() -> Result<i64, str> {
     let raw_args = Os.args!()
     if len(raw_args) >= 2 && raw_args[1] == "check" && !Fs.is_file!("check") {
@@ -1961,6 +2163,9 @@ fn run!() -> Result<i64, str> {
     }
     if len(raw_args) >= 2 && raw_args[1] == "fuzz" && !Fs.is_file!("fuzz") {
         return _run_dew_fuzz_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "mutate" && !Fs.is_file!("mutate") {
+        return _run_dew_mutate_cli!(raw_args)
     }
     if len(raw_args) >= 2 && raw_args[1] == "query" && !Fs.is_file!("query") {
         return _run_dew_query_cli!(raw_args)
@@ -1983,7 +2188,7 @@ fn run!() -> Result<i64, str> {
     if len(raw_args) >= 2 && raw_args[1] == "example" && !Fs.is_file!("example") {
         return _run_dew_example_cli!(raw_args)
     }
-    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, pbt, mbt, fuzz, query, apply, diff, review, slice, lock, example)")
+    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example)")
         |> Cli.version("0.0.19")
         |> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
         |> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")
