@@ -469,13 +469,13 @@ pub fn refresh_file_state!(file_path: str) -> (Map<i64, str>, [types.DiagItem], 
         }
     }
     if taza_cmd != "" {
-        let _ = Os.exec!(taza_cmd, ["sync"])
+        let _ = Os.cmd(taza_cmd, ["sync"]) |> Os.with_cwd(found.1) |> Os.exec_with!
     }
     let authors = load_line_authors!(file_path)
     var diags = load_diagnostics!(file_path)
     // Also capture live compiler/rule errors from `taza check` if any
     if taza_cmd != "" && len(diags) == 0 {
-        match Os.exec!(taza_cmd, ["check"]) {
+        match Os.cmd(taza_cmd, ["check"]) |> Os.with_cwd(found.1) |> Os.exec_with! {
             Result.Ok(res) => {
                 if res.status != 0 {
                     let rel = _rel_to_root(file_path, found.1)

@@ -1,4 +1,4 @@
-import core.types
+import std.Base64
 import std.Io
 import std.Os
 import std.Str
@@ -15,7 +15,7 @@ pub fn copy_osc52!(text: str) -> void {
     } else {
         text
     }
-    let b64 = types.base64_encode(bounded)
+    let b64 = Base64.encode(bounded)
     let in_tmux = Str.trim(Os.env!("TMUX")) != ""
     if in_tmux {
         Io.print!("\x1bPtmux;\x1b\x1b]52;c;${b64}\x07\x1b\\")

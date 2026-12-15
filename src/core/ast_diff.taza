@@ -2,6 +2,7 @@ import core.apply_parse
 import core.ast_graph
 import std.Array
 import std.Conv
+import std.Crypto
 import std.Map
 import std.Set
 import std.Str
@@ -838,24 +839,13 @@ fn _hash_taza_toks(toks: [TazaTok], start_i: i64, end_i: i64) -> str {
     if start_i >= end_i {
         return ""
     }
-    var h1 = 5381
-    var h2 = 2166136261
+    var parts: [str] = []
     var i = start_i
     while i < end_i {
-        let t = toks[i].text
-        let n = len(t)
-        var j = 0
-        while j < n {
-            let b = Str.byte_at(t, j)
-            h1 = (h1 * 33 + b + 1) % 2147483647
-            h2 = (h2 * 131 + b + 7) % 2147483629
-            j += 1
-        }
-        h1 = (h1 * 33 + 31) % 2147483647
-        h2 = (h2 * 131 + 29) % 2147483629
+        parts = push(parts, toks[i].text)
         i += 1
     }
-    return "${h1}-${h2}"
+    return Crypto.sha256(Str.join(parts, "\x1f"))
 }
 
 fn _skip_balanced_braces(toks: [TazaTok], open_i: i64) -> i64 {

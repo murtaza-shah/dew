@@ -33,10 +33,6 @@ pub struct MutateReport {
     results: [mutate.MutantResult],
 }
 
-fn _shell_single_quote(s: str) -> str {
-    return "'" + Str.replace(s, "'", "'\\''") + "'"
-}
-
 // ==================== TEST COMMAND AUTO-DETECTION ====================
 pub fn detect_test_cmd!(root_dir: str, cfg: mutate.MutateConfig, cmd_override: str) -> Result<str, str> {
     if Str.trim(cmd_override) != "" {
@@ -77,7 +73,7 @@ fn _overlay_dir!(src_dir: str, dst_dir: str, segs: [str], depth: i64, mutated_sr
         }
         let s_path = "${src_dir}/${ent}"
         let d_path = "${dst_dir}/${ent}"
-        let _ = Os.exec!("ln", ["-s", s_path, d_path])?
+        let _ = Fs.symlink!(s_path, d_path)?
     }
     let next_src = "${src_dir}/${target_seg}"
     let next_dst = "${dst_dir}/${target_seg}"
@@ -103,13 +99,13 @@ fn _prepare_overlay_workspace!(root_dir: str, rel_path: str, mutated_src: str) -
         }
     }
     if len(segs) == 0 {
-        let _ = Fs.remove_all!(tmp)
+        let _ = Fs.remove_tree_force!(tmp)
         return Result.Err("empty relative path for overlay workspace")
     }
     match _overlay_dir!(clean_root, tmp, segs, 0, mutated_src) {
         Result.Ok(_) => return Result.Ok(tmp),
         Result.Err(e) => {
-            let _ = Fs.remove_all!(tmp)
+            let _ = Fs.remove_tree_force!(tmp)
             return Result.Err(e)
         },
     }
@@ -118,13 +114,12 @@ fn _prepare_overlay_workspace!(root_dir: str, rel_path: str, mutated_src: str) -
 // ==================== WATCHDOG-PROTECTED SHELL EXECUTION ====================
 // Returns (exit_code, timed_out, captured_output)
 fn _run_shell_cmd!(workdir: str, cmd: str, timeout_ms: i64, capture: bool) -> Result<(i64, bool, str), str> {
-    let cd_part = "cd ${_shell_single_quote(workdir)} && "
     let full_cmd = if capture {
-        "${cd_part}( ${cmd} ) 2>&1"
+        "( ${cmd} ) 2>&1"
     } else {
-        "${cd_part}( ${cmd} ) >/dev/null 2>&1"
+        "( ${cmd} ) >/dev/null 2>&1"
     }
-    let p = Os.spawn_proc!("sh", ["-c", full_cmd])?
+    let p = Os.cmd("sh", ["-c", full_cmd]) |> Os.with_cwd(workdir) |> Os.spawn_proc_with!?
     let done_cell = cell_new!(false)
     let to_cell = cell_new!(false)
     if timeout_ms > 0 {
@@ -499,7 +494,7 @@ fn _eval_single_mutant!(root_dir: str, test_cmd: str, timeout_ms: i64, m: mutate
         },
     }
     defer {
-        let _ = Fs.remove_all!(ws)
+        let _ = Fs.remove_tree_force!(ws)
     }
     return match _run_shell_cmd!(ws, test_cmd, timeout_ms, false) {
         Result.Err(_) => mutate.MutantResult {

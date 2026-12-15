@@ -208,7 +208,13 @@ pub fn start!(root_dir: str) -> Option<TsClient> {
         Option.Some(p) => p,
         Option.None => return Option.None,
     }
-    let proc = match Os.spawn_proc!(bin, []) {
+    let clean_root = oil.strip_trailing_slash(root_dir)
+    let proc_spec = if clean_root != "" && Fs.is_dir!(clean_root) {
+        Os.cmd(bin, []) |> Os.with_cwd(clean_root)
+    } else {
+        Os.cmd(bin, [])
+    }
+    let proc = match Os.spawn_proc_with!(proc_spec) {
         Result.Ok(p) => p,
         Result.Err(_) => return Option.None,
     }

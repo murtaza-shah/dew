@@ -747,7 +747,12 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
         Option.Some(spec) => spec,
         Option.None => return Option.None,
     }
-    let proc = match Os.spawn_proc!(cmd, argv) {
+    let proc_spec = if root_dir != "" {
+        Os.cmd(cmd, argv) |> Os.with_cwd(root_dir)
+    } else {
+        Os.cmd(cmd, argv)
+    }
+    let proc = match Os.spawn_proc_with!(proc_spec) {
         Result.Ok(p) => p,
         Result.Err(_) => return Option.None,
     }
