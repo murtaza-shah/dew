@@ -1,24 +1,52 @@
+[tasks]
+check = "taza run build.taza -- verify"
+build = "taza run build.taza -- build --link"
+sync-taza = "taza run build.taza -- sync-taza"
+
 [flows.release]
+rollback = "taza run build.taza -- revert"
 
 [[flows.release.step]]
 name = "check-working-tree"
-cmd = "./sh2-workflows/check-worktree.sh"
+cmd = "taza run build.taza -- check-clean"
 on_fail = "dirty"
 
 [[flows.release.step]]
 name = "get-tag"
-cmd = "./sh2-workflows/get-tag.sh"
+cmd = "taza run build.taza -- next-tag"
 capture = "next_tag"
+
+[[flows.release.step]]
+name = "sync-taza"
+cmd = "taza run build.taza -- sync-taza"
+
+[[flows.release.step]]
+name = "bump-version"
+cmd = "taza run build.taza -- bump \"$next_tag\""
+
+[[flows.release.step]]
+name = "verify"
+cmd = "taza run build.taza -- verify"
+
+[[flows.release.step]]
+name = "preview-diff"
+cmd = "git diff --stat && git diff taza.toml src/main.taza .github/workflows/release.yml"
 
 [[flows.release.step]]
 name = "confirm"
 kind = "gate"
-prompt = "Tag and push $next_tag?"
+prompt = "Commit, tag, and push $next_tag?"
+on_reject = "abort"
 
 [[flows.release.step]]
 name = "tag-and-ship"
-cmd = "git tag -a \"$next_tag\" -m \"$next_tag\" && git push origin \"$next_tag\""
+cmd = "taza run build.taza -- ship \"$next_tag\""
 next = "Done"
+
+[[flows.release.step]]
+name = "abort"
+cmd = "taza run build.taza -- revert"
+next = "Cancelled"
 
 [[flows.release.step]]
 name = "dirty"

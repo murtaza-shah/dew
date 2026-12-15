@@ -723,6 +723,15 @@ fn _spawn_reader!(client: LspClient, bus: async_jobs.BgBus) -> void {
             }
         }
         cell_set!(client.alive, false)
+        let had_pending = Sync.with_mutex!(client.mu, || {
+            let n = len(Map.keys(cell_get!(client.pending)))
+            let empty_p: Map<i64, str> = Map.new()
+            cell_set!(client.pending, empty_p)
+            n > 0
+        })
+        if had_pending {
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP exited unexpectedly: ${client.server_name}"))
+        }
     }
 }
 
