@@ -11,6 +11,8 @@ import std.Fs
 import std.Json
 import std.Map
 import std.Os
+import std.Storage
+import std.Store
 import std.Str
 import std.Sync
 import std.Test
@@ -679,5 +681,119 @@ fn test_ts_sidecar_end_to_end!() -> void {
             },
             Option.None => Test.fail!("expected real dew-ts dif span inside dot()"),
         }
+    }
+}
+
+// ==================== ZERO-CONFIG GRAMMAR PACK INSTALLER (std.Store) ====================
+
+pub fn dew_data_dir!() -> str {
+    let xdg = Str.trim(Os.env!("XDG_DATA_HOME"))
+    if xdg != "" {
+        return oil.strip_trailing_slash(xdg) + "/dew"
+    }
+    return match Os.home_dir!() {
+        Option.Some(h) => oil.strip_trailing_slash(h) + "/.local/share/dew",
+        Option.None => ".dew",
+    }
+}
+
+fn _link_parser_files!(src_dir: str, dst_dir: str) -> Result<i64, str> {
+    if !Fs.is_dir!(src_dir) {
+        return Result.Ok(0)
+    }
+    let _ = Fs.mkdir_all!(dst_dir)?
+    let entries = Fs.read_dir!(src_dir)?
+    var count = 0
+    for ent in entries {
+        if Str.ends_with(ent, ".so") || Str.ends_with(ent, ".dylib") {
+            let src = "${src_dir}/${ent}"
+            let dst = "${dst_dir}/${ent}"
+            let _ = Fs.atomic_symlink!(src, dst)?
+            count += 1
+        }
+    }
+    return Result.Ok(count)
+}
+
+// Fetch a SHA-256-verified Tree-sitter grammar pack (.tree archive) via std.Store + optional cache URL/dir,
+// pin it as a GC root, and symlink its .so/.dylib parsers into ~/.local/share/dew/parsers/ (scanned by dew-ts).
+pub fn install_grammar!(name: str, expected_sha256: str, cache_url: str) -> Result<(str, i64), str> {
+    var store = Store.open_default!()?
+    let cu = Str.trim(cache_url)
+    if cu != "" {
+        if Str.starts_with(cu, "http://") || Str.starts_with(cu, "https://") {
+            store = store |> Store.with_remote(Storage.http(cu))
+        } else {
+            store = store |> Store.with_remote(Storage.local(cu))
+        }
+    }
+    let clean_name = Store.sanitize_name(name)
+    let art = store |> Store.fetch!("dew-grammar-${clean_name}", expected_sha256)?
+    let base_dir = dew_data_dir!()
+    let root_link = "${base_dir}/grammar-packs/${clean_name}"
+    let _ = store |> Store.link_root!(art, root_link)?
+
+    let parsers_dst = "${base_dir}/parsers"
+    var linked = _link_parser_files!(art.path, parsers_dst)?
+    linked += _link_parser_files!("${art.path}/parsers", parsers_dst)?
+    if Fs.is_dir!("${art.path}/queries") {
+        let q_dst = "${base_dir}/queries"
+        let _ = Fs.mkdir_all!(q_dst)?
+        match Fs.read_dir!("${art.path}/queries") {
+            Result.Ok(qs) => {
+                for q in qs {
+                    let _ = Fs.atomic_symlink!("${art.path}/queries/${q}", "${q_dst}/${q}")
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    if linked == 0 {
+        return Result.Err("grammar pack '${clean_name}' contained no .so or .dylib parser files")
+    }
+    return Result.Ok((art.path, linked))
+}
+
+fn test_ts_grammar_pack_install!() -> void {
+    let tmp = match Fs.temp_dir!("dew-grammar-pack-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    defer {
+        let _ = Os.unset_env!("TAZA_STORE")
+        let _ = Os.unset_env!("XDG_DATA_HOME")
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    // 1. Create a mock grammar pack with parsers/rust.so + queries/rust/highlights.scm and push to local cache
+    let pack_src = "${tmp}/pack_src"
+    let _ = Fs.mkdir_all!("${pack_src}/parsers")
+    let _ = Fs.mkdir_all!("${pack_src}/queries/rust")
+    let _ = Fs.write_file!("${pack_src}/parsers/rust.so", "ELF-MOCK-PARSER")
+    let _ = Fs.write_file!("${pack_src}/queries/rust/highlights.scm", "(identifier) @variable\n")
+
+    let cache_dir = "${tmp}/site_cache"
+    let _ = Os.set_env!("TAZA_STORE", "${tmp}/pub_store")
+    let pub_store = match Store.open!("${tmp}/pub_store") {
+        Result.Ok(s) => s |> Store.with_push_remote(Storage.local(cache_dir)),
+        Result.Err(e) => { Test.fail!("pub_store: ${e}"); return },
+    }
+    let art = match pub_store |> Store.import_path!("dew-grammar-rust", pack_src) {
+        Result.Ok(a) => a,
+        Result.Err(e) => { Test.fail!("import_path: ${e}"); return },
+    }
+    let _ = Store.push_artifact!(pub_store, art)
+
+    // 2. Fresh machine store + XDG_DATA_HOME installs verified pack into dew/parsers/rust.so + GC root!
+    let _ = Os.set_env!("TAZA_STORE", "${tmp}/user_store")
+    let _ = Os.set_env!("XDG_DATA_HOME", "${tmp}/xdg")
+    match install_grammar!("rust", art.tree_hash, cache_dir) {
+        Result.Ok(res) => {
+            Test.assert_eq_i64!(res.1, 1, "linked 1 parser .so")
+            Test.assert_true!(Fs.exists!("${tmp}/xdg/dew/parsers/rust.so"), "rust.so symlinked into dew/parsers")
+            Test.assert_true!(Fs.exists!("${tmp}/xdg/dew/grammar-packs/rust"), "GC root symlink created")
+            Test.assert_true!(Fs.exists!("${tmp}/xdg/dew/queries/rust"), "queries symlinked")
+        },
+        Result.Err(e) => Test.fail!("install_grammar failed: ${e}"),
     }
 }

@@ -41,7 +41,7 @@ import tape_store
 import taza_db
 import ts_client
 
-const DEW_VERSION = "0.0.22"
+const DEW_VERSION = "0.0.23"
 
 fn _normalize_dir!(raw: str) -> str {
     let abs = if raw == "." || raw == "./" || raw == "" {
@@ -2163,8 +2163,52 @@ fn _run_dew_mutate_cli!(args: [str]) -> Result<i64, str> {
     return Result.Ok(0)
 }
 
+fn _run_dew_ts_cli!(raw_args: [str]) -> Result<i64, str> {
+    if len(raw_args) < 3 || raw_args[2] == "-h" || raw_args[2] == "--help" || raw_args[2] == "help" {
+        Io.println!("usage: dew ts <status | install <name> <sha256> [--url <cache_url>]>")
+        Io.println!("")
+        Io.println!("Install SHA-256-verified Tree-sitter grammar .tree bundles via std.Store (TAZA_CACHE_URL / --url).")
+        return Result.Ok(0)
+    }
+    let sub = raw_args[2]
+    if sub == "status" {
+        let cwd = oil.strip_trailing_slash(Os.cwd!())
+        let ts_opt = ts_client.start!(cwd)
+        defer ts_client.shutdown!(ts_opt)
+        Io.println!(ts_client.status_summary!(ts_opt, cwd))
+        return Result.Ok(0)
+    }
+    if sub == "install" {
+        if len(raw_args) < 5 {
+            return Result.Err("usage: dew ts install <name> <sha256> [--url <cache_url>]")
+        }
+        let name = raw_args[3]
+        let sha = raw_args[4]
+        var url = ""
+        var i = 5
+        while i < len(raw_args) {
+            if raw_args[i] == "--url" && i + 1 < len(raw_args) {
+                url = raw_args[i + 1]
+                i += 2
+            } else if Str.starts_with(raw_args[i], "--url=") {
+                url = Str.substr(raw_args[i], 6, len(raw_args[i]) - 6)
+                i += 1
+            } else {
+                return Result.Err("unknown flag '${raw_args[i]}'")
+            }
+        }
+        let (store_path, count) = ts_client.install_grammar!(name, sha, url)?
+        Io.println!("installed grammar pack '${name}' (${count} parser(s)) -> ${store_path}")
+        return Result.Ok(0)
+    }
+    return Result.Err("unknown `dew ts` subcommand '${sub}' (expected status or install)")
+}
+
 fn run!() -> Result<i64, str> {
     let raw_args = Os.args!()
+    if len(raw_args) >= 2 && raw_args[1] == "ts" && !Fs.is_file!("ts") {
+        return _run_dew_ts_cli!(raw_args)
+    }
     if len(raw_args) >= 2 && raw_args[1] == "check" && !Fs.is_file!("check") {
         return _run_dew_check_cli!(raw_args)
     }
