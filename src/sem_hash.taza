@@ -1,0 +1,374 @@
+import ast_db
+import core.ast_diff
+import core.ast_graph
+import core.oil
+import core.rules_parse
+import slice
+import std.Array
+import std.Conv
+import std.Crypto
+import std.Fs
+import std.Map
+import std.Set
+import std.Str
+import std.Test
+import ts_client
+
+pub struct SemHashResult {
+    hash: str,
+    decl_count: i64,
+    raw_file_count: i64,
+}
+
+fn _cmp_str(a: str, b: str) -> i64 {
+    let na = len(a)
+    let nb = len(b)
+    let lim = if na < nb { na } else { nb }
+    var i = 0
+    while i < lim {
+        let ba = Str.byte_at(a, i)
+        let bb = Str.byte_at(b, i)
+        if ba < bb { return -1 }
+        if ba > bb { return 1 }
+        i += 1
+    }
+    return if na < nb { -1 } else if na > nb { 1 } else { 0 }
+}
+
+// Pure canonical semantic hash over AST declarations + fallback raw file hashes.
+// Completely insensitive to whitespace, comments, and line numbers!
+pub fn compute_semantic_hash(snaps: [ast_diff.DeclSnap], raw_files: [(str, str)]) -> str {
+    var lines: [str] = []
+    for s in snaps {
+        lines = push(lines, "decl:${s.path}|${s.kind}|${s.name}|${s.sig_hash}|${s.body_hash}")
+    }
+    let sorted_decls = Array.sort_str(lines)
+    let sorted_raw = Array.sort_by(raw_files, |a, b| _cmp_str(a.0, b.0))
+
+    var parts: [str] = ["dew-semhash-v1"]
+    for dl in sorted_decls {
+        parts = push(parts, dl)
+    }
+    for rf in sorted_raw {
+        parts = push(parts, "raw:${rf.0}=${rf.1}")
+    }
+    return Crypto.sha256(Str.join(parts, "\n"))
+}
+
+fn _skip_dir(name: str) -> bool {
+    return name == ".git" || name == ".dew" || name == ".taza" || name == ".sh2" || name == "node_modules" || name == "target" || name == ".venv" || name == "venv" || name == "__pycache__" || name == "dist"
+}
+
+fn _walk_files_rec!(root_dir: str, rel_dir: str, acc: [str], limit: i64) -> [str] {
+    if len(acc) >= limit {
+        return acc
+    }
+    let dir_path = if rel_dir == "" { root_dir } else { "${root_dir}/${rel_dir}" }
+    let entries = match Fs.read_dir!(dir_path) {
+        Result.Ok(es) => Array.sort_str(es),
+        Result.Err(_) => return acc,
+    }
+    var out = acc
+    for name in entries {
+        if len(out) >= limit {
+            break
+        }
+        let rel = if rel_dir == "" { name } else { "${rel_dir}/${name}" }
+        let full = "${root_dir}/${rel}"
+        if Fs.is_dir!(full) {
+            if !_skip_dir(name) {
+                out = _walk_files_rec!(root_dir, rel, out, limit)
+            }
+        } else if Fs.is_file!(full) {
+            out = push(out, rel)
+        }
+    }
+    return out
+}
+
+fn _normalize_rel(raw: str, root_dir: str) -> str {
+    var s = Str.trim(raw)
+    let clean_root = oil.strip_trailing_slash(root_dir)
+    if clean_root != "" && Str.starts_with(s, clean_root + "/") {
+        s = Str.substr(s, len(clean_root) + 1, len(s) - len(clean_root) - 1)
+    }
+    while Str.starts_with(s, "./") {
+        s = Str.substr(s, 2, len(s) - 2)
+    }
+    while Str.ends_with(s, "/") && len(s) > 1 {
+        s = Str.substr(s, 0, len(s) - 1)
+    }
+    return s
+}
+
+fn _expand_patterns!(root_dir: str, patterns: [str]) -> [str] {
+    var all_cached = false
+    var all_files: [str] = []
+    var seen: Set<str> = Set.new()
+    var out: [str] = []
+
+    for raw_pat in patterns {
+        let pat = _normalize_rel(raw_pat, root_dir)
+        if pat == "" {
+            continue
+        }
+        let has_glob = Str.contains(pat, "*") || Str.contains(pat, "?")
+        if !has_glob {
+            let full = "${root_dir}/${pat}"
+            if Fs.is_file!(full) {
+                if !Set.has(seen, pat) {
+                    seen = Set.add(seen, pat)
+                    out = push(out, pat)
+                }
+                continue
+            }
+            if Fs.is_dir!(full) {
+                let sub = _walk_files_rec!(root_dir, pat, [], 8000)
+                for f in sub {
+                    if !Set.has(seen, f) {
+                        seen = Set.add(seen, f)
+                        out = push(out, f)
+                    }
+                }
+                continue
+            }
+        }
+        if !all_cached {
+            all_files = _walk_files_rec!(root_dir, "", [], 12000)
+            all_cached = true
+        }
+        for rel in all_files {
+            if !Set.has(seen, rel) && rules_parse.glob_match(pat, rel) {
+                seen = Set.add(seen, rel)
+                out = push(out, rel)
+            }
+        }
+    }
+    return Array.sort_str(out)
+}
+
+fn _parse_file_snaps!(root_dir: str, rel: str, ts_opt: Option<ts_client.TsClient>) -> (bool, [ast_diff.DeclSnap]) {
+    let full = "${root_dir}/${rel}"
+    let txt = match Fs.read_file!(full) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return (false, []),
+    }
+    if Str.ends_with(rel, ".taza") {
+        let snaps = ast_diff.parse_taza_decl_snaps(rel, txt)
+        if len(snaps) > 0 {
+            return (true, snaps)
+        }
+        return (false, [])
+    }
+    let lang = ts_client.detect_ts_language(rel)
+    if lang == "" || lang == "taza" {
+        return (false, [])
+    }
+    match ts_opt {
+        Option.Some(tc) => {
+            if !ts_client.has_parser!(tc, lang) {
+                return (false, [])
+            }
+            let nodes = ts_client.parse_ast_in_memory!(tc, rel, txt)
+            let snaps = ast_diff.nodes_to_decl_snaps(rel, nodes)
+            if len(snaps) > 0 {
+                return (true, snaps)
+            }
+            return (false, [])
+        },
+        Option.None => return (false, []),
+    }
+}
+
+// Compute semantic AST hash over a set of file paths / glob patterns (ignoring comments & formatting!).
+pub fn hash_paths!(root_dir_in: str, patterns: [str]) -> Result<SemHashResult, str> {
+    let root_dir = oil.strip_trailing_slash(root_dir_in)
+    let matched = _expand_patterns!(root_dir, patterns)
+    var need_ts = false
+    for rel in matched {
+        if !Str.ends_with(rel, ".taza") && ts_client.detect_ts_language(rel) != "" {
+            need_ts = true
+            break
+        }
+    }
+    let ts_opt = if need_ts { ts_client.start!(root_dir) } else { Option.None }
+    defer ts_client.shutdown!(ts_opt)
+
+    var all_snaps: [ast_diff.DeclSnap] = []
+    var raw_files: [(str, str)] = []
+    for rel in matched {
+        let (parsed, snaps) = _parse_file_snaps!(root_dir, rel, ts_opt)
+        if parsed {
+            all_snaps = all_snaps + snaps
+        } else {
+            let h = Fs.hash_file!("${root_dir}/${rel}")?
+            raw_files = push(raw_files, (rel, h))
+        }
+    }
+    let h = compute_semantic_hash(all_snaps, raw_files)
+    return Result.Ok(SemHashResult {
+        hash: h,
+        decl_count: len(all_snaps),
+        raw_file_count: len(raw_files),
+    })
+}
+
+fn _parse_symbol_spec(raw: str) -> (str, str) {
+    let s = Str.trim(raw)
+    let sep = Str.find(s, "::")
+    if sep > 0 {
+        let f = Str.trim(Str.substr(s, 0, sep))
+        let sym = Str.trim(Str.substr(s, sep + 2, len(s) - sep - 2))
+        return (f, sym)
+    }
+    return ("", s)
+}
+
+// Compute surgical semantic AST hash over specific symbols and their transitive call-graph callees!
+// Each symbol spec may be "symbol_name" or "rel/path.py::symbol_name".
+pub fn hash_symbols!(root_dir_in: str, symbol_specs: [str], depth_in: i64) -> Result<SemHashResult, str> {
+    let root_dir = oil.strip_trailing_slash(root_dir_in)
+    let depth = if depth_in <= 0 { 6 } else { depth_in }
+
+    let ts_opt = ts_client.start!(root_dir)
+    defer ts_client.shutdown!(ts_opt)
+    match ts_opt {
+        Option.Some(tc) => {
+            let _ = ts_client.index_workspace_sync!(tc, true)
+        },
+        Option.None => {},
+    }
+
+    let all_edges = ast_db.load_all_call_edges!(root_dir)
+    var wanted_keys: Set<str> = Set.new()
+    var wanted_syms: Set<str> = Set.new()
+    var candidate_files: Set<str> = Set.new()
+
+    for raw_spec in symbol_specs {
+        let (file_hint_raw, sym) = _parse_symbol_spec(raw_spec)
+        if sym == "" {
+            continue
+        }
+        let file_hint = _normalize_rel(file_hint_raw, root_dir)
+        if file_hint != "" {
+            candidate_files = Set.add(candidate_files, file_hint)
+            wanted_keys = Set.add(wanted_keys, "${file_hint}::${sym}")
+        } else {
+            wanted_syms = Set.add(wanted_syms, sym)
+        }
+        // Expand transitive callees via call graph BFS
+        let ordered = ast_diff.compute_slice_tree(all_edges, sym, depth)
+        for triple in ordered {
+            let reached = triple.0
+            if reached != sym {
+                wanted_syms = Set.add(wanted_syms, reached)
+            }
+            let decls = ast_db.find_symbol_decl_spans!(root_dir, "", reached)
+            for d in decls {
+                if d.path != "" {
+                    candidate_files = Set.add(candidate_files, d.path)
+                }
+            }
+        }
+    }
+
+    // Also inspect any .taza files in the project if a bare symbol wasn't found in .dew/index.db
+    if len(candidate_files) == 0 {
+        for f in _walk_files_rec!(root_dir, "", [], 4000) {
+            if Str.ends_with(f, ".taza") || ts_client.detect_ts_language(f) != "" {
+                candidate_files = Set.add(candidate_files, f)
+            }
+        }
+    }
+
+    var file_list: [str] = []
+    for cf in candidate_files {
+        file_list = push(file_list, cf)
+    }
+    file_list = Array.sort_str(file_list)
+
+    var kept_snaps: [ast_diff.DeclSnap] = []
+    for rel in file_list {
+        let (parsed, snaps) = _parse_file_snaps!(root_dir, rel, ts_opt)
+        if !parsed {
+            continue
+        }
+        for s in snaps {
+            let exact = "${s.path}::${s.name}"
+            if Set.has(wanted_keys, exact) || Set.has(wanted_syms, s.name) {
+                kept_snaps = push(kept_snaps, s)
+            }
+        }
+    }
+
+    if len(kept_snaps) == 0 {
+        return Result.Err("dew hash --symbols: no matching declarations found")
+    }
+    let h = compute_semantic_hash(kept_snaps, [])
+    return Result.Ok(SemHashResult {
+        hash: h,
+        decl_count: len(kept_snaps),
+        raw_file_count: 0,
+    })
+}
+
+fn test_semantic_hash_file_and_symbol_slice!() -> void {
+    let tmp = match Fs.temp_dir!("dew-semhash-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    defer {
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    // 1. Taza file: formatting & comment changes produce the EXACT same semantic hash!
+    let tz_path = "${tmp}/calc.taza"
+    let v1 = "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\npub fn unrelated() -> i64 {\n    return 1\n}\n"
+    let v2 = "// completely new doc comment!\npub fn add(a: i64,   b: i64) -> i64 {\n    // inline comment\n    return a +   b\n}\npub fn unrelated() -> i64 {\n    return   1\n}\n"
+    let v3 = "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\npub fn unrelated() -> i64 {\n    return 999\n}\n"
+    let v4 = "pub fn add(a: i64, b: i64) -> i64 {\n    return a * b\n}\npub fn unrelated() -> i64 {\n    return 999\n}\n"
+
+    let _ = Fs.write_file!(tz_path, v1)
+    let h1 = match hash_paths!(tmp, ["calc.taza"]) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("h1: ${e}"); return } }
+    let s1 = match hash_symbols!(tmp, ["calc.taza::add"], 4) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("s1: ${e}"); return } }
+
+    let _ = Fs.write_file!(tz_path, v2)
+    let h2 = match hash_paths!(tmp, ["calc.taza"]) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("h2: ${e}"); return } }
+    Test.assert_eq_str!(h1, h2, "formatting + comments do not change semantic file hash")
+
+    let _ = Fs.write_file!(tz_path, v3)
+    let h3 = match hash_paths!(tmp, ["calc.taza"]) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("h3: ${e}"); return } }
+    let s3 = match hash_symbols!(tmp, ["calc.taza::add"], 4) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("s3: ${e}"); return } }
+    Test.assert_true!(h3 != h1, "changing unrelated() changes whole-file semantic hash")
+    Test.assert_eq_str!(s1, s3, "changing unrelated() keeps symbol hash of calc.taza::add IDENTICAL")
+
+    let _ = Fs.write_file!(tz_path, v4)
+    let s4 = match hash_symbols!(tmp, ["calc.taza::add"], 4) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("s4: ${e}"); return } }
+    Test.assert_true!(s4 != s1, "changing add() body invalidates symbol hash")
+
+    // 2. Polyglot C test with transitive call-graph slice via dew-ts (when available!)
+    match ts_client.start!(tmp) {
+        Option.Some(tc) => {
+            let has_c = ts_client.has_parser!(tc, "c")
+            ts_client.shutdown!(Option.Some(tc))
+            if has_c {
+                let c_path = "${tmp}/pricing.c"
+                let c1 = "int helper(int x) { return x + 1; }\nint calc(int x) { return helper(x) * 2; }\nint other(void) { return 5; }\n"
+                let c2 = "// comment!\nint helper(int x) { return x + 1; }\nint calc(int x) { return helper(x) * 2; }\nint other(void) { return 999; }\n"
+                let c3 = "int helper(int x) { return x + 10; }\nint calc(int x) { return helper(x) * 2; }\nint other(void) { return 999; }\n"
+
+                let _ = Fs.write_file!(c_path, c1)
+                let cs1 = match hash_symbols!(tmp, ["pricing.c::calc"], 4) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("cs1: ${e}"); return } }
+
+                let _ = Fs.write_file!(c_path, c2)
+                let cs2 = match hash_symbols!(tmp, ["pricing.c::calc"], 4) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("cs2: ${e}"); return } }
+                Test.assert_eq_str!(cs1, cs2, "C symbol slice ignores comment + unrelated other() change")
+
+                let _ = Fs.write_file!(c_path, c3)
+                let cs3 = match hash_symbols!(tmp, ["pricing.c::calc"], 4) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("cs3: ${e}"); return } }
+                Test.assert_true!(cs3 != cs1, "C symbol slice invalidates when transitive callee helper() changes")
+            }
+        },
+        Option.None => {},
+    }
+}

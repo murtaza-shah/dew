@@ -24,6 +24,7 @@ import pbt_runner
 import pbt_store
 import query
 import rules
+import sem_hash
 import session_store
 import slice
 import std.Array
@@ -41,7 +42,7 @@ import tape_store
 import taza_db
 import ts_client
 
-const DEW_VERSION = "0.0.23"
+const DEW_VERSION = "0.0.24"
 
 fn _normalize_dir!(raw: str) -> str {
     let abs = if raw == "." || raw == "./" || raw == "" {
@@ -2163,6 +2164,72 @@ fn _run_dew_mutate_cli!(args: [str]) -> Result<i64, str> {
     return Result.Ok(0)
 }
 
+fn _run_dew_hash_cli!(raw_args: [str]) -> Result<i64, str> {
+    if len(raw_args) < 3 || raw_args[2] == "-h" || raw_args[2] == "--help" || raw_args[2] == "help" {
+        Io.println!("usage: dew hash [--root <dir>] [--depth N] [--verbose] [--symbols <sym1,sym2>] [paths_or_globs...]")
+        Io.println!("")
+        Io.println!("Compute a formatting- and comment-insensitive semantic AST SHA-256 hash.")
+        Io.println!("With --symbols \"file::fn,...\", hashes only those symbols and their transitive callees.")
+        return Result.Ok(0)
+    }
+    var root_dir = oil.strip_trailing_slash(Os.cwd!())
+    var symbols: [str] = []
+    var patterns: [str] = []
+    var depth = 6
+    var verbose = false
+    var i = 2
+    while i < len(raw_args) {
+        let a = raw_args[i]
+        if a == "--root" && i + 1 < len(raw_args) {
+            root_dir = oil.strip_trailing_slash(raw_args[i + 1])
+            i += 2
+        } else if a == "--depth" && i + 1 < len(raw_args) {
+            match Conv.parse_i64(raw_args[i + 1]) {
+                Result.Ok(n) if n > 0 => { depth = n },
+                _ => {},
+            }
+            i += 2
+        } else if (a == "--symbols" || a == "-s") && i + 1 < len(raw_args) {
+            for seg in Str.split(raw_args[i + 1], ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    symbols = push(symbols, t)
+                }
+            }
+            i += 2
+        } else if Str.starts_with(a, "--symbols=") {
+            for seg in Str.split(Str.substr(a, 10, len(a) - 10), ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    symbols = push(symbols, t)
+                }
+            }
+            i += 1
+        } else if a == "--verbose" || a == "-v" {
+            verbose = true
+            i += 1
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("unknown `dew hash` flag '${a}'")
+        } else {
+            patterns = push(patterns, a)
+            i += 1
+        }
+    }
+    let res = if len(symbols) > 0 {
+        sem_hash.hash_symbols!(root_dir, symbols, depth)?
+    } else if len(patterns) > 0 {
+        sem_hash.hash_paths!(root_dir, patterns)?
+    } else {
+        return Result.Err("dew hash requires file/glob paths or --symbols")
+    }
+    if verbose {
+        Io.println!("${res.hash}  decls=${res.decl_count} raw=${res.raw_file_count}")
+    } else {
+        Io.println!(res.hash)
+    }
+    return Result.Ok(0)
+}
+
 fn _run_dew_ts_cli!(raw_args: [str]) -> Result<i64, str> {
     if len(raw_args) < 3 || raw_args[2] == "-h" || raw_args[2] == "--help" || raw_args[2] == "help" {
         Io.println!("usage: dew ts <status | install <name> <sha256> [--url <cache_url>]>")
@@ -2206,6 +2273,9 @@ fn _run_dew_ts_cli!(raw_args: [str]) -> Result<i64, str> {
 
 fn run!() -> Result<i64, str> {
     let raw_args = Os.args!()
+    if len(raw_args) >= 2 && raw_args[1] == "hash" && !Fs.is_file!("hash") {
+        return _run_dew_hash_cli!(raw_args)
+    }
     if len(raw_args) >= 2 && raw_args[1] == "ts" && !Fs.is_file!("ts") {
         return _run_dew_ts_cli!(raw_args)
     }
