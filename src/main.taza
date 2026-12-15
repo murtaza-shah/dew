@@ -42,7 +42,7 @@ import tape_store
 import taza_db
 import ts_client
 
-const DEW_VERSION = "0.0.24"
+const DEW_VERSION = "0.0.25"
 
 fn _normalize_dir!(raw: str) -> str {
     let abs = if raw == "." || raw == "./" || raw == "" {
