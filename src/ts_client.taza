@@ -377,7 +377,14 @@ pub fn parse_and_index!(client: TsClient, file_path: str, text: str, want_highli
     }
     let nodes = _decode_ast(doc)
     let var_evs = _decode_var_events(doc)
-    let rel = ast_db.rel_to_root(file_path, client.root_dir)
+    var abs_fp = Str.trim(file_path)
+    while Str.starts_with(abs_fp, "./") {
+        abs_fp = Str.substr(abs_fp, 2, len(abs_fp) - 2)
+    }
+    if abs_fp != "" && !Str.starts_with(abs_fp, "/") {
+        abs_fp = "${oil.strip_trailing_slash(Os.cwd!())}/${abs_fp}"
+    }
+    let rel = ast_db.rel_to_root(abs_fp, client.root_dir)
     let has_err = Json.bool_or(doc, "has_error", false)
     let _ = ast_db.upsert_file_ast_with_vars!(client.root_dir, rel, lang, 0, len(text), has_err, nodes, var_evs)
     let hl = if want_highlights {
@@ -396,9 +403,7 @@ pub fn spawn_parse_buffer!(client: TsClient, file_path: str, text: str, bus: asy
     }
     let _t = spawn || {
         let (hl, _) = parse_and_index!(client, file_path, text, true)
-        if len(hl) > 0 {
-            async_jobs.bus_push!(bus, async_jobs.BgEvent.TsHighlights((file_path, hl)))
-        }
+        async_jobs.bus_push!(bus, async_jobs.BgEvent.TsHighlights((file_path, hl)))
     }
 }
 

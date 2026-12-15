@@ -1,6 +1,7 @@
 import async_jobs
 import core.types
 import std.Conv
+import std.Crypto
 import std.Fs
 import std.Json
 import std.Map
@@ -17,6 +18,8 @@ pub struct LspClient {
     next_id: Cell<i64>,
     pending: Cell<Map<i64, str>>,
     versions: Cell<Map<str, i64>>,
+    pending_opens: Cell<[str]>,
+    ready: Cell<bool>,
     alive: Cell<bool>,
 }
 
@@ -37,10 +40,17 @@ pub fn manager_new!() -> LspManager {
 }
 
 pub fn abs_path!(path: str) -> str {
-    if path == "" || Str.starts_with(path, "/") {
-        return path
+    var clean = Str.trim(path)
+    while Str.starts_with(clean, "./") {
+        clean = Str.substr(clean, 2, len(clean) - 2)
     }
-    return "${Os.cwd!()}/${path}"
+    if clean == "" || clean == "." {
+        return Os.cwd!()
+    }
+    if Str.starts_with(clean, "/") {
+        return clean
+    }
+    return "${Os.cwd!()}/${clean}"
 }
 
 pub fn path_to_uri(abs: str) -> str {
@@ -183,7 +193,25 @@ pub fn find_lsp_bin!(bin_name: str) -> Option<str> {
     return Option.None
 }
 
-fn _resolve_server_cmd!(lang_id: str) -> Option<(str, [str], str)> {
+pub fn jdtls_workspace_dir!(root_dir: str) -> str {
+    let abs_root = abs_path!(root_dir)
+    let h = Crypto.sha256(abs_root)
+    let key = if len(h) >= 16 { Str.substr(h, 0, 16) } else { h }
+    let xdg = Str.trim(Os.env!("XDG_CACHE_HOME"))
+    let base = if xdg != "" {
+        xdg
+    } else {
+        match Os.home_dir!() {
+            Option.Some(home) => "${home}/.cache",
+            Option.None => "/tmp",
+        }
+    }
+    let dir = "${base}/dew/jdtls/${key}"
+    let _ = Fs.mkdir_all!(dir)
+    return dir
+}
+
+fn _resolve_server_cmd!(lang_id: str, root_dir: str) -> Option<(str, [str], str)> {
     // Optional user override: DEW_LSP_CMD="cmd arg1 arg2"
     let override_cmd = Str.trim(Os.env!("DEW_LSP_CMD"))
     if override_cmd != "" {
@@ -292,7 +320,10 @@ fn _resolve_server_cmd!(lang_id: str) -> Option<(str, [str], str)> {
     }
     if lang_id == "java" {
         match find_lsp_bin!("jdtls") {
-            Option.Some(p) => return Option.Some((p, [], "jdtls")),
+            Option.Some(p) => {
+                let ws_dir = jdtls_workspace_dir!(root_dir)
+                return Option.Some((p, ["-data", ws_dir], "jdtls"))
+            },
             Option.None => {},
         }
         return Option.None
@@ -345,6 +376,19 @@ fn _send_raw!(client: LspClient, json_body: str) -> void {
 
 fn _send_notification!(client: LspClient, method: str, params_json: str) -> void {
     let body = Json.object([Json.entry("jsonrpc", Json.encode_str("2.0")), Json.entry("method", Json.encode_str(method)), Json.entry("params", params_json)])
+    _send_raw!(client, body)
+}
+
+fn _encode_rpc_id(id_val: Json.Value) -> str {
+    return if Json.kind(id_val) == "string" {
+        Json.encode_str(Json.as_str(id_val))
+    } else {
+        Json.encode_i64(Json.as_i64(id_val))
+    }
+}
+
+fn _send_response!(client: LspClient, id_val: Json.Value, result_json: str) -> void {
+    let body = Json.object([Json.entry("jsonrpc", Json.encode_str("2.0")), Json.entry("id", _encode_rpc_id(id_val)), Json.entry("result", result_json)])
     _send_raw!(client, body)
 }
 
@@ -504,7 +548,27 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
         Result.Ok(v) => v,
         Result.Err(_) => return,
     }
-    // Notification from server (e.g. textDocument/publishDiagnostics)
+    // Server-to-client request (both id and method: e.g. client/registerCapability, workspace/configuration, window/workDoneProgress/create)
+    if Json.has(doc, "method") && Json.has(doc, "id") {
+        let method = Json.str_or(doc, "method", "")
+        let req_id = Json.get(doc, "id")
+        if method == "workspace/configuration" {
+            let items = if Json.has(doc, "params") {
+                Json.array_items(Json.path(doc, "params.items"))
+            } else {
+                []
+            }
+            var res_items: [str] = []
+            for _it in items {
+                res_items = push(res_items, "{}")
+            }
+            _send_response!(client, req_id, Json.array(res_items))
+        } else {
+            _send_response!(client, req_id, Json.null())
+        }
+        return
+    }
+    // Notification from server (e.g. textDocument/publishDiagnostics, language/status)
     if Json.has(doc, "method") && !Json.has(doc, "id") {
         let method = Json.str_or(doc, "method", "")
         if method == "textDocument/publishDiagnostics" {
@@ -526,6 +590,38 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
                 })
             }
             async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDiagnostics((fpath, out)))
+        } else if method == "language/status" {
+            let msg = Json.path_str_or(doc, "params.message", "")
+            let typ = Json.path_str_or(doc, "params.type", "")
+            if msg != "" {
+                let lbl = if typ != "" && typ != msg { "${typ}: ${msg}" } else { msg }
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("${client.server_name}: ${lbl}"))
+            }
+        }
+        return
+    }
+    // Error response to one of our requests
+    if Json.has(doc, "id") && Json.has(doc, "error") {
+        let id = Json.i64_or(doc, "id", -1)
+        let tag_opt = Sync.with_mutex!(client.mu, || {
+            let p = cell_get!(client.pending)
+            let found = Map.get(p, id)
+            cell_set!(client.pending, Map.remove(p, id))
+            found
+        })
+        let tag = match tag_opt {
+            Option.Some(t) => t,
+            Option.None => return,
+        }
+        let err_msg = Json.path_str_or(doc, "error.message", "request failed")
+        if Str.starts_with(tag, "def:") {
+            let sym = Str.substr(tag, 4, len(tag) - 4)
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinitionMiss((sym, "${client.server_name}: ${err_msg}")))
+        } else if Str.starts_with(tag, "refs:") {
+            let sym = Str.substr(tag, 5, len(tag) - 5)
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspReferencesMiss((sym, "${client.server_name}: ${err_msg}")))
+        } else {
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("${client.server_name}: ${err_msg}"))
         }
         return
     }
@@ -545,20 +641,32 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
         let res = Json.get(doc, "result")
         if tag == "init" {
             _send_notification!(client, "initialized", "{}")
+            let queued = Sync.with_mutex!(client.mu, || {
+                cell_set!(client.ready, true)
+                let q = cell_get!(client.pending_opens)
+                let empty_q: [str] = []
+                cell_set!(client.pending_opens, empty_q)
+                q
+            })
+            for open_params in queued {
+                _send_notification!(client, "textDocument/didOpen", open_params)
+            }
             async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP ready: ${client.server_name}"))
             return
         }
         if Json.is_null(res) {
             if tag == "hover" {
                 async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no hover info"))
-            } else if tag == "def" {
-                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: definition not found"))
+            } else if Str.starts_with(tag, "def:") {
+                let sym = Str.substr(tag, 4, len(tag) - 4)
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinitionMiss((sym, "LSP: definition not found")))
             } else if tag == "comp" {
                 async_jobs.bus_push!(bus, async_jobs.BgEvent.LspCompletions([]))
             } else if Str.starts_with(tag, "rename:") {
                 async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: rename returned no edits"))
             } else if Str.starts_with(tag, "refs:") {
-                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no references found"))
+                let sym = Str.substr(tag, 5, len(tag) - 5)
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspReferencesMiss((sym, "LSP: no references found")))
             }
             return
         }
@@ -589,7 +697,8 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
             }
             return
         }
-        if tag == "def" {
+        if Str.starts_with(tag, "def:") {
+            let sym = Str.substr(tag, 4, len(tag) - 4)
             let k = Json.kind(res)
             let loc_opt = if k == "object" {
                 _parse_location(res)
@@ -605,7 +714,7 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
             }
             match loc_opt {
                 Option.Some(loc) => async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinition(loc)),
-                Option.None => async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: definition not found")),
+                Option.None => async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinitionMiss((sym, "LSP: definition not found"))),
             }
             return
         }
@@ -668,7 +777,7 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
             if len(items) > 0 {
                 async_jobs.bus_push!(bus, async_jobs.BgEvent.LspReferences((sym, items)))
             } else {
-                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no references for '${sym}'"))
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspReferencesMiss((sym, "LSP: no references for '${sym}'")))
             }
             return
         }
@@ -752,7 +861,7 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
         cell_set!(mgr.tried, Map.set(cell_get!(mgr.tried), lang_id, true))
         0
     })
-    let (cmd, argv, sname) = match _resolve_server_cmd!(lang_id) {
+    let (cmd, argv, sname) = match _resolve_server_cmd!(lang_id, root_dir) {
         Option.Some(spec) => spec,
         Option.None => return Option.None,
     }
@@ -767,6 +876,7 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
     }
     let empty_p: Map<i64, str> = Map.new()
     let empty_v: Map<str, i64> = Map.new()
+    let empty_o: [str] = []
     let client = LspClient {
         lang_id: lang_id,
         server_name: sname,
@@ -775,6 +885,8 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
         next_id: cell_new!(1),
         pending: cell_new!(empty_p),
         versions: cell_new!(empty_v),
+        pending_opens: cell_new!(empty_o),
+        ready: cell_new!(false),
         alive: cell_new!(true),
     }
     let _ = Sync.with_mutex!(mgr.mu, || {
@@ -782,8 +894,25 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
         0
     })
     _spawn_reader!(client, bus)
-    let root_uri = path_to_uri(abs_path!(root_dir))
-    let init_params = Json.object([Json.entry("processId", Json.null()), Json.entry("rootUri", Json.encode_str(root_uri)), Json.entry("capabilities", "{}")])
+    let abs_root = abs_path!(root_dir)
+    let root_uri = path_to_uri(abs_root)
+    let ws_folders = Json.array([Json.object([Json.entry("uri", Json.encode_str(root_uri)), Json.entry("name", Json.encode_str("workspace"))])])
+    let caps = Json.object([
+        Json.entry("workspace", Json.object([Json.entry("workspaceFolders", Json.encode_bool(true)), Json.entry("configuration", Json.encode_bool(true))])),
+        Json.entry("textDocument", Json.object([
+            Json.entry("synchronization", Json.object([Json.entry("didSave", Json.encode_bool(true))])),
+            Json.entry("definition", Json.object([Json.entry("linkSupport", Json.encode_bool(true))])),
+            Json.entry("references", Json.object([])),
+            Json.entry("hover", Json.object([])),
+            Json.entry("completion", Json.object([])),
+        ])),
+    ])
+    let init_params = Json.object([
+        Json.entry("processId", Json.null()),
+        Json.entry("rootUri", Json.encode_str(root_uri)),
+        Json.entry("workspaceFolders", ws_folders),
+        Json.entry("capabilities", caps),
+    ])
     let _ = _send_request!(client, "init", "initialize", init_params)
     return Option.Some(client)
 }
@@ -794,17 +923,26 @@ pub fn ensure_open!(mgr: LspManager, file_path: str, text: str, root_dir: str, b
         Option.Some(c) => c,
         Option.None => return,
     }
-    let uri = path_to_uri(abs_path!(file_path))
-    let already = Sync.with_mutex!(client.mu, || Map.has(cell_get!(client.versions), uri))
-    if already {
+    if !cell_get!(client.alive) {
         return
     }
-    let _ = Sync.with_mutex!(client.mu, || {
-        cell_set!(client.versions, Map.set(cell_get!(client.versions), uri, 1))
-        0
-    })
+    let uri = path_to_uri(abs_path!(file_path))
     let td = Json.object([Json.entry("uri", Json.encode_str(uri)), Json.entry("languageId", Json.encode_str(lang_id)), Json.entry("version", Json.encode_i64(1)), Json.entry("text", Json.encode_str(text))])
-    _send_notification!(client, "textDocument/didOpen", Json.object([Json.entry("textDocument", td)]))
+    let open_params = Json.object([Json.entry("textDocument", td)])
+    let should_send_now = Sync.with_mutex!(client.mu, || {
+        if Map.has(cell_get!(client.versions), uri) {
+            return false
+        }
+        cell_set!(client.versions, Map.set(cell_get!(client.versions), uri, 1))
+        if !cell_get!(client.ready) {
+            cell_set!(client.pending_opens, push(cell_get!(client.pending_opens), open_params))
+            return false
+        }
+        true
+    })
+    if should_send_now {
+        _send_notification!(client, "textDocument/didOpen", open_params)
+    }
 }
 
 pub fn did_change!(mgr: LspManager, file_path: str, text: str) -> void {
@@ -815,6 +953,9 @@ pub fn did_change!(mgr: LspManager, file_path: str, text: str) -> void {
     let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
         Option.Some(c) => c,
         Option.None => return,
+    }
+    if !cell_get!(client.alive) || !cell_get!(client.ready) {
+        return
     }
     let uri = path_to_uri(abs_path!(file_path))
     let ver = Sync.with_mutex!(client.mu, || {
@@ -838,6 +979,9 @@ pub fn did_save!(mgr: LspManager, file_path: str, text: str) -> void {
         Option.Some(c) => c,
         Option.None => return,
     }
+    if !cell_get!(client.alive) || !cell_get!(client.ready) {
+        return
+    }
     let uri = path_to_uri(abs_path!(file_path))
     let params = Json.object([Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(uri))])), Json.entry("text", Json.encode_str(text))])
     _send_notification!(client, "textDocument/didSave", params)
@@ -857,8 +1001,46 @@ pub fn did_close!(mgr: LspManager, file_path: str) -> void {
         cell_set!(client.versions, Map.remove(cell_get!(client.versions), uri))
         0
     })
+    if !cell_get!(client.alive) || !cell_get!(client.ready) {
+        return
+    }
     let params = Json.object([Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(uri))]))])
     _send_notification!(client, "textDocument/didClose", params)
+}
+
+// Inspect LSP readiness for file_path: "ready", "initializing:<server>", or "none".
+pub fn client_state!(mgr: LspManager, file_path: str) -> str {
+    let lang_id = detect_language(file_path)
+    if lang_id == "" {
+        return "none"
+    }
+    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+        Option.Some(c) => c,
+        Option.None => return "none",
+    }
+    if !cell_get!(client.alive) {
+        return "none"
+    }
+    return if cell_get!(client.ready) {
+        "ready"
+    } else {
+        "initializing:${client.server_name}"
+    }
+}
+
+fn _ready_client!(mgr: LspManager, file_path: str) -> Option<LspClient> {
+    let lang_id = detect_language(file_path)
+    if lang_id == "" {
+        return Option.None
+    }
+    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+        Option.Some(c) => c,
+        Option.None => return Option.None,
+    }
+    if !cell_get!(client.alive) || !cell_get!(client.ready) {
+        return Option.None
+    }
+    return Option.Some(client)
 }
 
 fn _pos_params(uri: str, row0: i64, col0: i64) -> str {
@@ -866,8 +1048,7 @@ fn _pos_params(uri: str, row0: i64, col0: i64) -> str {
 }
 
 pub fn request_hover!(mgr: LspManager, file_path: str, row0: i64, col0: i64) -> bool {
-    let lang_id = detect_language(file_path)
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+    let client = match _ready_client!(mgr, file_path) {
         Option.Some(c) => c,
         Option.None => return false,
     }
@@ -875,19 +1056,17 @@ pub fn request_hover!(mgr: LspManager, file_path: str, row0: i64, col0: i64) -> 
     return true
 }
 
-pub fn request_definition!(mgr: LspManager, file_path: str, row0: i64, col0: i64) -> bool {
-    let lang_id = detect_language(file_path)
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+pub fn request_definition!(mgr: LspManager, file_path: str, row0: i64, col0: i64, sym: str) -> bool {
+    let client = match _ready_client!(mgr, file_path) {
         Option.Some(c) => c,
         Option.None => return false,
     }
-    let _ = _send_request!(client, "def", "textDocument/definition", _pos_params(path_to_uri(abs_path!(file_path)), row0, col0))
+    let _ = _send_request!(client, "def:${sym}", "textDocument/definition", _pos_params(path_to_uri(abs_path!(file_path)), row0, col0))
     return true
 }
 
 pub fn request_references!(mgr: LspManager, file_path: str, row0: i64, col0: i64, sym: str) -> bool {
-    let lang_id = detect_language(file_path)
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+    let client = match _ready_client!(mgr, file_path) {
         Option.Some(c) => c,
         Option.None => return false,
     }
@@ -897,8 +1076,7 @@ pub fn request_references!(mgr: LspManager, file_path: str, row0: i64, col0: i64
 }
 
 pub fn request_completion!(mgr: LspManager, file_path: str, row0: i64, col0: i64) -> bool {
-    let lang_id = detect_language(file_path)
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+    let client = match _ready_client!(mgr, file_path) {
         Option.Some(c) => c,
         Option.None => return false,
     }
@@ -907,8 +1085,7 @@ pub fn request_completion!(mgr: LspManager, file_path: str, row0: i64, col0: i64
 }
 
 pub fn request_rename!(mgr: LspManager, file_path: str, row0: i64, col0: i64, new_name: str) -> bool {
-    let lang_id = detect_language(file_path)
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+    let client = match _ready_client!(mgr, file_path) {
         Option.Some(c) => c,
         Option.None => return false,
     }
@@ -922,7 +1099,8 @@ pub fn status_summary!(mgr: LspManager) -> str {
     var names: [str] = []
     for c in cs {
         if cell_get!(c.alive) {
-            names = push(names, "${c.lang_id}:${c.server_name}")
+            let st_tag = if cell_get!(c.ready) { "" } else { " (starting)" }
+            names = push(names, "${c.lang_id}:${c.server_name}${st_tag}")
         }
     }
     var existing_dirs: [str] = []
@@ -983,4 +1161,119 @@ fn test_mason_lsp_discovery!() -> void {
         Option.Some(found) => Test.assert_eq_str!(found, fake_lsp, "find_lsp_bin! should locate binaries inside $MASON/bin"),
         Option.None => Test.fail!("expected find_lsp_bin! to find fake binary in $MASON/bin"),
     }
+}
+
+fn test_jdtls_workspace_dir_and_lsp_handshake!() -> void {
+    let tmp = match Fs.temp_dir!("dew-lsp-handshake-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    let prev_xdg = Os.env!("XDG_CACHE_HOME")
+    defer {
+        if prev_xdg == "" {
+            let _ = Os.unset_env!("XDG_CACHE_HOME")
+        } else {
+            let _ = Os.set_env!("XDG_CACHE_HOME", prev_xdg)
+        }
+        let _ = Fs.remove_all!(tmp)
+    }
+    let _ = Os.set_env!("XDG_CACHE_HOME", "${tmp}/cache")
+
+    // 1. jdtls_workspace_dir! is deterministic per repo and creates the directory
+    let ws1 = jdtls_workspace_dir!("${tmp}/repo-a")
+    let ws2 = jdtls_workspace_dir!("${tmp}/repo-a")
+    let ws3 = jdtls_workspace_dir!("${tmp}/repo-b")
+    Test.assert_eq_str!(ws1, ws2, "jdtls workspace dir deterministic for same repo")
+    Test.assert_true!(ws1 != ws3, "distinct repos get distinct jdtls -data dirs")
+    Test.assert_true!(Fs.is_dir!(ws1), "jdtls -data dir created")
+
+    // 2. abs_path! strips leading ./
+    let ap = abs_path!("./foo/Bar.java")
+    Test.assert_true!(!Str.contains(ap, "/./"), "abs_path! normalizes ./ segments")
+
+    // 3. End-to-end mock LSP verifying: didOpen queued until initialized, server->client requests answered, def/refs & miss events!
+    let mock_py = "${tmp}/mock_lsp.py"
+    let log_file = "${tmp}/lsp.log"
+    let py_src = "import sys, json\nlog = open(sys.argv[1], 'w')\ndef read_msg():\n    cl = 0\n    while True:\n        line = sys.stdin.buffer.readline()\n        if not line: return None\n        if line in (b'\\r\\n', b'\\n'): break\n        if line.lower().startswith(b'content-length:'):\n            cl = int(line.split(b':',1)[1].strip())\n    return json.loads(sys.stdin.buffer.read(cl).decode())\ndef send_msg(obj):\n    b = json.dumps(obj).encode()\n    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n    sys.stdout.buffer.flush()\nwhile True:\n    m = read_msg()\n    if m is None: break\n    log.write(json.dumps(m) + '\\n'); log.flush()\n    meth = m.get('method')\n    if meth == 'initialize':\n        send_msg({'jsonrpc':'2.0','id':m['id'],'result':{'capabilities':{}}})\n        send_msg({'jsonrpc':'2.0','id':99,'method':'workspace/configuration','params':{'items':[{'section':'java'}]}})\n    elif meth == 'textDocument/definition':\n        send_msg({'jsonrpc':'2.0','id':m['id'],'result':None})\n    elif meth == 'textDocument/references':\n        send_msg({'jsonrpc':'2.0','id':m['id'],'result':[{'uri':'file:///repo/ClassA.java','range':{'start':{'line':9,'character':4},'end':{'line':9,'character':13}}}]})\n"
+    let _ = Fs.write_file!(mock_py, py_src)
+    let py_bin = match Os.which!("python3") {
+        Option.Some(p) => p,
+        Option.None => return,
+    }
+    let proc = match Os.spawn_proc_with!(Os.cmd(py_bin, [mock_py, log_file])) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { Test.fail!("spawn mock lsp: ${e}"); return },
+    }
+    let bus = async_jobs.bus_new!()
+    let mgr = manager_new!()
+    let empty_p: Map<i64, str> = Map.new()
+    let empty_v: Map<str, i64> = Map.new()
+    let empty_o: [str] = []
+    let client = LspClient {
+        lang_id: "java",
+        server_name: "mock-jdtls",
+        proc: proc,
+        mu: Sync.mutex_new!(),
+        next_id: cell_new!(1),
+        pending: cell_new!(empty_p),
+        versions: cell_new!(empty_v),
+        pending_opens: cell_new!(empty_o),
+        ready: cell_new!(false),
+        alive: cell_new!(true),
+    }
+    let _ = Sync.with_mutex!(mgr.mu, || {
+        cell_set!(mgr.clients, Map.set(cell_get!(mgr.clients), "java", client))
+        0
+    })
+    _spawn_reader!(client, bus)
+    // Queue didOpen BEFORE initialize response arrives!
+    let _ = _send_request!(client, "init", "initialize", "{}")
+    ensure_open!(mgr, "${tmp}/ClassA.java", "class ClassA {}", tmp, bus)
+    // While initializing, request_definition! returns false and client_state! reports initializing
+    Test.assert_false!(request_definition!(mgr, "${tmp}/ClassA.java", 0, 0, "functionX"), "request_definition! refuses pre-ready LSP")
+
+    // Wait briefly for init handshake + queued didOpen flush + workspace/configuration reply
+    var waited = 0
+    while !cell_get!(client.ready) && waited < 40 {
+        let _ = Os.cmd("sh", ["-c", "sleep 0.05"]) |> Os.exec_with!
+        waited += 1
+    }
+    Test.assert_true!(cell_get!(client.ready), "client transitioned to ready after initialize")
+    Test.assert_eq_str!(client_state!(mgr, "${tmp}/ClassA.java"), "ready", "client_state! is ready")
+
+    // Send definition (mock returns null -> LspDefinitionMiss) and references (mock returns ClassA.java:10 -> LspReferences)
+    Test.assert_true!(request_definition!(mgr, "${tmp}/ClassA.java", 0, 0, "functionX"), "request_definition! sent when ready")
+    Test.assert_true!(request_references!(mgr, "${tmp}/ClassA.java", 0, 0, "functionX"), "request_references! sent when ready")
+
+    var saw_def_miss = false
+    var saw_refs = false
+    var polls = 0
+    while (!saw_def_miss || !saw_refs) && polls < 40 {
+        let _ = Os.cmd("sh", ["-c", "sleep 0.05"]) |> Os.exec_with!
+        for ev in async_jobs.bus_drain!(bus) {
+            match ev {
+                async_jobs.BgEvent.LspDefinitionMiss(info) => {
+                    if info.0 == "functionX" { saw_def_miss = true }
+                },
+                async_jobs.BgEvent.LspReferences(info) => {
+                    if info.0 == "functionX" && len(info.1) == 1 { saw_refs = true }
+                },
+                _ => {},
+            }
+        }
+        polls += 1
+    }
+    shutdown_all!(mgr)
+    Test.assert_true!(saw_def_miss, "null LSP definition emits LspDefinitionMiss for AST fallback")
+    Test.assert_true!(saw_refs, "LSP references emits LspReferences")
+
+    // Verify log order: initialized came BEFORE didOpen, and workspace/configuration response (id: 99) was sent!
+    let log_txt = match Fs.read_file!(log_file) { Result.Ok(s) => s, Result.Err(_) => "" }
+    let idx_inited = Str.find(log_txt, "\"method\": \"initialized\"")
+    let idx_open = Str.find(log_txt, "\"method\": \"textDocument/didOpen\"")
+    Test.assert_true!(idx_inited >= 0 && idx_open > idx_inited, "queued didOpen flushed strictly AFTER initialized")
+    Test.assert_true!(Str.contains(log_txt, "\"id\": 99"), "server->client workspace/configuration request answered")
 }

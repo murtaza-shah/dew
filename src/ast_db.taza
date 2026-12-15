@@ -6,6 +6,7 @@ import core.types
 import core.var_lifecycle
 import std.Db
 import std.Fs
+import std.Set
 import std.Str
 import std.Test
 import std.Time
@@ -28,11 +29,18 @@ pub fn index_db_path(root_dir: str) -> str {
 }
 
 pub fn rel_to_root(file_path: str, root_dir: str) -> str {
-    let clean = oil.strip_trailing_slash(root_dir)
-    if clean != "" && Str.starts_with(file_path, "${clean}/") {
-        return Str.substr(file_path, len(clean) + 1, len(file_path) - len(clean) - 1)
+    var p = Str.trim(file_path)
+    while Str.starts_with(p, "./") {
+        p = Str.substr(p, 2, len(p) - 2)
     }
-    return file_path
+    let clean = oil.strip_trailing_slash(root_dir)
+    if clean != "" && Str.starts_with(p, "${clean}/") {
+        p = Str.substr(p, len(clean) + 1, len(p) - len(clean) - 1)
+    }
+    while Str.starts_with(p, "./") {
+        p = Str.substr(p, 2, len(p) - 2)
+    }
+    return p
 }
 
 pub fn full_path(rel: str, root_dir: str) -> str {
@@ -57,6 +65,7 @@ fn _schema_version!(db: Db.Db) -> i64 {
 }
 
 pub fn ensure_schema!(db: Db.Db) -> Result<i64, str> {
+    let _ = Db.exec!(db, "PRAGMA busy_timeout=2000")
     let _ = Db.exec!(db, "PRAGMA journal_mode=WAL")?
     let _ = Db.exec!(db, "PRAGMA synchronous=NORMAL")?
     // Auto-migrate v1/v2 -> v3 cleanly (wiping stale rows so files reindex with ts_var_events)
@@ -112,6 +121,7 @@ fn _open_existing!(root_dir: str) -> Option<Db.Db> {
         Result.Ok(d) => d,
         Result.Err(_) => return Option.None,
     }
+    let _ = Db.exec!(db, "PRAGMA busy_timeout=2000")
     if _schema_version!(db) < 3 {
         let _ = ensure_schema!(db)
     }
@@ -272,8 +282,56 @@ pub fn lookup_var_lifecycle!(root_dir: str, file_path: str, symbol: str, cursor_
     return var_lifecycle.select_scope_events(raw, symbol, cursor_line1)
 }
 
-// Instant workspace go-to-definition from .dew/index.db (works with zero LSP!).
-pub fn lookup_definition!(root_dir: str, symbol: str) -> Option<taza_db.DefLocation> {
+fn _dir_of_rel(rel: str) -> str {
+    var i = len(rel) - 1
+    while i >= 0 {
+        if Str.byte_at(rel, i) == 47 {
+            return Str.substr(rel, 0, i)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+fn _file_stem(rel: str) -> str {
+    var start = 0
+    var i = len(rel) - 1
+    while i >= 0 {
+        if Str.byte_at(rel, i) == 47 {
+            start = i + 1
+            break
+        }
+        i -= 1
+    }
+    let base = Str.substr(rel, start, len(rel) - start)
+    let dot = Str.find(base, ".")
+    return if dot > 0 { Str.substr(base, 0, dot) } else { base }
+}
+
+fn _import_matches_file(imp: str, target_rel: str) -> bool {
+    let stem = _file_stem(target_rel)
+    if stem == "" || imp == "" {
+        return false
+    }
+    return imp == stem || Str.ends_with(imp, ".${stem}") || Str.ends_with(imp, "/${stem}") || Str.ends_with(imp, "::${stem}")
+}
+
+fn _load_file_imports!(db: Db.Db, rel: str) -> [str] {
+    var imps: [str] = []
+    if rel == "" {
+        return imps
+    }
+    let st = taza_db_prepare!(db, "SELECT n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.kind IN ('import_statement','import_from_statement','import_declaration','import_spec','preproc_include','use_declaration') AND n.name != ''")
+    taza_db_bind_str!(st, 1, rel)
+    while taza_db_step!(st) == 1 {
+        imps = push(imps, taza_db_col_str(st, 0))
+    }
+    return imps
+}
+
+// Instant workspace go-to-definition from .dew/index.db, ranked by context
+// (same file > imported file > same directory/package > callable/type decl).
+pub fn lookup_definition_for_file!(root_dir: str, cur_file: str, symbol: str) -> Option<taza_db.DefLocation> {
     if symbol == "" {
         return Option.None
     }
@@ -281,19 +339,62 @@ pub fn lookup_definition!(root_dir: str, symbol: str) -> Option<taza_db.DefLocat
         Option.Some(d) => d,
         Option.None => return Option.None,
     }
-    let stmt = taza_db_prepare!(db, "SELECT f.path, n.start_line, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name = ?1 ORDER BY CASE WHEN n.kind LIKE '%function%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%class%' OR n.kind LIKE '%enum%' THEN 0 ELSE 1 END, f.path, n.start_line LIMIT 1")
+    let cur_rel = if cur_file != "" { rel_to_root(cur_file, root_dir) } else { "" }
+    let cur_dir = if cur_rel != "" { _dir_of_rel(cur_rel) } else { "" }
+    let cur_imports = _load_file_imports!(db, cur_rel)
+
+    let stmt = taza_db_prepare!(db, "SELECT f.path, n.start_line, n.name, n.kind FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name = ?1 ORDER BY CASE WHEN n.kind LIKE '%function%' OR n.kind LIKE '%method%' OR n.kind LIKE '%constructor%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%class%' OR n.kind LIKE '%interface%' OR n.kind LIKE '%enum%' THEN 0 ELSE 1 END, f.path, n.start_line LIMIT 64")
     taza_db_bind_str!(stmt, 1, symbol)
-    if taza_db_step!(stmt) == 1 {
+    var best_score = 999999
+    var best_rel = ""
+    var best_ln = 0
+    var best_nm = ""
+    while taza_db_step!(stmt) == 1 {
         let rel = taza_db_col_str(stmt, 0)
         let ln = taza_db_col_i64(stmt, 1)
         let nm = taza_db_col_str(stmt, 2)
+        let kind = taza_db_col_str(stmt, 3)
+        var score = if is_symbol_decl_kind(kind) { 0 } else { 100 }
+        if cur_rel != "" {
+            if rel == cur_rel {
+                score += 0
+            } else {
+                var imported = false
+                for imp in cur_imports {
+                    if _import_matches_file(imp, rel) {
+                        imported = true
+                        break
+                    }
+                }
+                if imported {
+                    score += 10
+                } else if cur_dir != "" && _dir_of_rel(rel) == cur_dir {
+                    score += 20
+                } else {
+                    score += 40
+                }
+            }
+        }
+        if score < best_score {
+            best_score = score
+            best_rel = rel
+            best_ln = ln
+            best_nm = nm
+        }
+    }
+    if best_rel != "" {
         return Option.Some(taza_db.DefLocation {
-            path: full_path(rel, root_dir),
-            line: ln,
-            name: nm,
+            path: full_path(best_rel, root_dir),
+            line: best_ln,
+            name: best_nm,
         })
     }
     return Option.None
+}
+
+// Instant workspace go-to-definition from .dew/index.db (works with zero LSP!).
+pub fn lookup_definition!(root_dir: str, symbol: str) -> Option<taza_db.DefLocation> {
+    return lookup_definition_for_file!(root_dir, "", symbol)
 }
 
 // Instant hover info from .dew/index.db: declaration kind, span, caller count, ref count, and leading doc comment!
@@ -364,39 +465,105 @@ pub fn lookup_callers_and_callees_for_file!(root_dir: str, cur_file: str, symbol
         Option.Some(d) => d,
         Option.None => return out,
     }
+    // Check whether `symbol` is declared in `cur_file`, and whether multiple files declare the same name
+    // (e.g. ClassA.java:functionX and ClassB.java:functionX).
+    var scope_rel = ""
+    var owner_type = ""
+    var is_ambiguous = false
+    if cur_file != "" {
+        let cur_rel = rel_to_root(cur_file, root_dir)
+        {
+            let chk = taza_db_prepare!(db, "SELECT 1 FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.is_decl = 1 AND n.name = ?2 AND n.kind NOT LIKE '%parameter%' AND n.kind NOT LIKE '%field%' AND (n.kind LIKE '%function%' OR n.kind LIKE '%method%' OR n.kind LIKE '%constructor%' OR n.kind LIKE '%class%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%enum%' OR n.kind LIKE '%interface%' OR n.kind LIKE '%trait%' OR n.kind LIKE '%impl%' OR n.kind = 'list_lit') LIMIT 1")
+            taza_db_bind_str!(chk, 1, cur_rel)
+            taza_db_bind_str!(chk, 2, symbol)
+            if taza_db_step!(chk) == 1 {
+                scope_rel = cur_rel
+            }
+        }
+        if scope_rel != "" {
+            {
+                let cnt_q = taza_db_prepare!(db, "SELECT COUNT(DISTINCT f.path) FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.name = ?1 AND n.kind NOT LIKE '%parameter%' AND n.kind NOT LIKE '%field%'")
+                taza_db_bind_str!(cnt_q, 1, symbol)
+                if taza_db_step!(cnt_q) == 1 && taza_db_col_i64(cnt_q, 0) > 1 {
+                    is_ambiguous = true
+                }
+            }
+            if is_ambiguous {
+                // Find enclosing class/interface/struct name in cur_rel (fallback: filename stem for Java/TS/etc.)
+                {
+                    let tq = taza_db_prepare!(db, "SELECT n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.is_decl = 1 AND (n.kind LIKE '%class%' OR n.kind LIKE '%interface%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%enum%') AND n.name != '' ORDER BY n.start_line LIMIT 1")
+                    taza_db_bind_str!(tq, 1, cur_rel)
+                    if taza_db_step!(tq) == 1 {
+                        owner_type = taza_db_col_str(tq, 0)
+                    } else {
+                        owner_type = _file_stem(cur_rel)
+                    }
+                }
+            }
+        }
+    }
+    // When `symbol` is declared in multiple classes/files, precompute files that reference/import `owner_type`
+    // (or live in the same package directory) so ClassB.functionX callers don't pollute ClassA.functionX!
+    var allowed_caller_files: Set<str> = Set.new()
+    var filter_callers = false
+    if is_ambiguous && scope_rel != "" && owner_type != "" {
+        allowed_caller_files = Set.add(allowed_caller_files, scope_rel)
+        let cur_dir = _dir_of_rel(scope_rel)
+        {
+            let ref_q = taza_db_prepare!(db, "SELECT DISTINCT f.path FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.name = ?1 OR n.name LIKE ?2")
+            taza_db_bind_str!(ref_q, 1, owner_type)
+            taza_db_bind_str!(ref_q, 2, "%.${owner_type}")
+            while taza_db_step!(ref_q) == 1 {
+                allowed_caller_files = Set.add(allowed_caller_files, taza_db_col_str(ref_q, 0))
+            }
+        }
+        if cur_dir != "" {
+            {
+                let pkg_q = taza_db_prepare!(db, "SELECT path FROM ts_files WHERE path LIKE ?1")
+                taza_db_bind_str!(pkg_q, 1, "${cur_dir}/%")
+                while taza_db_step!(pkg_q) == 1 {
+                    let fp = taza_db_col_str(pkg_q, 0)
+                    if _dir_of_rel(fp) == cur_dir {
+                        allowed_caller_files = Set.add(allowed_caller_files, fp)
+                    }
+                }
+            }
+        }
+        filter_callers = true
+    }
     {
         // 1. Callers (who calls `symbol`)
-        let s1 = taza_db_prepare!(db, "SELECT DISTINCT e.src_name, f.path, e.line, e.col FROM ts_edges e JOIN ts_files f ON f.id = e.file_id WHERE e.kind = 'calls' AND e.dst_name = ?1 ORDER BY f.path, e.line LIMIT 80")
+        let s1 = taza_db_prepare!(db, "SELECT DISTINCT e.src_name, f.path, e.line, e.col, e.dst_raw FROM ts_edges e JOIN ts_files f ON f.id = e.file_id WHERE e.kind = 'calls' AND e.dst_name = ?1 ORDER BY f.path, e.line LIMIT 120")
         taza_db_bind_str!(s1, 1, symbol)
+        var scoped_callers: [types.PickerItem] = []
+        var all_callers: [types.PickerItem] = []
         while taza_db_step!(s1) == 1 {
             let caller = taza_db_col_str(s1, 0)
             let rel = taza_db_col_str(s1, 1)
             let ln = taza_db_col_i64(s1, 2)
             let col = taza_db_col_i64(s1, 3)
+            let dst_raw = taza_db_col_str(s1, 4)
             let lbl = if caller != "" {
                 caller
             } else {
                 "<top-level>"
             }
-            out = push(out, types.PickerItem {
+            let item = types.PickerItem {
                 title: "← caller: ${lbl}",
                 subtitle: "${rel}:${ln}",
                 path: full_path(rel, root_dir),
                 line: ln,
                 col: col,
-            })
+            }
+            all_callers = push(all_callers, item)
+            if !filter_callers || Set.has(allowed_caller_files, rel) || (owner_type != "" && Str.contains(dst_raw, owner_type)) {
+                scoped_callers = push(scoped_callers, item)
+            }
         }
-    }
-    // Scope callee edges to `cur_file` only when `symbol` itself is declared in `cur_file`
-    // (avoids mixing callees from unrelated same-named methods like `render`/`init` in other files).
-    var scope_rel = ""
-    if cur_file != "" {
-        let cur_rel = rel_to_root(cur_file, root_dir)
-        let chk = taza_db_prepare!(db, "SELECT 1 FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE f.path = ?1 AND n.is_decl = 1 AND n.name = ?2 AND n.kind NOT LIKE '%parameter%' AND n.kind NOT LIKE '%field%' AND (n.kind LIKE '%function%' OR n.kind LIKE '%method%' OR n.kind LIKE '%constructor%' OR n.kind LIKE '%class%' OR n.kind LIKE '%struct%' OR n.kind LIKE '%enum%' OR n.kind LIKE '%interface%' OR n.kind LIKE '%trait%' OR n.kind LIKE '%impl%' OR n.kind = 'list_lit') LIMIT 1")
-        taza_db_bind_str!(chk, 1, cur_rel)
-        taza_db_bind_str!(chk, 2, symbol)
-        if taza_db_step!(chk) == 1 {
-            scope_rel = cur_rel
+        if filter_callers && len(scoped_callers) > 0 {
+            out = out + scoped_callers
+        } else if !filter_callers {
+            out = out + all_callers
         }
     }
     {
@@ -1145,4 +1312,61 @@ fn test_callees_dedup_and_no_body_leak!() -> void {
     Test.assert_eq_i64!(len(cc), 1, "expected only 1 deduplicated workspace callee (no external/local-var body leaks)")
     Test.assert_eq_str!(cc[0].title, "→ callee: helper (×2)", "helper deduplicated with call count")
     Test.assert_eq_i64!(cc[0].line, 2, "callee jumps to helper definition line 2, not call site in process body")
+}
+
+fn test_java_class_disambiguation_and_context_def!() -> void {
+    let tmp = match Fs.temp_dir!("dew-java-disambig-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+
+    // ClassA.java defines functionX()
+    let a_nodes = [
+        ast_graph.AstNode { local_id: 1, parent_id: 0, kind: "class_declaration", name: "ClassA", start_line: 1, start_col: 0, end_line: 5, end_col: 1, is_decl: 1, is_ref: 0, sig_hash: "ca", body_hash: "ca", doc: "", doc_start_line: 0 },
+        ast_graph.AstNode { local_id: 2, parent_id: 1, kind: "method_declaration", name: "functionX", start_line: 2, start_col: 4, end_line: 4, end_col: 5, is_decl: 1, is_ref: 0, sig_hash: "fa", body_hash: "fa", doc: "", doc_start_line: 0 },
+    ]
+    let _ = upsert_file_ast!(tmp, "pkg_a/ClassA.java", "java", 1000, 100, false, a_nodes)
+
+    // ClassB.java ALSO defines functionX()
+    let b_nodes = [
+        ast_graph.AstNode { local_id: 1, parent_id: 0, kind: "class_declaration", name: "ClassB", start_line: 1, start_col: 0, end_line: 5, end_col: 1, is_decl: 1, is_ref: 0, sig_hash: "cb", body_hash: "cb", doc: "", doc_start_line: 0 },
+        ast_graph.AstNode { local_id: 2, parent_id: 1, kind: "method_declaration", name: "functionX", start_line: 2, start_col: 4, end_line: 4, end_col: 5, is_decl: 1, is_ref: 0, sig_hash: "fb", body_hash: "fb", doc: "", doc_start_line: 0 },
+    ]
+    let _ = upsert_file_ast!(tmp, "pkg_b/ClassB.java", "java", 1000, 100, false, b_nodes)
+
+    // ServiceA.java imports ClassA and calls functionX()
+    let sa_nodes = [
+        ast_graph.AstNode { local_id: 1, parent_id: 0, kind: "import_declaration", name: "com.acme.pkg_a.ClassA", start_line: 1, start_col: 0, end_line: 1, end_col: 28, is_decl: 0, is_ref: 0, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0 },
+        ast_graph.AstNode { local_id: 2, parent_id: 0, kind: "method_declaration", name: "runA", start_line: 3, start_col: 4, end_line: 6, end_col: 5, is_decl: 1, is_ref: 0, sig_hash: "sa", body_hash: "sa", doc: "", doc_start_line: 0 },
+        ast_graph.AstNode { local_id: 3, parent_id: 2, kind: "method_invocation", name: "a.functionX", start_line: 4, start_col: 8, end_line: 4, end_col: 20, is_decl: 0, is_ref: 1, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0 },
+    ]
+    let _ = upsert_file_ast!(tmp, "svc_a/ServiceA.java", "java", 1000, 120, false, sa_nodes)
+
+    // ServiceB.java imports ONLY ClassB and calls functionX()
+    let sb_nodes = [
+        ast_graph.AstNode { local_id: 1, parent_id: 0, kind: "import_declaration", name: "com.acme.pkg_b.ClassB", start_line: 1, start_col: 0, end_line: 1, end_col: 28, is_decl: 0, is_ref: 0, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0 },
+        ast_graph.AstNode { local_id: 2, parent_id: 0, kind: "method_declaration", name: "runB", start_line: 3, start_col: 4, end_line: 6, end_col: 5, is_decl: 1, is_ref: 0, sig_hash: "sb", body_hash: "sb", doc: "", doc_start_line: 0 },
+        ast_graph.AstNode { local_id: 3, parent_id: 2, kind: "method_invocation", name: "b.functionX", start_line: 4, start_col: 8, end_line: 4, end_col: 20, is_decl: 0, is_ref: 1, sig_hash: "", body_hash: "", doc: "", doc_start_line: 0 },
+    ]
+    let _ = upsert_file_ast!(tmp, "svc_b/ServiceB.java", "java", 1000, 120, false, sb_nodes)
+
+    // 1. Callers of ClassA.java:functionX must include ServiceA (imports ClassA) and NOT ServiceB (only imports ClassB)!
+    let cc_a = lookup_callers_and_callees_for_file!(tmp, "${tmp}/pkg_a/ClassA.java", "functionX")
+    Test.assert_eq_i64!(len(cc_a), 1, "ClassA.functionX should only return ServiceA caller, excluding ClassB caller")
+    Test.assert_true!(Str.contains(cc_a[0].subtitle, "ServiceA.java"), "caller should be ServiceA.java")
+
+    // 2. Context-aware definition from ServiceB.java resolves to ClassB.java (imported), not ClassA.java!
+    match lookup_definition_for_file!(tmp, "${tmp}/svc_b/ServiceB.java", "functionX") {
+        Option.Some(loc) => Test.assert_true!(Str.ends_with(loc.path, "pkg_b/ClassB.java"), "ServiceB should jump to imported ClassB.java:functionX"),
+        Option.None => Test.fail!("expected definition for functionX from ServiceB"),
+    }
+
+    // 3. rel_to_root normalizes leading ./ cleanly
+    Test.assert_eq_str!(rel_to_root("./pkg_a/ClassA.java", tmp), "pkg_a/ClassA.java", "rel_to_root strips leading ./")
 }

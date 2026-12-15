@@ -9,9 +9,11 @@ import std.Conv
 import std.Crypto
 import std.Fs
 import std.Map
+import std.Os
 import std.Set
 import std.Str
 import std.Test
+import std.Toml
 import ts_client
 
 pub struct SemHashResult {
@@ -55,11 +57,107 @@ pub fn compute_semantic_hash(snaps: [ast_diff.DeclSnap], raw_files: [(str, str)]
     return Crypto.sha256(Str.join(parts, "\n"))
 }
 
-fn _skip_dir(name: str) -> bool {
+fn _pattern_has_glob(pat: str) -> bool {
+    return Str.contains(pat, "*") || Str.contains(pat, "?")
+}
+
+pub fn glob_static_prefix(raw_pat: str) -> str {
+    let pat = _normalize_rel(raw_pat, "")
+    if pat == "" {
+        return ""
+    }
+    let segs = Str.split(pat, "/")
+    var pre: [str] = []
+    for seg in segs {
+        if _pattern_has_glob(seg) {
+            break
+        }
+        pre = push(pre, seg)
+    }
+    return Str.join(pre, "/")
+}
+
+pub fn glob_is_shallow(raw_pat: str) -> bool {
+    let pat = _normalize_rel(raw_pat, "")
+    if pat == "" || !_pattern_has_glob(pat) || Str.contains(pat, "**") {
+        return false
+    }
+    let segs = Str.split(pat, "/")
+    var seen_wild = false
+    for seg in segs {
+        if seen_wild {
+            return false
+        }
+        if _pattern_has_glob(seg) {
+            seen_wild = true
+        }
+    }
+    return seen_wild
+}
+
+fn _default_skip_dir(name: str) -> bool {
     return name == ".git" || name == ".dew" || name == ".taza" || name == ".sh2" || name == "node_modules" || name == "target" || name == ".venv" || name == "venv" || name == "__pycache__" || name == "dist"
 }
 
-fn _walk_files_rec!(root_dir: str, rel_dir: str, acc: [str], limit: i64) -> [str] {
+fn _should_skip_dir(name: str, rel: str, extra_ignore: [str]) -> bool {
+    if _default_skip_dir(name) {
+        return true
+    }
+    for raw_ig in extra_ignore {
+        let ig = _normalize_rel(raw_ig, "")
+        if ig == "" {
+            continue
+        }
+        if !Str.contains(ig, "/") {
+            if _pattern_has_glob(ig) {
+                if rules_parse.glob_match(ig, name) {
+                    return true
+                }
+            } else if name == ig {
+                return true
+            }
+        } else {
+            if rel == ig || Str.starts_with(rel, ig + "/") || rules_parse.glob_match(ig, rel) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn _is_path_ignored(rel: str, extra_ignore: [str]) -> bool {
+    if len(extra_ignore) == 0 {
+        return false
+    }
+    let segs = Str.split(rel, "/")
+    let base = if len(segs) > 0 { segs[len(segs) - 1] } else { rel }
+    for raw_ig in extra_ignore {
+        let ig = _normalize_rel(raw_ig, "")
+        if ig == "" {
+            continue
+        }
+        if !Str.contains(ig, "/") {
+            if _pattern_has_glob(ig) {
+                if rules_parse.glob_match(ig, base) || rules_parse.glob_match(ig, rel) {
+                    return true
+                }
+            } else {
+                for s in segs {
+                    if s == ig {
+                        return true
+                    }
+                }
+            }
+        } else {
+            if rel == ig || Str.starts_with(rel, ig + "/") || rules_parse.glob_match(ig, rel) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn _walk_files_rec!(root_dir: str, rel_dir: str, extra_ignore: [str], acc: [str], limit: i64) -> [str] {
     if len(acc) >= limit {
         return acc
     }
@@ -76,11 +174,115 @@ fn _walk_files_rec!(root_dir: str, rel_dir: str, acc: [str], limit: i64) -> [str
         let rel = if rel_dir == "" { name } else { "${rel_dir}/${name}" }
         let full = "${root_dir}/${rel}"
         if Fs.is_dir!(full) {
-            if !_skip_dir(name) {
-                out = _walk_files_rec!(root_dir, rel, out, limit)
+            if !_should_skip_dir(name, rel, extra_ignore) {
+                out = _walk_files_rec!(root_dir, rel, extra_ignore, out, limit)
             }
         } else if Fs.is_file!(full) {
+            if !_is_path_ignored(rel, extra_ignore) {
+                out = push(out, rel)
+            }
+        }
+    }
+    return out
+}
+
+fn _list_dir_files!(root_dir: str, rel_dir: str, extra_ignore: [str]) -> [str] {
+    let dir_path = if rel_dir == "" { root_dir } else { "${root_dir}/${rel_dir}" }
+    let entries = match Fs.read_dir!(dir_path) {
+        Result.Ok(es) => Array.sort_str(es),
+        Result.Err(_) => return [],
+    }
+    var out: [str] = []
+    for name in entries {
+        let rel = if rel_dir == "" { name } else { "${rel_dir}/${name}" }
+        let full = "${root_dir}/${rel}"
+        if Fs.is_file!(full) && !_is_path_ignored(rel, extra_ignore) {
             out = push(out, rel)
+        }
+    }
+    return out
+}
+
+fn _extract_toml_str_list(tbl: Map<str, Toml.Value>, key: str) -> [str] {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Array(xs) => {
+                var out: [str] = []
+                for x in xs {
+                    match x {
+                        Toml.Value.Str(s) => {
+                            let t = Str.trim(s)
+                            if t != "" {
+                                out = push(out, t)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                out
+            },
+            Toml.Value.Str(s) => {
+                var out: [str] = []
+                for seg in Str.split(s, ",") {
+                    let t = Str.trim(seg)
+                    if t != "" {
+                        out = push(out, t)
+                    }
+                }
+                out
+            },
+            _ => [],
+        },
+        Option.None => [],
+    }
+}
+
+fn _load_dew_toml_hash_ignore!(root_dir: str) -> [str] {
+    let cfg_path = "${root_dir}/dew.toml"
+    if !Fs.is_file!(cfg_path) {
+        return []
+    }
+    let raw = match Fs.read_file!(cfg_path) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return [],
+    }
+    let doc = match Toml.parse(raw) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return [],
+    }
+    return match Map.get(doc, "hash") {
+        Option.Some(v) => match v {
+            Toml.Value.Table(tbl) => _extract_toml_str_list(tbl, "ignore") + _extract_toml_str_list(tbl, "skip_dirs"),
+            _ => [],
+        },
+        Option.None => [],
+    }
+}
+
+fn _effective_ignore!(root_dir: str, cli_ignore: [str]) -> [str] {
+    var raw_all: [str] = _load_dew_toml_hash_ignore!(root_dir)
+    let env_raw = Str.trim(Os.env!("DEW_HASH_IGNORE"))
+    if env_raw != "" {
+        for seg in Str.split(env_raw, ",") {
+            let t = Str.trim(seg)
+            if t != "" {
+                raw_all = push(raw_all, t)
+            }
+        }
+    }
+    for c in cli_ignore {
+        let t = Str.trim(c)
+        if t != "" {
+            raw_all = push(raw_all, t)
+        }
+    }
+    var seen: Set<str> = Set.new()
+    var out: [str] = []
+    for x in raw_all {
+        let norm = _normalize_rel(x, "")
+        if norm != "" && !Set.has(seen, norm) {
+            seen = Set.add(seen, norm)
+            out = push(out, norm)
         }
     }
     return out
@@ -101,9 +303,10 @@ fn _normalize_rel(raw: str, root_dir: str) -> str {
     return s
 }
 
-fn _expand_patterns!(root_dir: str, patterns: [str]) -> [str] {
-    var all_cached = false
-    var all_files: [str] = []
+pub fn expand_patterns!(root_dir: str, patterns: [str], extra_ignore: [str]) -> [str] {
+    let eff_ignore = _effective_ignore!(root_dir, extra_ignore)
+    var walk_cache: Map<str, [str]> = Map.new()
+    var shallow_cache: Map<str, [str]> = Map.new()
     var seen: Set<str> = Set.new()
     var out: [str] = []
 
@@ -112,8 +315,7 @@ fn _expand_patterns!(root_dir: str, patterns: [str]) -> [str] {
         if pat == "" {
             continue
         }
-        let has_glob = Str.contains(pat, "*") || Str.contains(pat, "?")
-        if !has_glob {
+        if !_pattern_has_glob(pat) {
             let full = "${root_dir}/${pat}"
             if Fs.is_file!(full) {
                 if !Set.has(seen, pat) {
@@ -123,21 +325,54 @@ fn _expand_patterns!(root_dir: str, patterns: [str]) -> [str] {
                 continue
             }
             if Fs.is_dir!(full) {
-                let sub = _walk_files_rec!(root_dir, pat, [], 8000)
+                let sub = match Map.get(walk_cache, pat) {
+                    Option.Some(cached) => cached,
+                    Option.None => {
+                        let walked = _walk_files_rec!(root_dir, pat, eff_ignore, [], 12000)
+                        walk_cache = Map.set(walk_cache, pat, walked)
+                        walked
+                    },
+                }
                 for f in sub {
                     if !Set.has(seen, f) {
                         seen = Set.add(seen, f)
                         out = push(out, f)
                     }
                 }
-                continue
             }
+            continue
         }
-        if !all_cached {
-            all_files = _walk_files_rec!(root_dir, "", [], 12000)
-            all_cached = true
+        let prefix = glob_static_prefix(pat)
+        if glob_is_shallow(pat) {
+            let listed = match Map.get(shallow_cache, prefix) {
+                Option.Some(cached) => cached,
+                Option.None => {
+                    let ls = _list_dir_files!(root_dir, prefix, eff_ignore)
+                    shallow_cache = Map.set(shallow_cache, prefix, ls)
+                    ls
+                },
+            }
+            for rel in listed {
+                if !Set.has(seen, rel) && rules_parse.glob_match(pat, rel) {
+                    seen = Set.add(seen, rel)
+                    out = push(out, rel)
+                }
+            }
+            continue
         }
-        for rel in all_files {
+        let prefix_dir = if prefix == "" { root_dir } else { "${root_dir}/${prefix}" }
+        if prefix != "" && !Fs.is_dir!(prefix_dir) {
+            continue
+        }
+        let files = match Map.get(walk_cache, prefix) {
+            Option.Some(cached) => cached,
+            Option.None => {
+                let walked = _walk_files_rec!(root_dir, prefix, eff_ignore, [], 12000)
+                walk_cache = Map.set(walk_cache, prefix, walked)
+                walked
+            },
+        }
+        for rel in files {
             if !Set.has(seen, rel) && rules_parse.glob_match(pat, rel) {
                 seen = Set.add(seen, rel)
                 out = push(out, rel)
@@ -180,10 +415,10 @@ fn _parse_file_snaps!(root_dir: str, rel: str, ts_opt: Option<ts_client.TsClient
     }
 }
 
-// Compute semantic AST hash over a set of file paths / glob patterns (ignoring comments & formatting!).
-pub fn hash_paths!(root_dir_in: str, patterns: [str]) -> Result<SemHashResult, str> {
+// Compute semantic AST hash over a set of file paths / glob patterns (ignoring comments, formatting, and configured skip dirs).
+pub fn hash_paths_with_ignore!(root_dir_in: str, patterns: [str], extra_ignore: [str]) -> Result<SemHashResult, str> {
     let root_dir = oil.strip_trailing_slash(root_dir_in)
-    let matched = _expand_patterns!(root_dir, patterns)
+    let matched = expand_patterns!(root_dir, patterns, extra_ignore)
     var need_ts = false
     for rel in matched {
         if !Str.ends_with(rel, ".taza") && ts_client.detect_ts_language(rel) != "" {
@@ -211,6 +446,11 @@ pub fn hash_paths!(root_dir_in: str, patterns: [str]) -> Result<SemHashResult, s
         decl_count: len(all_snaps),
         raw_file_count: len(raw_files),
     })
+}
+
+// Compute semantic AST hash over a set of file paths / glob patterns (ignoring comments & formatting!).
+pub fn hash_paths!(root_dir_in: str, patterns: [str]) -> Result<SemHashResult, str> {
+    return hash_paths_with_ignore!(root_dir_in, patterns, [])
 }
 
 fn _parse_symbol_spec(raw: str) -> (str, str) {
@@ -274,7 +514,8 @@ pub fn hash_symbols!(root_dir_in: str, symbol_specs: [str], depth_in: i64) -> Re
 
     // Also inspect any .taza files in the project if a bare symbol wasn't found in .dew/index.db
     if len(candidate_files) == 0 {
-        for f in _walk_files_rec!(root_dir, "", [], 4000) {
+        let eff_ignore = _effective_ignore!(root_dir, [])
+        for f in _walk_files_rec!(root_dir, "", eff_ignore, [], 4000) {
             if Str.ends_with(f, ".taza") || ts_client.detect_ts_language(f) != "" {
                 candidate_files = Set.add(candidate_files, f)
             }
@@ -371,4 +612,45 @@ fn test_semantic_hash_file_and_symbol_slice!() -> void {
         },
         Option.None => {},
     }
+}
+
+fn test_sem_hash_prefix_walk_and_configurable_ignore!() -> void {
+    let tmp = match Fs.temp_dir!("dew-semhash-prefix-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    let prev_env = Os.env!("DEW_HASH_IGNORE")
+    defer {
+        if prev_env == "" {
+            let _ = Os.unset_env!("DEW_HASH_IGNORE")
+        } else {
+            let _ = Os.set_env!("DEW_HASH_IGNORE", prev_env)
+        }
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+
+    let _ = Fs.mkdir_all!("${tmp}/mod-a/src")
+    let _ = Fs.mkdir_all!("${tmp}/mod-a/build")
+    let _ = Fs.mkdir_all!("${tmp}/mod-b/src")
+    let _ = Fs.write_file!("${tmp}/settings.gradle", "root = 1\n")
+    let _ = Fs.write_file!("${tmp}/mod-a/src/a.taza", "pub fn f() -> i64 { return 1 }\n")
+    let _ = Fs.write_file!("${tmp}/mod-a/build/gen.taza", "pub fn g() -> i64 { return 2 }\n")
+    let _ = Fs.write_file!("${tmp}/mod-b/src/b.taza", "pub fn b() -> i64 { return 3 }\n")
+
+    // 1. Prefix walk + shallow glob + CLI extra_ignore
+    let files = expand_patterns!(tmp, ["settings.gradle*", "mod-a/**/*.taza"], ["build"])
+    Test.assert_eq!(files, ["mod-a/src/a.taza", "settings.gradle"], "dew hash prefix walk + shallow glob + extra_ignore")
+
+    // 2. [hash].ignore in dew.toml automatically skips build/
+    let _ = Fs.write_file!("${tmp}/dew.toml", "[hash]\nignore = [\"build\"]\n")
+    let h1 = match hash_paths!(tmp, ["mod-a/**/*.taza"]) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("h1: ${e}"); return } }
+    let _ = Fs.write_file!("${tmp}/mod-a/build/gen.taza", "pub fn g() -> i64 { return 999 }\n")
+    let h2 = match hash_paths!(tmp, ["mod-a/**/*.taza"]) { Result.Ok(r) => r.hash, Result.Err(e) => { Test.fail!("h2: ${e}"); return } }
+    Test.assert_eq_str!(h1, h2, "[hash].ignore in dew.toml skips build/ changes")
+
+    // 3. DEW_HASH_IGNORE env var
+    let _ = Fs.remove!("${tmp}/dew.toml")
+    let _ = Os.set_env!("DEW_HASH_IGNORE", "build")
+    let files_env = expand_patterns!(tmp, ["mod-a/**/*.taza"], [])
+    Test.assert_eq!(files_env, ["mod-a/src/a.taza"], "DEW_HASH_IGNORE skips build/")
 }

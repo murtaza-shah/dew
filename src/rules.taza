@@ -8,6 +8,7 @@ import core.types
 import std.Db
 import std.Fs
 import std.Map
+import std.Os
 import std.Str
 import std.Test
 import std.Time
@@ -250,6 +251,7 @@ pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], 
         return Result.Ok(out)
     }
     let db = Db.open!(db_path)?
+    let _ = Db.exec!(db, "PRAGMA busy_timeout = 2000")
     // Enforce engine-level read-only safety for Tier 2 SQL rules!
     let _ = Db.exec!(db, "PRAGMA query_only = ON")
     for rule in rules {
@@ -597,14 +599,37 @@ pub fn has_dew_toml!(root_dir: str) -> bool {
     return Fs.is_file!(p)
 }
 
+fn _abs_path!(path: str) -> str {
+    var clean = Str.trim(path)
+    while Str.starts_with(clean, "./") {
+        clean = Str.substr(clean, 2, len(clean) - 2)
+    }
+    if clean == "" || Str.starts_with(clean, "/") {
+        return clean
+    }
+    return "${oil.strip_trailing_slash(Os.cwd!())}/${clean}"
+}
+
 // Background worker: evaluate dew.toml [[rule]] checks for file_path and push gutter/inline diagnostics.
 pub fn spawn_check_file!(root_dir: str, file_path: str, bus: async_jobs.BgBus) -> void {
-    if file_path == "" || !has_dew_toml!(root_dir) {
+    if file_path == "" {
         return
     }
+    let abs_fp = _abs_path!(file_path)
+    let eff_root = if has_dew_toml!(root_dir) {
+        root_dir
+    } else {
+        match find_dew_toml!(abs_fp) {
+            Option.Some(pair) => pair.1,
+            Option.None => match find_dew_toml!(root_dir) {
+                Option.Some(pair2) => pair2.1,
+                Option.None => return,
+            },
+        }
+    }
     let _t = spawn || {
-        let rel = ast_db.rel_to_root(file_path, root_dir)
-        match run_rules!(root_dir, rel) {
+        let rel = ast_db.rel_to_root(abs_fp, eff_root)
+        match run_rules!(eff_root, rel) {
             Result.Ok(vs) => {
                 let diags = violations_to_diags(vs)
                 async_jobs.bus_push!(bus, async_jobs.BgEvent.RuleDiagnostics((file_path, diags, "")))

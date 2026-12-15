@@ -42,7 +42,7 @@ import tape_store
 import taza_db
 import ts_client
 
-const DEW_VERSION = "0.0.25"
+const DEW_VERSION = "0.0.26"
 
 fn _normalize_dir!(raw: str) -> str {
     let abs = if raw == "." || raw == "./" || raw == "" {
@@ -198,6 +198,120 @@ fn _same_file(a: str, b: str) -> bool {
         return false
     }
     return a == b || Str.ends_with(a, "/${b}") || Str.ends_with(b, "/${a}")
+}
+
+struct DiagStore {
+    base_by_file: Cell<Map<str, [types.DiagItem]>>,
+    rule_by_file: Cell<Map<str, [types.DiagItem]>>,
+}
+
+fn _diag_store_new!() -> DiagStore {
+    let empty_a: Map<str, [types.DiagItem]> = Map.new()
+    let empty_b: Map<str, [types.DiagItem]> = Map.new()
+    return DiagStore {
+        base_by_file: cell_new!(empty_a),
+        rule_by_file: cell_new!(empty_b),
+    }
+}
+
+fn _diag_key!(path: str) -> str {
+    if path == "" {
+        return ""
+    }
+    return oil.strip_trailing_slash(lsp_client.abs_path!(path))
+}
+
+fn _diag_merge(base: [types.DiagItem], rule_ds: [types.DiagItem]) -> [types.DiagItem] {
+    if len(base) == 0 {
+        return rule_ds
+    }
+    if len(rule_ds) == 0 {
+        return base
+    }
+    var out: [types.DiagItem] = base
+    for rd in rule_ds {
+        var dup = false
+        for bd in base {
+            if bd.line == rd.line && bd.col == rd.col && bd.message == rd.message {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out = push(out, rd)
+        }
+    }
+    return out
+}
+
+fn _diag_set_base!(ds: DiagStore, path: str, items: [types.DiagItem]) -> [types.DiagItem] {
+    let k = _diag_key!(path)
+    if k == "" {
+        return items
+    }
+    cell_set!(ds.base_by_file, Map.set(cell_get!(ds.base_by_file), k, items))
+    let rds = Map.get_or(cell_get!(ds.rule_by_file), k, [])
+    return _diag_merge(items, rds)
+}
+
+fn _diag_set_rules!(ds: DiagStore, path: str, items: [types.DiagItem]) -> [types.DiagItem] {
+    let k = _diag_key!(path)
+    if k == "" {
+        return items
+    }
+    cell_set!(ds.rule_by_file, Map.set(cell_get!(ds.rule_by_file), k, items))
+    let bds = Map.get_or(cell_get!(ds.base_by_file), k, [])
+    return _diag_merge(bds, items)
+}
+
+fn _diag_get_merged!(ds: DiagStore, path: str) -> [types.DiagItem] {
+    let k = _diag_key!(path)
+    if k == "" {
+        return []
+    }
+    let bds = Map.get_or(cell_get!(ds.base_by_file), k, [])
+    let rds = Map.get_or(cell_get!(ds.rule_by_file), k, [])
+    return _diag_merge(bds, rds)
+}
+
+fn _fallback_ast_goto_def!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, sym: str, suffix: str, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, bus: async_jobs.BgBus, diag_store: DiagStore) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
+    let empty_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
+    return match ast_db.lookup_definition_for_file!(root_dir, ed.ctx.buf.path, sym) {
+        Option.Some(loc) => {
+            let target_row = if loc.line > 0 { loc.line - 1 } else { 0 }
+            let note = if suffix != "" { " (${suffix})" } else { "" }
+            if _same_file(loc.path, ed.ctx.buf.path) {
+                (_send_or_keep(ed, modal.EditorEvent.JumpTo(target_row, 0, "AST def ${loc.name} @ line ${loc.line}${note}")), authors, ts_hl)
+            } else {
+                let (nb, _) = _load_file_buffer!(loc.path)
+                let txt = buffer.to_text(nb)
+                var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, target_row, 0, "AST def ${loc.name} @ ${loc.path}:${loc.line}${note}"))
+                next_ed = modal.set_diagnostics(next_ed, _diag_get_merged!(diag_store, loc.path))
+                lsp_client.ensure_open!(lsp_mgr, loc.path, txt, root_dir, bus)
+                _trigger_ts_parse!(ts_opt, loc.path, txt, bus)
+                rules.spawn_check_file!(root_dir, loc.path, bus)
+                (next_ed, Map.new(), empty_hl)
+            }
+        },
+        Option.None => {
+            let msg = if suffix != "" { "definition not found: '${sym}' (${suffix})" } else { "definition not found: '${sym}'" }
+            (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
+        },
+    }
+}
+
+fn _fallback_ast_find_refs!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, sym: str, suffix: str) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
+    let note = if suffix != "" { " [${suffix}]" } else { "" }
+    let ast_cc = ast_db.lookup_callers_and_callees_for_file!(root_dir, ed.ctx.buf.path, sym)
+    if len(ast_cc) > 0 {
+        return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees: ${sym}${note}", ast_cc, false)), authors, ts_hl)
+    }
+    let ast_refs = ast_db.lookup_references!(root_dir, sym)
+    if len(ast_refs) > 0 {
+        return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.References, "AST References: ${sym}${note}", ast_refs, false)), authors, ts_hl)
+    }
+    let msg = if suffix != "" { "no callers/references found for '${sym}' (${suffix})" } else { "no callers/references found for '${sym}'" }
+    return (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
 }
 
 fn _trigger_ts_parse!(ts_opt: Option<ts_client.TsClient>, path: str, text: str, bus: async_jobs.BgBus) -> void {
@@ -488,7 +602,7 @@ fn _span_strictly_larger(inner_a: buffer.Pos, inner_b: buffer.Pos, outer_a: buff
     return c_start <= 0 && c_end >= 0 && (c_start < 0 || c_end > 0)
 }
 
-fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, bus: async_jobs.BgBus, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, grep_seq: Cell<i64>, ast_sel_stack: Cell<[(buffer.Pos, buffer.Pos, str)]>, apply_scratches: Cell<Map<str, ApplyScratchMeta>>) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
+fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, bus: async_jobs.BgBus, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, grep_seq: Cell<i64>, ast_sel_stack: Cell<[(buffer.Pos, buffer.Pos, str)]>, apply_scratches: Cell<Map<str, ApplyScratchMeta>>, diag_store: DiagStore) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
     let empty_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
     return match ed.ctx.pending_action {
         modal.ShellAction.None => (ed, authors, ts_hl),
@@ -554,6 +668,7 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                         let next_ed = _send_or_keep(ed, modal.EditorEvent.MarkSaved(target, msg))
                         lsp_client.did_save!(lsp_mgr, target, text)
                         _trigger_ts_parse!(ts_opt, target, text, bus)
+                        rules.spawn_check_file!(root_dir, target, bus)
                         if Str.ends_with(target, ".taza") {
                             async_jobs.spawn_taza_refresh!(target, bus)
                         }
@@ -598,13 +713,19 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
             let new_diags = if nb.is_dir {
                 []
             } else {
-                taza_db.load_diagnostics!(target)
+                let tz_ds = taza_db.load_diagnostics!(target)
+                if len(tz_ds) > 0 {
+                    _diag_set_base!(diag_store, target, tz_ds)
+                } else {
+                    _diag_get_merged!(diag_store, target)
+                }
             }
             next_ed = modal.set_diagnostics(next_ed, new_diags)
             if !nb.is_dir {
                 let txt = buffer.to_text(nb)
                 lsp_client.ensure_open!(lsp_mgr, target, txt, root_dir, bus)
                 _trigger_ts_parse!(ts_opt, target, txt, bus)
+                rules.spawn_check_file!(root_dir, target, bus)
             }
             (next_ed, new_authors, empty_hl)
         },
@@ -670,37 +791,25 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                         let (nb, _) = _load_file_buffer!(loc.path)
                         var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, target_row, 0, "def ${loc.name} @ ${loc.path}:${loc.line}"))
                         let new_authors = taza_db.load_line_authors!(loc.path)
-                        let new_diags = taza_db.load_diagnostics!(loc.path)
+                        let new_diags = _diag_set_base!(diag_store, loc.path, taza_db.load_diagnostics!(loc.path))
                         next_ed = modal.set_diagnostics(next_ed, new_diags)
                         lsp_client.ensure_open!(lsp_mgr, loc.path, buffer.to_text(nb), root_dir, bus)
+                        rules.spawn_check_file!(root_dir, loc.path, bus)
                         return (next_ed, new_authors, empty_hl)
                     },
                     Option.None => {},
                 }
             }
-            if lsp_client.request_definition!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col) {
+            if lsp_client.request_definition!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col, sym) {
                 return (_send_or_keep(ed, modal.EditorEvent.SetStatus("finding definition of '${sym}'...", false)), authors, ts_hl)
             }
-            match ast_db.lookup_definition!(root_dir, sym) {
-                Option.Some(loc) => {
-                    let target_row = if loc.line > 0 {
-                        loc.line - 1
-                    } else {
-                        0
-                    }
-                    if _same_file(loc.path, ed.ctx.buf.path) {
-                        return (_send_or_keep(ed, modal.EditorEvent.JumpTo(target_row, 0, "AST def ${loc.name} @ line ${loc.line}")), authors, ts_hl)
-                    }
-                    let (nb, _) = _load_file_buffer!(loc.path)
-                    let txt = buffer.to_text(nb)
-                    var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, target_row, 0, "AST def ${loc.name} @ ${loc.path}:${loc.line}"))
-                    next_ed = modal.set_diagnostics(next_ed, [])
-                    lsp_client.ensure_open!(lsp_mgr, loc.path, txt, root_dir, bus)
-                    _trigger_ts_parse!(ts_opt, loc.path, txt, bus)
-                    (next_ed, Map.new(), empty_hl)
-                },
-                Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus("definition not found: '${sym}'", false)), authors, ts_hl),
+            let lsp_st = lsp_client.client_state!(lsp_mgr, ed.ctx.buf.path)
+            let suffix = if Str.starts_with(lsp_st, "initializing:") {
+                "${Str.substr(lsp_st, 13, len(lsp_st) - 13)} starting"
+            } else {
+                ""
             }
+            _fallback_ast_goto_def!(ed, authors, ts_hl, root_dir, sym, suffix, lsp_mgr, ts_opt, bus, diag_store)
         },
         modal.ShellAction.FindCallers(sym) => {
             if Str.ends_with(ed.ctx.buf.path, ".taza") {
@@ -709,19 +818,16 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                     return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees: ${sym}", items, false)), authors, ts_hl)
                 }
             }
-            let ast_cc = ast_db.lookup_callers_and_callees_for_file!(root_dir, ed.ctx.buf.path, sym)
-            if len(ast_cc) > 0 {
-                return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees: ${sym}", ast_cc, false)), authors, ts_hl)
-            }
             if lsp_client.request_references!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col, sym) {
                 return (_send_or_keep(ed, modal.EditorEvent.SetStatus("finding references for '${sym}'...", false)), authors, ts_hl)
             }
-            let ast_refs = ast_db.lookup_references!(root_dir, sym)
-            if len(ast_refs) > 0 {
-                (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.References, "AST References: ${sym}", ast_refs, false)), authors, ts_hl)
+            let lsp_st = lsp_client.client_state!(lsp_mgr, ed.ctx.buf.path)
+            let suffix = if Str.starts_with(lsp_st, "initializing:") {
+                "${Str.substr(lsp_st, 13, len(lsp_st) - 13)} starting"
             } else {
-                (_send_or_keep(ed, modal.EditorEvent.SetStatus("no callers/references found for '${sym}'", false)), authors, ts_hl)
+                ""
             }
+            _fallback_ast_find_refs!(ed, authors, ts_hl, root_dir, sym, suffix)
         },
         modal.ShellAction.InspectVarLifecycle(sym) => {
             let events = if Str.ends_with(ed.ctx.buf.path, ".taza") {
@@ -751,7 +857,12 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                 lsp_client.did_close!(lsp_mgr, closed_path)
             }
             let new_authors = taza_db.load_line_authors!(ed.ctx.buf.path)
-            let new_diags = taza_db.load_diagnostics!(ed.ctx.buf.path)
+            let tz_ds = taza_db.load_diagnostics!(ed.ctx.buf.path)
+            let new_diags = if len(tz_ds) > 0 {
+                _diag_set_base!(diag_store, ed.ctx.buf.path, tz_ds)
+            } else {
+                _diag_get_merged!(diag_store, ed.ctx.buf.path)
+            }
             (modal.set_diagnostics(ed, new_diags), new_authors, empty_hl)
         },
         modal.ShellAction.OpenSymbolPicker => {
@@ -795,14 +906,15 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
             }
             match rules.run_rules!(root_dir, "") {
                 Result.Ok(vs) => {
-                    let rel_cur = ast_db.rel_to_root(ed.ctx.buf.path, root_dir)
+                    let rel_cur = ast_db.rel_to_root(lsp_client.abs_path!(ed.ctx.buf.path), root_dir)
                     var cur_vs: [rules.RuleViolation] = []
                     for v in vs {
                         if v.path == rel_cur {
                             cur_vs = push(cur_vs, v)
                         }
                     }
-                    var next_ed = modal.set_diagnostics(ed, rules.violations_to_diags(cur_vs))
+                    let merged = _diag_set_rules!(diag_store, ed.ctx.buf.path, rules.violations_to_diags(cur_vs))
+                    var next_ed = modal.set_diagnostics(ed, merged)
                     if len(vs) == 0 {
                         let loaded_rs = match rules.load_rules!(root_dir) {
                             Result.Ok(rs) => len(rs),
@@ -1141,7 +1253,7 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
     }
 }
 
-fn _drain_bg_events!(ed_in: modal.Editor, authors_in: Map<i64, str>, ts_hl_in: Map<i64, [highlight.TokenSpan]>, root_dir: str, bus: async_jobs.BgBus, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, grep_seq: Cell<i64>) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
+fn _drain_bg_events!(ed_in: modal.Editor, authors_in: Map<i64, str>, ts_hl_in: Map<i64, [highlight.TokenSpan]>, root_dir: str, bus: async_jobs.BgBus, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, grep_seq: Cell<i64>, diag_store: DiagStore) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
     let bg_evs = async_jobs.bus_drain!(bus)
     var ed = ed_in
     var authors = authors_in
@@ -1157,17 +1269,19 @@ fn _drain_bg_events!(ed_in: modal.Editor, authors_in: Map<i64, str>, ts_hl_in: M
                 }
             },
             async_jobs.BgEvent.TazaRefreshed(info) => {
+                let merged = _diag_set_base!(diag_store, info.0, info.2)
                 if _same_file(info.0, ed.ctx.buf.path) {
                     authors = info.1
-                    ed = modal.set_diagnostics(ed, info.2)
+                    ed = modal.set_diagnostics(ed, merged)
                     if info.3 != "" {
                         ed = _send_or_keep(ed, modal.EditorEvent.SetStatus(info.3, len(info.2) > 0))
                     }
                 }
             },
             async_jobs.BgEvent.LspDiagnostics(info) => {
+                let merged = _diag_set_base!(diag_store, info.0, info.1)
                 if _same_file(info.0, ed.ctx.buf.path) {
-                    ed = modal.set_diagnostics(ed, info.1)
+                    ed = modal.set_diagnostics(ed, merged)
                 }
             },
             async_jobs.BgEvent.LspHover(info) => {
@@ -1180,13 +1294,27 @@ fn _drain_bg_events!(ed_in: modal.Editor, authors_in: Map<i64, str>, ts_hl_in: M
                     let (nb, _) = _load_file_buffer!(loc.0)
                     let txt = buffer.to_text(nb)
                     ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, loc.1, loc.2, "LSP def @ ${loc.0}:${loc.1 + 1}"))
+                    ed = modal.set_diagnostics(ed, _diag_get_merged!(diag_store, loc.0))
                     lsp_client.ensure_open!(lsp_mgr, loc.0, txt, root_dir, bus)
                     ts_hl = Map.new()
                     _trigger_ts_parse!(ts_opt, loc.0, txt, bus)
+                    rules.spawn_check_file!(root_dir, loc.0, bus)
                 }
+            },
+            async_jobs.BgEvent.LspDefinitionMiss(info) => {
+                let (ed2, au2, hl2) = _fallback_ast_goto_def!(ed, authors, ts_hl, root_dir, info.0, info.1, lsp_mgr, ts_opt, bus, diag_store)
+                ed = ed2
+                authors = au2
+                ts_hl = hl2
             },
             async_jobs.BgEvent.LspReferences(info) => {
                 ed = _send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.References, "References: ${info.0}", info.1, false))
+            },
+            async_jobs.BgEvent.LspReferencesMiss(info) => {
+                let (ed2, au2, hl2) = _fallback_ast_find_refs!(ed, authors, ts_hl, root_dir, info.0, info.1)
+                ed = ed2
+                authors = au2
+                ts_hl = hl2
             },
             async_jobs.BgEvent.LspCompletions(items) => {
                 ed = _send_or_keep(ed, modal.EditorEvent.ShowCompletions(items))
@@ -1199,7 +1327,9 @@ fn _drain_bg_events!(ed_in: modal.Editor, authors_in: Map<i64, str>, ts_hl_in: M
             },
             async_jobs.BgEvent.TsHighlights(info) => {
                 if _same_file(info.0, ed.ctx.buf.path) {
-                    ts_hl = info.1
+                    if len(info.1) > 0 {
+                        ts_hl = info.1
+                    }
                     rules.spawn_check_file!(root_dir, ed.ctx.buf.path, bus)
                 }
             },
@@ -1210,8 +1340,9 @@ fn _drain_bg_events!(ed_in: modal.Editor, authors_in: Map<i64, str>, ts_hl_in: M
                 }
             },
             async_jobs.BgEvent.RuleDiagnostics(info) => {
+                let merged = _diag_set_rules!(diag_store, info.0, info.1)
                 if _same_file(info.0, ed.ctx.buf.path) {
-                    ed = modal.set_diagnostics(ed, info.1)
+                    ed = modal.set_diagnostics(ed, merged)
                 }
                 if info.2 != "" {
                     ed = _send_or_keep(ed, modal.EditorEvent.SetStatus(info.2, true))
@@ -2166,15 +2297,17 @@ fn _run_dew_mutate_cli!(args: [str]) -> Result<i64, str> {
 
 fn _run_dew_hash_cli!(raw_args: [str]) -> Result<i64, str> {
     if len(raw_args) < 3 || raw_args[2] == "-h" || raw_args[2] == "--help" || raw_args[2] == "help" {
-        Io.println!("usage: dew hash [--root <dir>] [--depth N] [--verbose] [--symbols <sym1,sym2>] [paths_or_globs...]")
+        Io.println!("usage: dew hash [--root <dir>] [--depth N] [--ignore <dir,glob,...>] [--verbose] [--symbols <sym1,sym2>] [paths_or_globs...]")
         Io.println!("")
         Io.println!("Compute a formatting- and comment-insensitive semantic AST SHA-256 hash.")
         Io.println!("With --symbols \"file::fn,...\", hashes only those symbols and their transitive callees.")
+        Io.println!("Extra skip dirs/globs can also be set via DEW_HASH_IGNORE or [hash].ignore in dew.toml.")
         return Result.Ok(0)
     }
     var root_dir = oil.strip_trailing_slash(Os.cwd!())
     var symbols: [str] = []
     var patterns: [str] = []
+    var extra_ignore: [str] = []
     var depth = 6
     var verbose = false
     var i = 2
@@ -2189,6 +2322,30 @@ fn _run_dew_hash_cli!(raw_args: [str]) -> Result<i64, str> {
                 _ => {},
             }
             i += 2
+        } else if (a == "--ignore" || a == "--skip") && i + 1 < len(raw_args) {
+            for seg in Str.split(raw_args[i + 1], ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    extra_ignore = push(extra_ignore, t)
+                }
+            }
+            i += 2
+        } else if Str.starts_with(a, "--ignore=") {
+            for seg in Str.split(Str.substr(a, 9, len(a) - 9), ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    extra_ignore = push(extra_ignore, t)
+                }
+            }
+            i += 1
+        } else if Str.starts_with(a, "--skip=") {
+            for seg in Str.split(Str.substr(a, 7, len(a) - 7), ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    extra_ignore = push(extra_ignore, t)
+                }
+            }
+            i += 1
         } else if (a == "--symbols" || a == "-s") && i + 1 < len(raw_args) {
             for seg in Str.split(raw_args[i + 1], ",") {
                 let t = Str.trim(seg)
@@ -2218,7 +2375,7 @@ fn _run_dew_hash_cli!(raw_args: [str]) -> Result<i64, str> {
     let res = if len(symbols) > 0 {
         sem_hash.hash_symbols!(root_dir, symbols, depth)?
     } else if len(patterns) > 0 {
-        sem_hash.hash_paths!(root_dir, patterns)?
+        sem_hash.hash_paths_with_ignore!(root_dir, patterns, extra_ignore)?
     } else {
         return Result.Err("dew hash requires file/glob paths or --symbols")
     }
@@ -2478,9 +2635,11 @@ fn run!() -> Result<i64, str> {
     }
     var authors = taza_db.load_line_authors!(effective_path)
     var ts_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
-    let init_diags = taza_db.load_diagnostics!(effective_path)
+    let diag_store = _diag_store_new!()
+    let init_diags = _diag_set_base!(diag_store, effective_path, taza_db.load_diagnostics!(effective_path))
     if !initial_buf.is_dir && effective_path != "" {
         _trigger_ts_parse!(ts_opt, effective_path, buffer.to_text(initial_buf), bus)
+        rules.spawn_check_file!(root_dir, effective_path, bus)
     }
     if !no_lsp {
         match resumed_opt {
@@ -2625,7 +2784,7 @@ fn run!() -> Result<i64, str> {
                             _trigger_ts_parse!(ts_opt, ed.ctx.buf.path, txt, bus)
                         }
                     }
-                    let (post_ed, post_authors, post_hl) = _handle_shell_action!(ed, authors, ts_hl, root_dir, bus, lsp_mgr, ts_opt, grep_seq, ast_sel_stack, apply_scratches)
+                    let (post_ed, post_authors, post_hl) = _handle_shell_action!(ed, authors, ts_hl, root_dir, bus, lsp_mgr, ts_opt, grep_seq, ast_sel_stack, apply_scratches, diag_store)
                     ed = post_ed
                     authors = post_authors
                     ts_hl = post_hl
@@ -2648,7 +2807,12 @@ fn run!() -> Result<i64, str> {
                         ed = modal.set_diagnostics(ed, if ed.ctx.buf.is_dir {
                             []
                         } else {
-                            taza_db.load_diagnostics!(last_path)
+                            let tz_ds = taza_db.load_diagnostics!(last_path)
+                            if len(tz_ds) > 0 {
+                                _diag_set_base!(diag_store, last_path, tz_ds)
+                            } else {
+                                _diag_get_merged!(diag_store, last_path)
+                            }
                         })
                         ed = modal.set_git_base(ed, _load_git_base_lines!(root_dir, last_path, ed.ctx.buf.is_dir))
                         ed = modal.apply_resize(ed, sz.cols, sz.rows)
@@ -2658,6 +2822,7 @@ fn run!() -> Result<i64, str> {
                                 lsp_client.ensure_open!(lsp_mgr, last_path, txt, root_dir, bus)
                             }
                             _trigger_ts_parse!(ts_opt, last_path, txt, bus)
+                            rules.spawn_check_file!(root_dir, last_path, bus)
                         }
                         if durable_flag {
                             session_store.save!(spaths, session_dir, ed)
@@ -2665,7 +2830,7 @@ fn run!() -> Result<i64, str> {
                     } else if durable_flag && edited {
                         session_store.save!(spaths, session_dir, ed)
                     }
-                    let (bg_ed, bg_authors, bg_hl) = _drain_bg_events!(ed, authors, ts_hl, root_dir, bus, lsp_mgr, ts_opt, grep_seq)
+                    let (bg_ed, bg_authors, bg_hl) = _drain_bg_events!(ed, authors, ts_hl, root_dir, bus, lsp_mgr, ts_opt, grep_seq, diag_store)
                     ed = bg_ed
                     authors = bg_authors
                     ts_hl = bg_hl
