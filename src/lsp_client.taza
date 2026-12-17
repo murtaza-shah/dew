@@ -21,6 +21,7 @@ pub struct LspClient {
     pending_opens: Cell<[str]>,
     ready: Cell<bool>,
     alive: Cell<bool>,
+    last_stderr: Cell<str>,
 }
 
 pub struct LspManager {
@@ -839,7 +840,29 @@ fn _spawn_reader!(client: LspClient, bus: async_jobs.BgBus) -> void {
             n > 0
         })
         if had_pending {
-            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP exited unexpectedly: ${client.server_name}"))
+            let err_tail = Str.trim(cell_get!(client.last_stderr))
+            let detail = if err_tail != "" { " (${err_tail})" } else { "" }
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP exited unexpectedly: ${client.server_name}${detail}"))
+        }
+    }
+}
+
+fn _spawn_stderr_reader!(client: LspClient) -> void {
+    let _t = spawn || {
+        while true {
+            match Os.proc_read_err_line!(client.proc) {
+                Result.Ok(opt) => match opt {
+                    Option.Some(ln) => {
+                        let t = Str.trim(ln)
+                        if t != "" {
+                            let short = if len(t) > 120 { Str.substr(t, 0, 119) + "…" } else { t }
+                            cell_set!(client.last_stderr, short)
+                        }
+                    },
+                    Option.None => break,
+                },
+                Result.Err(_) => break,
+            }
         }
     }
 }
@@ -865,11 +888,12 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
         Option.Some(spec) => spec,
         Option.None => return Option.None,
     }
-    let proc_spec = if root_dir != "" {
+    let base_spec = if root_dir != "" {
         Os.cmd(cmd, argv) |> Os.with_cwd(root_dir)
     } else {
         Os.cmd(cmd, argv)
     }
+    let proc_spec = base_spec |> Os.with_piped_stderr
     let proc = match Os.spawn_proc_with!(proc_spec) {
         Result.Ok(p) => p,
         Result.Err(_) => return Option.None,
@@ -888,11 +912,13 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
         pending_opens: cell_new!(empty_o),
         ready: cell_new!(false),
         alive: cell_new!(true),
+        last_stderr: cell_new!(""),
     }
     let _ = Sync.with_mutex!(mgr.mu, || {
         cell_set!(mgr.clients, Map.set(cell_get!(mgr.clients), lang_id, client))
         0
     })
+    _spawn_stderr_reader!(client)
     _spawn_reader!(client, bus)
     let abs_root = abs_path!(root_dir)
     let root_uri = path_to_uri(abs_root)
@@ -1101,6 +1127,11 @@ pub fn status_summary!(mgr: LspManager) -> str {
         if cell_get!(c.alive) {
             let st_tag = if cell_get!(c.ready) { "" } else { " (starting)" }
             names = push(names, "${c.lang_id}:${c.server_name}${st_tag}")
+        } else {
+            let err_tail = Str.trim(cell_get!(c.last_stderr))
+            if err_tail != "" {
+                names = push(names, "${c.lang_id}:${c.server_name} (exited: ${err_tail})")
+            }
         }
     }
     var existing_dirs: [str] = []
@@ -1223,6 +1254,7 @@ fn test_jdtls_workspace_dir_and_lsp_handshake!() -> void {
         pending_opens: cell_new!(empty_o),
         ready: cell_new!(false),
         alive: cell_new!(true),
+        last_stderr: cell_new!(""),
     }
     let _ = Sync.with_mutex!(mgr.mu, || {
         cell_set!(mgr.clients, Map.set(cell_get!(mgr.clients), "java", client))

@@ -272,8 +272,9 @@ pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], 
     // Enforce engine-level read-only safety for Tier 2 SQL rules!
     let _ = Db.exec!(db, "PRAGMA query_only = ON")
     for rule in rules {
-        // Tier 1a: forbid_import
-        if rule.forbid_import != "" {
+        // Tier 1a: forbid_import (supports string or array of strings!)
+        let forbid_imps = if len(rule.forbid_imports) > 0 { rule.forbid_imports } else if rule.forbid_import != "" { [rule.forbid_import] } else { [] }
+        if len(forbid_imps) > 0 {
             let stmt = taza_db_prepare!(db, "SELECT f.path, n.start_line, n.start_col, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.kind IN ('import_statement','import_from_statement','import_declaration','import_spec','preproc_include','use_declaration') AND n.name != '' ORDER BY f.path, n.start_line")
             while taza_db_step!(stmt) == 1 {
                 let rel = taza_db_col_str(stmt, 0)
@@ -286,7 +287,14 @@ pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], 
                 if !rules_parse.rule_applies_to(rule, rel) {
                     continue
                 }
-                if _import_matches(mod_name, rule.forbid_import) {
+                var matched_imp = false
+                for fi in forbid_imps {
+                    if _import_matches(mod_name, fi) {
+                        matched_imp = true
+                        break
+                    }
+                }
+                if matched_imp {
                     let msg = _default_msg(rule, "forbidden import '${mod_name}'")
                     out = push(out, RuleViolation {
                         rule_name: rule.name,
@@ -299,8 +307,9 @@ pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], 
                 }
             }
         }
-        // Tier 1b: forbid_call
-        if rule.forbid_call != "" {
+        // Tier 1b: forbid_call (supports string or array of strings!)
+        let forbid_cs = if len(rule.forbid_calls) > 0 { rule.forbid_calls } else if rule.forbid_call != "" { [rule.forbid_call] } else { [] }
+        if len(forbid_cs) > 0 {
             let stmt = taza_db_prepare!(db, "SELECT f.path, n.start_line, n.start_col, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.kind IN ('call_expression','function_call','method_invocation','call') AND n.name != '' ORDER BY f.path, n.start_line")
             while taza_db_step!(stmt) == 1 {
                 let rel = taza_db_col_str(stmt, 0)
@@ -313,7 +322,14 @@ pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], 
                 if !rules_parse.rule_applies_to(rule, rel) {
                     continue
                 }
-                if _call_matches(callee, rule.forbid_call) {
+                var matched_c = false
+                for fc in forbid_cs {
+                    if _call_matches(callee, fc) {
+                        matched_c = true
+                        break
+                    }
+                }
+                if matched_c {
                     let msg = _default_msg(rule, "forbidden call '${callee}'")
                     out = push(out, RuleViolation {
                         rule_name: rule.name,
@@ -326,10 +342,11 @@ pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], 
                 }
             }
         }
-        // Tier 1c: forbid_kind (any Tree-sitter AST node kind, e.g. 'debugger_statement', 'unsafe_block', 'goto_statement')
-        if rule.forbid_kind != "" {
+        // Tier 1c: forbid_kind (supports string or array of strings!)
+        let forbid_ks = if len(rule.forbid_kinds) > 0 { rule.forbid_kinds } else if rule.forbid_kind != "" { [rule.forbid_kind] } else { [] }
+        for fk in forbid_ks {
             let stmt = taza_db_prepare!(db, "SELECT f.path, n.start_line, n.start_col, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.kind = ?1 ORDER BY f.path, n.start_line")
-            taza_db_bind_str!(stmt, 1, rule.forbid_kind)
+            taza_db_bind_str!(stmt, 1, fk)
             while taza_db_step!(stmt) == 1 {
                 let rel = taza_db_col_str(stmt, 0)
                 let ln = taza_db_col_i64(stmt, 1)
@@ -340,7 +357,7 @@ pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], 
                 if !rules_parse.rule_applies_to(rule, rel) {
                     continue
                 }
-                let msg = _default_msg(rule, "forbidden AST node '${rule.forbid_kind}'")
+                let msg = _default_msg(rule, "forbidden AST node '${fk}'")
                 out = push(out, RuleViolation {
                     rule_name: rule.name,
                     path: rel,

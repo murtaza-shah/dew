@@ -1,18 +1,29 @@
 import std.Conv
+import std.Map
 import std.Str
+import std.Toml
 
 // Declarative (Tier 1) and read-only SQL (Tier 2) architecture rule parsed from dew.toml [[rule]] blocks.
+// Supports both single strings and TOML arrays for files, except, symbols, forbid_import, forbid_call, forbid_kind, forbid_reaches, unless_calls!
 pub struct ArchRule {
     name: str,
     files: str,
+    files_list: [str],
     except: str,
+    except_list: [str],
     symbols: str,
+    symbols_list: [str],
     severity: i64,
     forbid_import: str,
+    forbid_imports: [str],
     forbid_call: str,
+    forbid_calls: [str],
     forbid_reaches: str,
+    forbid_reaches_list: [str],
     unless_calls: str,
+    unless_calls_list: [str],
     forbid_kind: str,
+    forbid_kinds: [str],
     max_fn_lines: i64,
     max_reassignments: i64,
     forbid_cycles: bool,
@@ -26,14 +37,22 @@ pub fn empty_rule() -> ArchRule {
     return ArchRule {
         name: "",
         files: "**",
+        files_list: ["**"],
         except: "",
+        except_list: [],
         symbols: "",
+        symbols_list: [],
         severity: 1,
         forbid_import: "",
+        forbid_imports: [],
         forbid_call: "",
+        forbid_calls: [],
         forbid_reaches: "",
+        forbid_reaches_list: [],
         unless_calls: "",
+        unless_calls_list: [],
         forbid_kind: "",
+        forbid_kinds: [],
         max_fn_lines: 0,
         max_reassignments: -1,
         forbid_cycles: false,
@@ -42,52 +61,6 @@ pub fn empty_rule() -> ArchRule {
         sql_query: "",
         message: "",
     }
-}
-
-fn _strip_inline_comment(raw: str) -> str {
-    var in_dq = false
-    var in_sq = false
-    var esc = false
-    let n = len(raw)
-    var i = 0
-    while i < n {
-        let b = Str.byte_at(raw, i)
-        if esc {
-            esc = false
-            i += 1
-            continue
-        }
-        if b == 92 && in_dq {
-            esc = true
-            i += 1
-            continue
-        }
-        if b == 34 && !in_sq {
-            in_dq = !in_dq
-        } else if b == 39 && !in_dq {
-            in_sq = !in_sq
-        } else if b == 35 && !in_dq && !in_sq {
-            return Str.trim(Str.substr(raw, 0, i))
-        }
-        i += 1
-    }
-    return Str.trim(raw)
-}
-
-fn _unquote_basic(s: str) -> str {
-    let n = len(s)
-    if n >= 2 && Str.starts_with(s, "\"") && Str.ends_with(s, "\"") {
-        let inner = Str.substr(s, 1, n - 2)
-        var out = Str.replace(inner, "\\n", "\n")
-        out = Str.replace(out, "\\t", "\t")
-        out = Str.replace(out, "\\\"", "\"")
-        out = Str.replace(out, "\\\\", "\\")
-        return out
-    }
-    if n >= 2 && Str.starts_with(s, "'") && Str.ends_with(s, "'") {
-        return Str.substr(s, 1, n - 2)
-    }
-    return s
 }
 
 fn _parse_severity(raw: str) -> i64 {
@@ -101,209 +74,300 @@ fn _parse_severity(raw: str) -> i64 {
     return 1
 }
 
-fn _apply_field(r_in: ArchRule, key: str, val: str) -> Result<ArchRule, str> {
-    var r = r_in
-    if key == "name" {
-        r.name = val
-    } else if key == "files" {
-        r.files = val
-    } else if key == "except" {
-        r.except = val
-    } else if key == "symbols" {
-        r.symbols = val
-    } else if key == "severity" {
-        r.severity = _parse_severity(val)
-    } else if key == "forbid_import" {
-        r.forbid_import = val
-    } else if key == "forbid_call" {
-        r.forbid_call = val
-    } else if key == "forbid_reaches" {
-        r.forbid_reaches = val
-    } else if key == "unless_calls" {
-        r.unless_calls = val
-    } else if key == "forbid_kind" {
-        r.forbid_kind = val
-    } else if key == "max_fn_lines" {
-        let n = Conv.parse_i64(Str.trim(val))?
-        r.max_fn_lines = n
-    } else if key == "max_reassignments" {
-        let n = Conv.parse_i64(Str.trim(val))?
-        r.max_reassignments = n
-    } else if key == "forbid_cycles" {
-        let lv = Str.lower(Str.trim(val))
-        r.forbid_cycles = lv == "true" || lv == "1" || lv == "yes"
-    } else if key == "forbid_unused" {
-        let lv = Str.lower(Str.trim(val))
-        r.forbid_unused = lv == "true" || lv == "1" || lv == "yes"
-    } else if key == "forbid_dupes" {
-        let lv = Str.lower(Str.trim(val))
-        r.forbid_dupes = lv == "true" || lv == "1" || lv == "yes"
-    } else if key == "sql" {
-        r.sql_query = val
-    } else if key == "message" {
-        r.message = val
+fn _tbl_str(tbl: Map<str, Toml.Value>, key: str, fallback: str) -> str {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Str(s) => s,
+            _ => fallback,
+        },
+        Option.None => fallback,
     }
-    return Result.Ok(r)
 }
 
-// Pure parser for dew.toml [[rule]] blocks (supports single-line strings and multi-line """...""" / '''...''' SQL).
+fn _tbl_str_list(tbl: Map<str, Toml.Value>, key: str) -> [str] {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Str(s) => if Str.trim(s) != "" { [Str.trim(s)] } else { [] },
+            Toml.Value.Array(xs) => {
+                var out: [str] = []
+                for x in xs {
+                    match x {
+                        Toml.Value.Str(s) => {
+                            let t = Str.trim(s)
+                            if t != "" {
+                                out = push(out, t)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                out
+            },
+            _ => [],
+        },
+        Option.None => [],
+    }
+}
+
+fn _tbl_i64(tbl: Map<str, Toml.Value>, key: str, fallback: i64) -> Result<i64, str> {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Int(n) => Result.Ok(n),
+            Toml.Value.Str(s) => Conv.parse_i64(Str.trim(s)),
+            _ => Result.Err("dew.toml: '${key}' must be an integer"),
+        },
+        Option.None => Result.Ok(fallback),
+    }
+}
+
+fn _tbl_bool(tbl: Map<str, Toml.Value>, key: str, fallback: bool) -> bool {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Bool(b) => b,
+            Toml.Value.Int(n) => n != 0,
+            Toml.Value.Str(s) => {
+                let lv = Str.lower(Str.trim(s))
+                lv == "true" || lv == "1" || lv == "yes"
+            },
+            _ => fallback,
+        },
+        Option.None => fallback,
+    }
+}
+
+fn _first_or(xs: [str], fallback: str) -> str {
+    return if len(xs) > 0 { xs[0] } else { fallback }
+}
+
+// Pure spec-compliant std.Toml parser for dew.toml [[rule]] blocks.
 pub fn parse_dew_toml(raw: str) -> Result<[ArchRule], str> {
-    let lines = Str.lines(raw)
-    var rules: [ArchRule] = []
-    var in_rule = false
-    var cur = empty_rule()
-    var ml_active = false
-    var ml_key = ""
-    var ml_delim = ""
-    var ml_lines: [str] = []
-    var idx = 0
-    while idx < len(lines) {
-        let raw_line = lines[idx]
-        idx += 1
-        if ml_active {
-            let end_pos = Str.find(raw_line, ml_delim)
-            if end_pos >= 0 {
-                let head = Str.substr(raw_line, 0, end_pos)
-                if head != "" {
-                    ml_lines = push(ml_lines, head)
-                }
-                let joined = Str.trim(Str.join(ml_lines, "\n"))
-                cur = _apply_field(cur, ml_key, joined)?
-                ml_active = false
-                ml_key = ""
-                ml_delim = ""
-                ml_lines = []
-            } else {
-                ml_lines = push(ml_lines, raw_line)
-            }
-            continue
-        }
-        let trimmed = Str.trim(raw_line)
-        if trimmed == "" || Str.starts_with(trimmed, "#") {
-            continue
-        }
-        // Section header: [[rule]] or [other]
-        if Str.starts_with(trimmed, "[[") {
-            if in_rule {
-                rules = push(rules, cur)
-            }
-            let sec = _strip_inline_comment(trimmed)
-            if sec == "[[rule]]" {
-                in_rule = true
-                cur = empty_rule()
-            } else {
-                in_rule = false
-            }
-            continue
-        }
-        if Str.starts_with(trimmed, "[") {
-            if in_rule {
-                rules = push(rules, cur)
-                in_rule = false
-            }
-            continue
-        }
-        if !in_rule {
-            continue
-        }
-        let eq = Str.find(raw_line, "=")
-        if eq <= 0 {
-            continue
-        }
-        let key = Str.trim(Str.substr(raw_line, 0, eq))
-        let rhs_raw = Str.trim(Str.substr(raw_line, eq + 1, len(raw_line) - eq - 1))
-        // Triple-quoted multiline string (""" or ''')
-        if Str.starts_with(rhs_raw, "\"\"\"") || Str.starts_with(rhs_raw, "'''") {
-            let delim = Str.substr(rhs_raw, 0, 3)
-            let after = Str.substr(rhs_raw, 3, len(rhs_raw) - 3)
-            let close_pos = Str.find(after, delim)
-            if close_pos >= 0 {
-                let val = Str.trim(Str.substr(after, 0, close_pos))
-                cur = _apply_field(cur, key, val)?
-            } else {
-                ml_active = true
-                ml_key = key
-                ml_delim = delim
-                ml_lines = if Str.trim(after) != "" {
-                    [after]
-                } else {
-                    []
-                }
-            }
-            continue
-        }
-        let rhs = _strip_inline_comment(rhs_raw)
-        let val = _unquote_basic(rhs)
-        cur = _apply_field(cur, key, val)?
+    if Str.trim(raw) == "" {
+        return Result.Ok([])
     }
-    if ml_active {
-        return Result.Err("unterminated multiline string for '${ml_key}' in dew.toml")
+    let doc = Toml.parse(raw)?
+    let arr = match Map.get(doc, "rule") {
+        Option.Some(v) => match v {
+            Toml.Value.Array(xs) => xs,
+            Toml.Value.Table(t) => [Toml.Value.Table(t)],
+            _ => return Result.Err("dew.toml: [[rule]] must be an array of tables"),
+        },
+        Option.None => return Result.Ok([]),
     }
-    if in_rule {
-        rules = push(rules, cur)
-    }
-    // Fill default rule names if omitted
     var out: [ArchRule] = []
     var ri = 0
-    while ri < len(rules) {
-        var r = rules[ri]
-        if r.name == "" {
-            r.name = "rule-${ri + 1}"
+    for item in arr {
+        match item {
+            Toml.Value.Table(tbl) => {
+                let raw_name = Str.trim(_tbl_str(tbl, "name", ""))
+                let name = if raw_name != "" { raw_name } else { "rule-${ri + 1}" }
+                let flist_raw = _tbl_str_list(tbl, "files")
+                let flist = if len(flist_raw) > 0 { flist_raw } else { ["**"] }
+                let elist = _tbl_str_list(tbl, "except")
+                let slist = _tbl_str_list(tbl, "symbols")
+                let ilist = _tbl_str_list(tbl, "forbid_import")
+                let clist = _tbl_str_list(tbl, "forbid_call")
+                let rlist = _tbl_str_list(tbl, "forbid_reaches")
+                let ulist = _tbl_str_list(tbl, "unless_calls")
+                let klist = _tbl_str_list(tbl, "forbid_kind")
+                let max_ln = _tbl_i64(tbl, "max_fn_lines", 0)?
+                let max_re = _tbl_i64(tbl, "max_reassignments", -1)?
+                out = push(out, ArchRule {
+                    name: name,
+                    files: _first_or(flist, "**"),
+                    files_list: flist,
+                    except: _first_or(elist, ""),
+                    except_list: elist,
+                    symbols: _first_or(slist, ""),
+                    symbols_list: slist,
+                    severity: _parse_severity(_tbl_str(tbl, "severity", "error")),
+                    forbid_import: _first_or(ilist, ""),
+                    forbid_imports: ilist,
+                    forbid_call: _first_or(clist, ""),
+                    forbid_calls: clist,
+                    forbid_reaches: _first_or(rlist, ""),
+                    forbid_reaches_list: rlist,
+                    unless_calls: _first_or(ulist, ""),
+                    unless_calls_list: ulist,
+                    forbid_kind: _first_or(klist, ""),
+                    forbid_kinds: klist,
+                    max_fn_lines: max_ln,
+                    max_reassignments: max_re,
+                    forbid_cycles: _tbl_bool(tbl, "forbid_cycles", false),
+                    forbid_unused: _tbl_bool(tbl, "forbid_unused", false),
+                    forbid_dupes: _tbl_bool(tbl, "forbid_dupes", false),
+                    sql_query: Str.trim(_tbl_str(tbl, "sql", "")),
+                    message: _tbl_str(tbl, "message", ""),
+                })
+                ri += 1
+            },
+            _ => return Result.Err("dew.toml: each [[rule]] entry must be a table"),
         }
-        out = push(out, r)
-        ri += 1
     }
     return Result.Ok(out)
 }
 
-// Pure path glob matcher supporting ** (cross-dir), * (within segment), and ? (single non-slash char).
-fn _glob_match_at(pat: str, pi: i64, text: str, ti: i64) -> bool {
+// Linear, fuzz-safe pure glob matcher supporting ** (cross-dir), * (segment), ?, [abc]/[a-z]/[!a-z], and {a,b}.
+fn _match_char_class(pat: str, start: i64, ch: i64) -> (bool, i64) {
     let pn = len(pat)
-    let tn = len(text)
-    if pi >= pn {
-        return ti >= tn
+    var i = start + 1
+    var neg = false
+    if i < pn && (Str.byte_at(pat, i) == 33 || Str.byte_at(pat, i) == 94) {
+        neg = true
+        i += 1
     }
-    // Check "**" wildcard
-    if pi + 1 < pn && Str.byte_at(pat, pi) == 42 && Str.byte_at(pat, pi + 1) == 42 {
-        var next_pi = pi + 2
-        // Handle "**/" matching zero or more directories
-        if next_pi < pn && Str.byte_at(pat, next_pi) == 47 {
-            if _glob_match_at(pat, next_pi + 1, text, ti) {
-                return true
+    var matched = false
+    var first = true
+    while i < pn {
+        let b = Str.byte_at(pat, i)
+        if b == 93 && !first {
+            return (if neg { !matched } else { matched }, i + 1)
+        }
+        first = false
+        if i + 2 < pn && Str.byte_at(pat, i + 1) == 45 && Str.byte_at(pat, i + 2) != 93 {
+            let hi = Str.byte_at(pat, i + 2)
+            if ch >= b && ch <= hi {
+                matched = true
             }
+            i += 3
+        } else {
+            if ch == b {
+                matched = true
+            }
+            i += 1
         }
-        if _glob_match_at(pat, next_pi, text, ti) {
-            return true
-        }
-        if ti < tn {
-            return _glob_match_at(pat, pi, text, ti + 1)
-        }
-        return false
     }
-    // Single "*" matches any char except '/'
-    if Str.byte_at(pat, pi) == 42 {
-        if _glob_match_at(pat, pi + 1, text, ti) {
-            return true
-        }
-        if ti < tn && Str.byte_at(text, ti) != 47 {
-            return _glob_match_at(pat, pi, text, ti + 1)
-        }
-        return false
-    }
-    if ti >= tn {
-        return false
-    }
-    // '?' matches single non-slash char
-    if Str.byte_at(pat, pi) == 63 {
-        if Str.byte_at(text, ti) == 47 {
+    return (false, start + 1)
+}
+
+fn _match_seg_linear(pat: str, seg: str) -> bool {
+    let pn = len(pat)
+    let sn = len(seg)
+    var pi = 0
+    var si = 0
+    var star_pi = -1
+    var star_si = -1
+    while si < sn {
+        if pi < pn && Str.byte_at(pat, pi) == 42 {
+            star_pi = pi
+            star_si = si
+            pi += 1
+        } else if pi < pn && Str.byte_at(pat, pi) == 63 {
+            pi += 1
+            si += 1
+        } else if pi < pn && Str.byte_at(pat, pi) == 91 {
+            let (ok, next_pi) = _match_char_class(pat, pi, Str.byte_at(seg, si))
+            if ok {
+                pi = next_pi
+                si += 1
+            } else if star_pi >= 0 {
+                star_si += 1
+                si = star_si
+                pi = star_pi + 1
+            } else {
+                return false
+            }
+        } else if pi < pn && Str.byte_at(pat, pi) == Str.byte_at(seg, si) {
+            pi += 1
+            si += 1
+        } else if star_pi >= 0 {
+            star_si += 1
+            si = star_si
+            pi = star_pi + 1
+        } else {
             return false
         }
-        return _glob_match_at(pat, pi + 1, text, ti + 1)
     }
-    if Str.byte_at(pat, pi) == Str.byte_at(text, ti) {
-        return _glob_match_at(pat, pi + 1, text, ti + 1)
+    while pi < pn && Str.byte_at(pat, pi) == 42 {
+        pi += 1
     }
-    return false
+    return pi == pn
+}
+
+fn _match_segments_linear(psegs: [str], ssegs: [str]) -> bool {
+    let pn = len(psegs)
+    let sn = len(ssegs)
+    var pi = 0
+    var si = 0
+    var star_pi = -1
+    var star_si = -1
+    while si < sn {
+        if pi < pn && psegs[pi] == "**" {
+            star_pi = pi
+            star_si = si
+            pi += 1
+        } else if pi < pn && _match_seg_linear(psegs[pi], ssegs[si]) {
+            pi += 1
+            si += 1
+        } else if star_pi >= 0 {
+            star_si += 1
+            si = star_si
+            pi = star_pi + 1
+        } else {
+            return false
+        }
+    }
+    while pi < pn && psegs[pi] == "**" {
+        pi += 1
+    }
+    return pi == pn
+}
+
+fn _expand_braces(pat: str, limit: i64, depth: i64) -> [str] {
+    if depth >= 4 {
+        return [pat]
+    }
+    let open = Str.find(pat, "{")
+    if open < 0 {
+        return [pat]
+    }
+    // Find matching '}'
+    var bal = 0
+    var close = -1
+    var i = open
+    let n = len(pat)
+    while i < n {
+        let b = Str.byte_at(pat, i)
+        if b == 123 { bal += 1 }
+        else if b == 125 {
+            bal -= 1
+            if bal == 0 {
+                close = i
+                break
+            }
+        }
+        i += 1
+    }
+    if close < 0 {
+        return [pat]
+    }
+    let pre = Str.substr(pat, 0, open)
+    let inner = Str.substr(pat, open + 1, close - open - 1)
+    let suf = Str.substr(pat, close + 1, n - close - 1)
+    var alts: [str] = []
+    var start = 0
+    var d = 0
+    var k = 0
+    let in_len = len(inner)
+    while k < in_len {
+        let b = Str.byte_at(inner, k)
+        if b == 123 { d += 1 }
+        else if b == 125 && d > 0 { d -= 1 }
+        else if b == 44 && d == 0 {
+            alts = push(alts, Str.substr(inner, start, k - start))
+            start = k + 1
+        }
+        k += 1
+    }
+    alts = push(alts, Str.substr(inner, start, in_len - start))
+    var out: [str] = []
+    for alt in alts {
+        if len(out) >= limit { break }
+        for sub in _expand_braces(pre + alt + suf, limit - len(out), depth + 1) {
+            if len(out) >= limit { break }
+            out = push(out, sub)
+        }
+    }
+    return out
 }
 
 pub fn glob_match(pattern: str, path: str) -> bool {
@@ -311,15 +375,38 @@ pub fn glob_match(pattern: str, path: str) -> bool {
     if p == "" || p == "**" || p == "*" {
         return true
     }
-    return _glob_match_at(p, 0, path, 0)
+    let ssegs = Str.split(path, "/")
+    for alt in _expand_braces(p, 64, 0) {
+        if _match_segments_linear(Str.split(alt, "/"), ssegs) {
+            return true
+        }
+    }
+    return false
 }
 
 pub fn rule_applies_to(rule: ArchRule, rel_path: str) -> bool {
-    if !glob_match(rule.files, rel_path) {
+    var matched_file = false
+    let flist = if len(rule.files_list) > 0 { rule.files_list } else { [rule.files] }
+    for fp in flist {
+        if glob_match(fp, rel_path) {
+            matched_file = true
+            break
+        }
+    }
+    if !matched_file {
         return false
     }
-    if rule.except != "" && glob_match(rule.except, rel_path) {
-        return false
+    let elist = if len(rule.except_list) > 0 {
+        rule.except_list
+    } else if rule.except != "" {
+        [rule.except]
+    } else {
+        []
+    }
+    for ep in elist {
+        if ep != "" && glob_match(ep, rel_path) {
+            return false
+        }
     }
     return true
 }
@@ -474,7 +561,15 @@ expect {
 }
 
 expect {
-    glob_match("src/core/**", "src/core/math.ts") && glob_match("src/core/**", "src/core/a/b.ts") && !glob_match("src/core/**", "src/shell/io.ts") && glob_match("src/**/test_*.py", "src/test_app.py") && glob_match("src/**/test_*.py", "src/sub/test_app.py")
+    glob_match("src/core/**", "src/core/math.ts") && glob_match("src/core/**", "src/core/a/b.ts") && !glob_match("src/core/**", "src/shell/io.ts") && glob_match("src/**/test_*.py", "src/test_app.py") && glob_match("src/**/test_*.py", "src/sub/test_app.py") && glob_match("src/**/*.{ts,tsx}", "src/ui/App.tsx") && !glob_match("src/**/*.{ts,tsx}", "src/ui/App.py") && glob_match("src/[a-c]*.taza", "src/beta.taza") && !glob_match("src/[a-c]*.taza", "src/zeta.taza")
+}
+
+expect {
+    let toml = "[[rule]]\nname = \"multi\"\nfiles = [\"src/core/**/*.{ts,tsx}\", \"lib/**/*.py\"]\nforbid_import = [\"fs\", \"child_process\"]\nforbid_call = [\"eval\", \"exec\"]\n"
+    match parse_dew_toml(toml) {
+        Result.Ok(rs) => len(rs) == 1 && len(rs[0].files_list) == 2 && len(rs[0].forbid_imports) == 2 && len(rs[0].forbid_calls) == 2 && rule_applies_to(rs[0], "src/core/a.tsx") && rule_applies_to(rs[0], "lib/x/y.py") && !rule_applies_to(rs[0], "src/web/a.ts"),
+        Result.Err(_) => false,
+    }
 }
 
 expect {
