@@ -588,33 +588,27 @@ pub fn run_mutation_suite_with!(root_dir: str, test_cmd: str, mutants: [mutate.M
     } else {
         jobs
     }
-    // 2. Execute mutants in parallel across isolated symlink-overlay workspaces
-    let mu = Sync.mutex_new!()
-    let next_idx = cell_new!(0)
+    // 2. Execute mutants in parallel across isolated symlink-overlay workspaces (race-free Sync.Locked<T>)
+    let next_idx = Sync.locked_new!(0)
     let empty_res: Map<i64, mutate.MutantResult> = Map.new()
-    let res_map = cell_new!(empty_res)
+    let res_map = Sync.locked_new!(empty_res)
     var tasks: [Task<i64>] = []
     for _ in n_workers {
         let t = spawn || {
             while true {
-                let my_i = Sync.with_mutex!(mu, || {
-                    let cur = cell_get!(next_idx)
+                let my_i = Sync.with_lock!(next_idx, |cur| {
                     if cur >= n {
-                        return -1
+                        (cur, -1)
+                    } else {
+                        (cur + 1, cur)
                     }
-                    cell_set!(next_idx, cur + 1)
-                    cur
                 })
                 if my_i < 0 {
                     break
                 }
                 let m = mutants[my_i]
                 let r = _eval_single_mutant!(root_dir, test_cmd, eff_timeout, m, sandbox, allow_net)
-                let _ = Sync.with_mutex!(mu, || {
-                    let cur_m = cell_get!(res_map)
-                    cell_set!(res_map, Map.set(cur_m, my_i, r))
-                    0
-                })
+                let _ = Sync.update_lock!(res_map, |cur_m| Map.set(cur_m, my_i, r))
             }
             0
         }
@@ -624,7 +618,7 @@ pub fn run_mutation_suite_with!(root_dir: str, test_cmd: str, mutants: [mutate.M
         let _ = task_join!(t)
     }
     // Reassemble results in deterministic mutant order
-    let final_map = cell_get!(res_map)
+    let final_map = Sync.get_lock!(res_map)
     var ordered: [mutate.MutantResult] = []
     var killed = 0
     var survived = 0

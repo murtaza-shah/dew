@@ -37,6 +37,7 @@ import std.Io
 import std.Map
 import std.Os
 import std.Str
+import std.Sync
 import std.Term
 import std.Time
 import sym_locks_store
@@ -203,17 +204,23 @@ fn _same_file(a: str, b: str) -> bool {
     return a == b || Str.ends_with(a, "/${b}") || Str.ends_with(b, "/${a}")
 }
 
+struct _DiagState {
+    base_by_file: Map<str, [types.DiagItem]>,
+    rule_by_file: Map<str, [types.DiagItem]>,
+}
+
 struct DiagStore {
-    base_by_file: Cell<Map<str, [types.DiagItem]>>,
-    rule_by_file: Cell<Map<str, [types.DiagItem]>>,
+    state: Sync.Locked<_DiagState>,
 }
 
 fn _diag_store_new!() -> DiagStore {
     let empty_a: Map<str, [types.DiagItem]> = Map.new()
     let empty_b: Map<str, [types.DiagItem]> = Map.new()
     return DiagStore {
-        base_by_file: cell_new!(empty_a),
-        rule_by_file: cell_new!(empty_b),
+        state: Sync.locked_new!(_DiagState {
+            base_by_file: empty_a,
+            rule_by_file: empty_b,
+        }),
     }
 }
 
@@ -252,9 +259,11 @@ fn _diag_set_base!(ds: DiagStore, path: str, items: [types.DiagItem]) -> [types.
     if k == "" {
         return items
     }
-    cell_set!(ds.base_by_file, Map.set(cell_get!(ds.base_by_file), k, items))
-    let rds = Map.get_or(cell_get!(ds.rule_by_file), k, [])
-    return _diag_merge(items, rds)
+    return Sync.with_lock!(ds.state, |st| {
+        let next_base = Map.set(st.base_by_file, k, items)
+        let rds = Map.get_or(st.rule_by_file, k, [])
+        (_DiagState { ..st, base_by_file: next_base }, _diag_merge(items, rds))
+    })
 }
 
 fn _diag_set_rules!(ds: DiagStore, path: str, items: [types.DiagItem]) -> [types.DiagItem] {
@@ -262,9 +271,11 @@ fn _diag_set_rules!(ds: DiagStore, path: str, items: [types.DiagItem]) -> [types
     if k == "" {
         return items
     }
-    cell_set!(ds.rule_by_file, Map.set(cell_get!(ds.rule_by_file), k, items))
-    let bds = Map.get_or(cell_get!(ds.base_by_file), k, [])
-    return _diag_merge(bds, items)
+    return Sync.with_lock!(ds.state, |st| {
+        let next_rules = Map.set(st.rule_by_file, k, items)
+        let bds = Map.get_or(st.base_by_file, k, [])
+        (_DiagState { ..st, rule_by_file: next_rules }, _diag_merge(bds, items))
+    })
 }
 
 fn _diag_get_merged!(ds: DiagStore, path: str) -> [types.DiagItem] {
@@ -272,9 +283,11 @@ fn _diag_get_merged!(ds: DiagStore, path: str) -> [types.DiagItem] {
     if k == "" {
         return []
     }
-    let bds = Map.get_or(cell_get!(ds.base_by_file), k, [])
-    let rds = Map.get_or(cell_get!(ds.rule_by_file), k, [])
-    return _diag_merge(bds, rds)
+    return Sync.read_lock!(ds.state, |st| {
+        let bds = Map.get_or(st.base_by_file, k, [])
+        let rds = Map.get_or(st.rule_by_file, k, [])
+        _diag_merge(bds, rds)
+    })
 }
 
 fn _fallback_ast_goto_def!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, sym: str, suffix: str, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, bus: async_jobs.BgBus, diag_store: DiagStore) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {

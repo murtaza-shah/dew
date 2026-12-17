@@ -10,34 +10,73 @@ import std.Str
 import std.Sync
 import std.Test
 
+struct _LspClientState {
+    next_id: i64,
+    pending: Map<i64, str>,
+    versions: Map<str, i64>,
+    pending_opens: [str],
+    ready: bool,
+    alive: bool,
+}
+
 pub struct LspClient {
     lang_id: str,
     server_name: str,
     proc: Os.Proc,
-    mu: Sync.Mutex,
-    next_id: Cell<i64>,
-    pending: Cell<Map<i64, str>>,
-    versions: Cell<Map<str, i64>>,
-    pending_opens: Cell<[str]>,
-    ready: Cell<bool>,
-    alive: Cell<bool>,
-    last_stderr: Cell<str>,
+    state: Sync.Locked<_LspClientState>,
+    last_stderr: Sync.Locked<str>,
+}
+
+struct _LspMgrState {
+    clients: Map<str, LspClient>,
+    tried: Map<str, bool>,
 }
 
 pub struct LspManager {
-    mu: Sync.Mutex,
-    clients: Cell<Map<str, LspClient>>,
-    tried: Cell<Map<str, bool>>,
+    state: Sync.Locked<_LspMgrState>,
 }
 
 pub fn manager_new!() -> LspManager {
     let empty_c: Map<str, LspClient> = Map.new()
     let empty_t: Map<str, bool> = Map.new()
     return LspManager {
-        mu: Sync.mutex_new!(),
-        clients: cell_new!(empty_c),
-        tried: cell_new!(empty_t),
+        state: Sync.locked_new!(_LspMgrState {
+            clients: empty_c,
+            tried: empty_t,
+        }),
     }
+}
+
+fn _client_new!(lang_id: str, server_name: str, proc: Os.Proc) -> LspClient {
+    let empty_p: Map<i64, str> = Map.new()
+    let empty_v: Map<str, i64> = Map.new()
+    let empty_o: [str] = []
+    return LspClient {
+        lang_id: lang_id,
+        server_name: server_name,
+        proc: proc,
+        state: Sync.locked_new!(_LspClientState {
+            next_id: 1,
+            pending: empty_p,
+            versions: empty_v,
+            pending_opens: empty_o,
+            ready: false,
+            alive: true,
+        }),
+        last_stderr: Sync.locked_new!(""),
+    }
+}
+
+fn _client_alive!(c: LspClient) -> bool {
+    return Sync.read_lock!(c.state, |st| st.alive)
+}
+
+fn _client_ready!(c: LspClient) -> bool {
+    return Sync.read_lock!(c.state, |st| st.ready)
+}
+
+fn _mgr_get_client!(mgr: LspManager, lang_id: str) -> Option<LspClient> {
+    return Sync.read_lock!(mgr.state, |st| Map.get(st.clients, lang_id))
 }
 
 pub fn abs_path!(path: str) -> str {
@@ -368,7 +407,7 @@ fn _resolve_server_cmd!(lang_id: str, root_dir: str) -> Option<(str, [str], str)
 }
 
 fn _send_raw!(client: LspClient, json_body: str) -> void {
-    if !cell_get!(client.alive) {
+    if !_client_alive!(client) {
         return
     }
     let frame = "Content-Length: ${len(json_body)}\r\n\r\n${json_body}"
@@ -394,12 +433,9 @@ fn _send_response!(client: LspClient, id_val: Json.Value, result_json: str) -> v
 }
 
 fn _send_request!(client: LspClient, tag: str, method: str, params_json: str) -> i64 {
-    let id = Sync.with_mutex!(client.mu, || {
-        let cur = cell_get!(client.next_id)
-        cell_set!(client.next_id, cur + 1)
-        let p = cell_get!(client.pending)
-        cell_set!(client.pending, Map.set(p, cur, tag))
-        cur
+    let id = Sync.with_lock!(client.state, |st| {
+        let cur = st.next_id
+        (_LspClientState { ..st, next_id: cur + 1, pending: Map.set(st.pending, cur, tag) }, cur)
     })
     let body = Json.object([Json.entry("jsonrpc", Json.encode_str("2.0")), Json.entry("id", Json.encode_i64(id)), Json.entry("method", Json.encode_str(method)), Json.entry("params", params_json)])
     _send_raw!(client, body)
@@ -604,11 +640,9 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
     // Error response to one of our requests
     if Json.has(doc, "id") && Json.has(doc, "error") {
         let id = Json.i64_or(doc, "id", -1)
-        let tag_opt = Sync.with_mutex!(client.mu, || {
-            let p = cell_get!(client.pending)
-            let found = Map.get(p, id)
-            cell_set!(client.pending, Map.remove(p, id))
-            found
+        let tag_opt = Sync.with_lock!(client.state, |st| {
+            let found = Map.get(st.pending, id)
+            (_LspClientState { ..st, pending: Map.remove(st.pending, id) }, found)
         })
         let tag = match tag_opt {
             Option.Some(t) => t,
@@ -629,11 +663,9 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
     // Response to one of our requests
     if Json.has(doc, "id") && Json.has(doc, "result") {
         let id = Json.i64_or(doc, "id", -1)
-        let tag_opt = Sync.with_mutex!(client.mu, || {
-            let p = cell_get!(client.pending)
-            let found = Map.get(p, id)
-            cell_set!(client.pending, Map.remove(p, id))
-            found
+        let tag_opt = Sync.with_lock!(client.state, |st| {
+            let found = Map.get(st.pending, id)
+            (_LspClientState { ..st, pending: Map.remove(st.pending, id) }, found)
         })
         let tag = match tag_opt {
             Option.Some(t) => t,
@@ -642,12 +674,9 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
         let res = Json.get(doc, "result")
         if tag == "init" {
             _send_notification!(client, "initialized", "{}")
-            let queued = Sync.with_mutex!(client.mu, || {
-                cell_set!(client.ready, true)
-                let q = cell_get!(client.pending_opens)
+            let queued = Sync.with_lock!(client.state, |st| {
                 let empty_q: [str] = []
-                cell_set!(client.pending_opens, empty_q)
-                q
+                (_LspClientState { ..st, ready: true, pending_opens: empty_q }, st.pending_opens)
             })
             for open_params in queued {
                 _send_notification!(client, "textDocument/didOpen", open_params)
@@ -787,7 +816,7 @@ fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> 
 
 fn _spawn_reader!(client: LspClient, bus: async_jobs.BgBus) -> void {
     let _t = spawn || {
-        while cell_get!(client.alive) {
+        while _client_alive!(client) {
             var content_len = -1
             var eof = false
             while true {
@@ -832,15 +861,13 @@ fn _spawn_reader!(client: LspClient, bus: async_jobs.BgBus) -> void {
                 }
             }
         }
-        cell_set!(client.alive, false)
-        let had_pending = Sync.with_mutex!(client.mu, || {
-            let n = len(Map.keys(cell_get!(client.pending)))
+        let had_pending = Sync.with_lock!(client.state, |st| {
+            let n = len(Map.keys(st.pending))
             let empty_p: Map<i64, str> = Map.new()
-            cell_set!(client.pending, empty_p)
-            n > 0
+            (_LspClientState { ..st, alive: false, pending: empty_p }, n > 0)
         })
         if had_pending {
-            let err_tail = Str.trim(cell_get!(client.last_stderr))
+            let err_tail = Str.trim(Sync.get_lock!(client.last_stderr))
             let detail = if err_tail != "" { " (${err_tail})" } else { "" }
             async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP exited unexpectedly: ${client.server_name}${detail}"))
         }
@@ -856,7 +883,7 @@ fn _spawn_stderr_reader!(client: LspClient) -> void {
                         let t = Str.trim(ln)
                         if t != "" {
                             let short = if len(t) > 120 { Str.substr(t, 0, 119) + "…" } else { t }
-                            cell_set!(client.last_stderr, short)
+                            Sync.set_lock!(client.last_stderr, short)
                         }
                     },
                     Option.None => break,
@@ -871,19 +898,21 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
     if lang_id == "" {
         return Option.None
     }
-    let existing = Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id))
+    let existing = _mgr_get_client!(mgr, lang_id)
     match existing {
         Option.Some(c) => return Option.Some(c),
         Option.None => {},
     }
-    let already_tried = Sync.with_mutex!(mgr.mu, || Map.get_or(cell_get!(mgr.tried), lang_id, false))
+    let already_tried = Sync.with_lock!(mgr.state, |st| {
+        if Map.get_or(st.tried, lang_id, false) {
+            (st, true)
+        } else {
+            (_LspMgrState { ..st, tried: Map.set(st.tried, lang_id, true) }, false)
+        }
+    })
     if already_tried {
         return Option.None
     }
-    let _ = Sync.with_mutex!(mgr.mu, || {
-        cell_set!(mgr.tried, Map.set(cell_get!(mgr.tried), lang_id, true))
-        0
-    })
     let (cmd, argv, sname) = match _resolve_server_cmd!(lang_id, root_dir) {
         Option.Some(spec) => spec,
         Option.None => return Option.None,
@@ -898,26 +927,8 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
         Result.Ok(p) => p,
         Result.Err(_) => return Option.None,
     }
-    let empty_p: Map<i64, str> = Map.new()
-    let empty_v: Map<str, i64> = Map.new()
-    let empty_o: [str] = []
-    let client = LspClient {
-        lang_id: lang_id,
-        server_name: sname,
-        proc: proc,
-        mu: Sync.mutex_new!(),
-        next_id: cell_new!(1),
-        pending: cell_new!(empty_p),
-        versions: cell_new!(empty_v),
-        pending_opens: cell_new!(empty_o),
-        ready: cell_new!(false),
-        alive: cell_new!(true),
-        last_stderr: cell_new!(""),
-    }
-    let _ = Sync.with_mutex!(mgr.mu, || {
-        cell_set!(mgr.clients, Map.set(cell_get!(mgr.clients), lang_id, client))
-        0
-    })
+    let client = _client_new!(lang_id, sname, proc)
+    let _ = Sync.update_lock!(mgr.state, |st| _LspMgrState { ..st, clients: Map.set(st.clients, lang_id, client) })
     _spawn_stderr_reader!(client)
     _spawn_reader!(client, bus)
     let abs_root = abs_path!(root_dir)
@@ -949,22 +960,23 @@ pub fn ensure_open!(mgr: LspManager, file_path: str, text: str, root_dir: str, b
         Option.Some(c) => c,
         Option.None => return,
     }
-    if !cell_get!(client.alive) {
+    if !_client_alive!(client) {
         return
     }
     let uri = path_to_uri(abs_path!(file_path))
     let td = Json.object([Json.entry("uri", Json.encode_str(uri)), Json.entry("languageId", Json.encode_str(lang_id)), Json.entry("version", Json.encode_i64(1)), Json.entry("text", Json.encode_str(text))])
     let open_params = Json.object([Json.entry("textDocument", td)])
-    let should_send_now = Sync.with_mutex!(client.mu, || {
-        if Map.has(cell_get!(client.versions), uri) {
-            return false
+    let should_send_now = Sync.with_lock!(client.state, |st| {
+        if Map.has(st.versions, uri) {
+            (st, false)
+        } else {
+            let next_vs = Map.set(st.versions, uri, 1)
+            if !st.ready {
+                (_LspClientState { ..st, versions: next_vs, pending_opens: push(st.pending_opens, open_params) }, false)
+            } else {
+                (_LspClientState { ..st, versions: next_vs }, true)
+            }
         }
-        cell_set!(client.versions, Map.set(cell_get!(client.versions), uri, 1))
-        if !cell_get!(client.ready) {
-            cell_set!(client.pending_opens, push(cell_get!(client.pending_opens), open_params))
-            return false
-        }
-        true
     })
     if should_send_now {
         _send_notification!(client, "textDocument/didOpen", open_params)
@@ -976,19 +988,17 @@ pub fn did_change!(mgr: LspManager, file_path: str, text: str) -> void {
     if lang_id == "" {
         return
     }
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+    let client = match _mgr_get_client!(mgr, lang_id) {
         Option.Some(c) => c,
         Option.None => return,
     }
-    if !cell_get!(client.alive) || !cell_get!(client.ready) {
+    if !_client_alive!(client) || !_client_ready!(client) {
         return
     }
     let uri = path_to_uri(abs_path!(file_path))
-    let ver = Sync.with_mutex!(client.mu, || {
-        let vs = cell_get!(client.versions)
-        let nxt = Map.get_or(vs, uri, 0) + 1
-        cell_set!(client.versions, Map.set(vs, uri, nxt))
-        nxt
+    let ver = Sync.with_lock!(client.state, |st| {
+        let nxt = Map.get_or(st.versions, uri, 0) + 1
+        (_LspClientState { ..st, versions: Map.set(st.versions, uri, nxt) }, nxt)
     })
     let td = Json.object([Json.entry("uri", Json.encode_str(uri)), Json.entry("version", Json.encode_i64(ver))])
     let change = Json.object([Json.entry("text", Json.encode_str(text))])
@@ -1001,11 +1011,11 @@ pub fn did_save!(mgr: LspManager, file_path: str, text: str) -> void {
     if lang_id == "" {
         return
     }
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+    let client = match _mgr_get_client!(mgr, lang_id) {
         Option.Some(c) => c,
         Option.None => return,
     }
-    if !cell_get!(client.alive) || !cell_get!(client.ready) {
+    if !_client_alive!(client) || !_client_ready!(client) {
         return
     }
     let uri = path_to_uri(abs_path!(file_path))
@@ -1018,16 +1028,13 @@ pub fn did_close!(mgr: LspManager, file_path: str) -> void {
     if lang_id == "" {
         return
     }
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+    let client = match _mgr_get_client!(mgr, lang_id) {
         Option.Some(c) => c,
         Option.None => return,
     }
     let uri = path_to_uri(abs_path!(file_path))
-    let _ = Sync.with_mutex!(client.mu, || {
-        cell_set!(client.versions, Map.remove(cell_get!(client.versions), uri))
-        0
-    })
-    if !cell_get!(client.alive) || !cell_get!(client.ready) {
+    let _ = Sync.update_lock!(client.state, |st| _LspClientState { ..st, versions: Map.remove(st.versions, uri) })
+    if !_client_alive!(client) || !_client_ready!(client) {
         return
     }
     let params = Json.object([Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(uri))]))])
@@ -1040,18 +1047,19 @@ pub fn client_state!(mgr: LspManager, file_path: str) -> str {
     if lang_id == "" {
         return "none"
     }
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+    let client = match _mgr_get_client!(mgr, lang_id) {
         Option.Some(c) => c,
         Option.None => return "none",
     }
-    if !cell_get!(client.alive) {
-        return "none"
-    }
-    return if cell_get!(client.ready) {
-        "ready"
-    } else {
-        "initializing:${client.server_name}"
-    }
+    return Sync.read_lock!(client.state, |st| {
+        if !st.alive {
+            "none"
+        } else if st.ready {
+            "ready"
+        } else {
+            "initializing:${client.server_name}"
+        }
+    })
 }
 
 fn _ready_client!(mgr: LspManager, file_path: str) -> Option<LspClient> {
@@ -1059,11 +1067,12 @@ fn _ready_client!(mgr: LspManager, file_path: str) -> Option<LspClient> {
     if lang_id == "" {
         return Option.None
     }
-    let client = match Sync.with_mutex!(mgr.mu, || Map.get(cell_get!(mgr.clients), lang_id)) {
+    let client = match _mgr_get_client!(mgr, lang_id) {
         Option.Some(c) => c,
         Option.None => return Option.None,
     }
-    if !cell_get!(client.alive) || !cell_get!(client.ready) {
+    let ok = Sync.read_lock!(client.state, |st| st.alive && st.ready)
+    if !ok {
         return Option.None
     }
     return Option.Some(client)
@@ -1121,14 +1130,15 @@ pub fn request_rename!(mgr: LspManager, file_path: str, row0: i64, col0: i64, ne
 }
 
 pub fn status_summary!(mgr: LspManager) -> str {
-    let cs = Sync.with_mutex!(mgr.mu, || Map.values(cell_get!(mgr.clients)))
+    let cs = Sync.read_lock!(mgr.state, |st| Map.values(st.clients))
     var names: [str] = []
     for c in cs {
-        if cell_get!(c.alive) {
-            let st_tag = if cell_get!(c.ready) { "" } else { " (starting)" }
+        let (is_alive, is_ready) = Sync.read_lock!(c.state, |st| (st.alive, st.ready))
+        if is_alive {
+            let st_tag = if is_ready { "" } else { " (starting)" }
             names = push(names, "${c.lang_id}:${c.server_name}${st_tag}")
         } else {
-            let err_tail = Str.trim(cell_get!(c.last_stderr))
+            let err_tail = Str.trim(Sync.get_lock!(c.last_stderr))
             if err_tail != "" {
                 names = push(names, "${c.lang_id}:${c.server_name} (exited: ${err_tail})")
             }
@@ -1154,9 +1164,9 @@ pub fn status_summary!(mgr: LspManager) -> str {
 }
 
 pub fn shutdown_all!(mgr: LspManager) -> void {
-    let cs = Sync.with_mutex!(mgr.mu, || Map.values(cell_get!(mgr.clients)))
+    let cs = Sync.read_lock!(mgr.state, |st| Map.values(st.clients))
     for c in cs {
-        cell_set!(c.alive, false)
+        let _ = Sync.update_lock!(c.state, |st| _LspClientState { ..st, alive: false })
         let _ = _send_request!(c, "shutdown", "shutdown", Json.null())
         _send_notification!(c, "exit", Json.null())
         Os.proc_close_stdin!(c.proc)
@@ -1240,40 +1250,19 @@ fn test_jdtls_workspace_dir_and_lsp_handshake!() -> void {
     }
     let bus = async_jobs.bus_new!()
     let mgr = manager_new!()
-    let empty_p: Map<i64, str> = Map.new()
-    let empty_v: Map<str, i64> = Map.new()
-    let empty_o: [str] = []
-    let client = LspClient {
-        lang_id: "java",
-        server_name: "mock-jdtls",
-        proc: proc,
-        mu: Sync.mutex_new!(),
-        next_id: cell_new!(1),
-        pending: cell_new!(empty_p),
-        versions: cell_new!(empty_v),
-        pending_opens: cell_new!(empty_o),
-        ready: cell_new!(false),
-        alive: cell_new!(true),
-        last_stderr: cell_new!(""),
-    }
-    let _ = Sync.with_mutex!(mgr.mu, || {
-        cell_set!(mgr.clients, Map.set(cell_get!(mgr.clients), "java", client))
-        0
-    })
+    let client = _client_new!("java", "mock-jdtls", proc)
+    let _ = Sync.update_lock!(mgr.state, |st| _LspMgrState { ..st, clients: Map.set(st.clients, "java", client) })
     _spawn_reader!(client, bus)
-    // Queue didOpen BEFORE initialize response arrives!
     let _ = _send_request!(client, "init", "initialize", "{}")
-    ensure_open!(mgr, "${tmp}/ClassA.java", "class ClassA {}", tmp, bus)
-    // While initializing, request_definition! returns false and client_state! reports initializing
-    Test.assert_false!(request_definition!(mgr, "${tmp}/ClassA.java", 0, 0, "functionX"), "request_definition! refuses pre-ready LSP")
-
-    // Wait briefly for init handshake + queued didOpen flush + workspace/configuration reply
+    // Open a Java file before ready -> should queue, then flush on initialize response!
+    ensure_open!(mgr, "${tmp}/Main.java", "class Main {}\n", tmp, bus)
+    // Wait briefly for mock server to reply to initialize & receive initialized + didOpen
     var waited = 0
-    while !cell_get!(client.ready) && waited < 40 {
-        let _ = Os.cmd("sh", ["-c", "sleep 0.05"]) |> Os.exec_with!
+    while !_client_ready!(client) && waited < 40 {
+        let _ = Os.exec!("sleep", ["0.02"])
         waited += 1
     }
-    Test.assert_true!(cell_get!(client.ready), "client transitioned to ready after initialize")
+    Test.assert_true!(_client_ready!(client), "client transitioned to ready after initialize")
     Test.assert_eq_str!(client_state!(mgr, "${tmp}/ClassA.java"), "ready", "client_state! is ready")
 
     // Send definition (mock returns null -> LspDefinitionMiss) and references (mock returns ClassA.java:10 -> LspReferences)

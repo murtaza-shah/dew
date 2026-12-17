@@ -319,6 +319,23 @@ pub struct TaskRunOptions {
     max_steps: i64,
 }
 
+pub struct TaskConfirmRequired {
+    task: str,
+    prompt: str,
+}
+
+pub fn format_task_error(err: trust_store.UntrustedRepo | trust_store.TrustChanged | TaskConfirmRequired | str) -> str {
+    return match err {
+        trust_store.UntrustedRepo(u) => "dew.taza is not trusted for '${u.repo}' (sha256:${Str.substr(u.closure_hash, 0, 12)}).\nInspect dew.taza and run `dew trust` to approve Tier 2 task execution.",
+        trust_store.TrustChanged(c) => {
+            let diff_txt = Str.join(c.changes, "\n  ")
+            "dew.taza changed since last approval (sha256:${Str.substr(c.closure_hash, 0, 12)}):\n  ${diff_txt}\nReview the changes and run `dew trust` to re-approve."
+        },
+        TaskConfirmRequired(q) => "task '${q.task}' requires confirmation ('${q.prompt}'); pass --yes in non-interactive mode",
+        str(msg) => msg,
+    }
+}
+
 pub fn default_task_run_options() -> TaskRunOptions {
     return TaskRunOptions {
         dry_run: false,
@@ -715,13 +732,14 @@ pub fn run_dew_taza_checks!(root_dir: str, only_rel_path: str) -> Result<[DewChe
     return Result.Ok(out)
 }
 
-// Tier 2: Run an effectful `pub fn task_*!` from dew.taza (hash-pinned trust, @depends, @depends_post, @confirm).
-pub fn run_dew_task!(
+// Tier 2 (typed composable error union): Run an effectful `pub fn task_*!` from dew.taza.
+// Propagates `trust_store.UntrustedRepo | trust_store.TrustChanged | TaskConfirmRequired | str` via `?` widening!
+pub fn run_dew_task_typed!(
     root_dir: str,
     task_name: str,
     task_args: [str],
     opts: TaskRunOptions,
-) -> Result<i64, str> {
+) -> Result<i64, trust_store.UntrustedRepo | trust_store.TrustChanged | TaskConfirmRequired | str> {
     if !has_dew_taza!(root_dir) {
         return Result.Err("no dew.taza found in ${root_dir}")
     }
@@ -749,22 +767,16 @@ pub fn run_dew_task!(
         return Result.Ok(0)
     }
 
-    // Fail-closed hash-pinned trust gate!
-    match trust_store.check_trust!(cl) {
-        trust_store.TrustStatus.Trusted => {},
-        trust_store.TrustStatus.Untrusted => {
-            return Result.Err("dew.taza is not trusted for '${cl.repo_realpath}' (sha256:${Str.substr(cl.closure_hash, 0, 12)}).\nInspect dew.taza and run `dew trust` to approve Tier 2 task execution.")
-        },
-        trust_store.TrustStatus.Changed(changes) => {
-            let diff_txt = Str.join(changes, "\n  ")
-            return Result.Err("dew.taza changed since last approval (sha256:${Str.substr(cl.closure_hash, 0, 12)}):\n  ${diff_txt}\nReview the changes and run `dew trust` to re-approve.")
-        },
-    }
+    // Fail-closed hash-pinned trust gate (widens UntrustedRepo | TrustChanged automatically via `?`!)
+    let _ = trust_store.require_trusted!(cl)?
 
     // Optional confirmation prompt (@confirm)
     if target.confirm != "" && !opts.yes {
         if !Io.is_tty!() {
-            return Result.Err("task '${target.cli_name}' requires confirmation ('${target.confirm}'); pass --yes in non-interactive mode")
+            return Result.Err(TaskConfirmRequired {
+                task: target.cli_name,
+                prompt: target.confirm,
+            })
         }
         let ans = match Io.prompt!("${target.confirm} [y/N] ") {
             Option.Some(s) => Str.lower(Str.trim(s)),
@@ -849,6 +861,19 @@ pub fn run_dew_task!(
     return Result.Ok(final_code)
 }
 
+// String-formatted convenience wrapper for CLI/editor callers.
+pub fn run_dew_task!(
+    root_dir: str,
+    task_name: str,
+    task_args: [str],
+    opts: TaskRunOptions,
+) -> Result<i64, str> {
+    return match run_dew_task_typed!(root_dir, task_name, task_args, opts) {
+        Result.Ok(code) => Result.Ok(code),
+        Result.Err(e) => Result.Err(format_task_error(e)),
+    }
+}
+
 // ==================== END-TO-END VM + SANDBOX + TRUST + CACHE TEST ====================
 fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
     match find_vm_bin!() {
@@ -903,12 +928,15 @@ fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
         Result.Err(e) => { Test.fail!("ensure_bytecode cache check: ${e}"); return },
     }
 
-    // 3. Tier 2 task is BLOCKED before `dew trust`
-    let blocked = match run_dew_task!(repo, "hello", ["world"], default_task_run_options()) {
+    // 3. Tier 2 task is BLOCKED before `dew trust` — verified structurally via composable error union!
+    let blocked = match run_dew_task_typed!(repo, "hello", ["world"], default_task_run_options()) {
         Result.Ok(_) => false,
-        Result.Err(e) => Str.contains(e, "not trusted"),
+        Result.Err(e) => match e {
+            trust_store.UntrustedRepo(u) => len(u.closure_hash) == 64,
+            _ => false,
+        },
     }
-    Test.assert_true!(blocked, "Tier 2 task blocked before dew trust")
+    Test.assert_true!(blocked, "Tier 2 task returns typed UntrustedRepo before dew trust")
 
     // 4. Approve via `dew trust` -> Tier 2 task executes cleanly via cached .tzb!
     match trust_store.approve_trust!(repo) {
@@ -921,14 +949,17 @@ fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
         Result.Err(e) => { Test.fail!("trusted task failed: ${e}"); return },
     }
 
-    // 5. Modify dew.taza -> Tier 2 task is immediately blocked with semantic diff!
+    // 5. Modify dew.taza -> Tier 2 task returns typed TrustChanged with exact semantic diff!
     let modified = script + "\npub fn task_sneaky!() -> Result<i64, str> { return Result.Ok(0) }\n"
     let _ = Fs.write_file!("${repo}/dew.taza", modified)
-    let blocked_diff = match run_dew_task!(repo, "hello", ["world"], sum_opts) {
+    let blocked_diff = match run_dew_task_typed!(repo, "hello", ["world"], sum_opts) {
         Result.Ok(_) => false,
-        Result.Err(e) => Str.contains(e, "changed since last approval") && Str.contains(e, "task_sneaky"),
+        Result.Err(e) => match e {
+            trust_store.TrustChanged(c) => Str.contains(Str.join(c.changes, "\n"), "task_sneaky"),
+            _ => false,
+        },
     }
-    Test.assert_true!(blocked_diff, "modifying dew.taza blocks Tier 2 with semantic diff naming task_sneaky")
+    Test.assert_true!(blocked_diff, "modifying dew.taza returns typed TrustChanged naming task_sneaky")
 
     // 6. Verify `dew --taza-init` template (example_dew_taza) compiles & executes cleanly in BOTH Tier 1 & Tier 2!
     let tpl_repo = "${tmp}/tpl_repo"

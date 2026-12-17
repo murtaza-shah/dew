@@ -37,6 +37,17 @@ pub enum TrustStatus {
     Changed([str]),
 }
 
+pub struct UntrustedRepo {
+    repo: str,
+    closure_hash: str,
+}
+
+pub struct TrustChanged {
+    repo: str,
+    closure_hash: str,
+    changes: [str],
+}
+
 fn _trust_dir!() -> str {
     let env_d = Str.trim(Os.env!("DEW_TRUST_DIR"))
     if env_d != "" {
@@ -228,5 +239,21 @@ pub fn check_trust!(cl: LoadedClosure) -> TrustStatus {
                 TrustStatus.Changed(_summarize_decl_changes(rec.decls, cl.decls))
             }
         },
+    }
+}
+
+// Composable typed trust gate returning `Result<bool, UntrustedRepo | TrustChanged>` for `?` widening.
+pub fn require_trusted!(cl: LoadedClosure) -> Result<bool, UntrustedRepo | TrustChanged> {
+    return match check_trust!(cl) {
+        TrustStatus.Trusted => Result.Ok(true),
+        TrustStatus.Untrusted => Result.Err(UntrustedRepo {
+            repo: cl.repo_realpath,
+            closure_hash: cl.closure_hash,
+        }),
+        TrustStatus.Changed(changes) => Result.Err(TrustChanged {
+            repo: cl.repo_realpath,
+            closure_hash: cl.closure_hash,
+            changes: changes,
+        }),
     }
 }
