@@ -1,0 +1,657 @@
+import ast_db
+import core.dew_script_parse
+import core.oil
+import core.sym_locks
+import std.Array
+import std.Crypto
+import std.Fs
+import std.Io
+import std.Json
+import std.Map
+import std.Os
+import std.Set
+import std.Store
+import std.Str
+import std.Test
+import std.Time
+import trust_store
+
+pub struct DewCheckViolation {
+    rule_name: str,
+    path: str,
+    line: i64,
+    col: i64,
+    severity: i64,
+    message: str,
+}
+
+pub struct TaskRunOptions {
+    dry_run: bool,
+    yes: bool,
+    summary_mode: bool,
+    max_steps: i64,
+}
+
+pub fn default_task_run_options() -> TaskRunOptions {
+    return TaskRunOptions {
+        dry_run: false,
+        yes: false,
+        summary_mode: false,
+        max_steps: 0,
+    }
+}
+
+fn _parent_dir(p: str) -> str {
+    let n = len(p)
+    var i = n - 1
+    while i > 0 && Str.byte_at(p, i) == 47 {
+        i -= 1
+    }
+    while i > 0 && Str.byte_at(p, i) != 47 {
+        i -= 1
+    }
+    if i <= 0 {
+        return if Str.starts_with(p, "/") { "/" } else { "" }
+    }
+    return Str.substr(p, 0, i)
+}
+
+pub fn has_dew_taza!(root_dir: str) -> bool {
+    let clean = oil.strip_trailing_slash(root_dir)
+    let p = if clean == "" || clean == "/" { "/dew.taza" } else { "${clean}/dew.taza" }
+    return Fs.is_file!(p)
+}
+
+pub fn find_dew_taza!(start_path: str) -> Option<(str, str)> {
+    var dir = oil.strip_trailing_slash(start_path)
+    if dir != "" && Fs.is_file!(dir) {
+        dir = _parent_dir(dir)
+    }
+    var hops = 0
+    while dir != "" && hops < 12 {
+        let cand = if dir == "/" { "/dew.taza" } else { "${dir}/dew.taza" }
+        if Fs.is_file!(cand) {
+            return Option.Some((cand, dir))
+        }
+        let up = _parent_dir(dir)
+        if up == dir {
+            break
+        }
+        dir = up
+        hops += 1
+    }
+    return Option.None
+}
+
+// Discover bundled VM runtime binary (`dew-vm` or `taza`) — zero clang needed!
+pub fn find_vm_bin!() -> Option<str> {
+    let env_bin = Str.trim(Os.env!("DEW_VM_BIN"))
+    if env_bin != "" && Fs.is_file!(env_bin) {
+        return Option.Some(env_bin)
+    }
+    let taza_env = Str.trim(Os.env!("TAZA_BIN"))
+    if taza_env != "" && Fs.is_file!(taza_env) {
+        return Option.Some(taza_env)
+    }
+    let argv = Os.args!()
+    if len(argv) > 0 && Str.contains(argv[0], "/") {
+        let dir = _parent_dir(argv[0])
+        if dir != "" {
+            for cand_name in ["dew-vm", "taza"] {
+                let sib = "${dir}/${cand_name}"
+                if Fs.is_file!(sib) {
+                    return Option.Some(sib)
+                }
+            }
+        }
+    }
+    match Os.which!("dew-vm") {
+        Option.Some(p) => return Option.Some(p),
+        Option.None => {},
+    }
+    match Os.which!("taza") {
+        Option.Some(p) => return Option.Some(p),
+        Option.None => {},
+    }
+    match Os.home_dir!() {
+        Option.Some(h) => {
+            let p1 = "${oil.strip_trailing_slash(h)}/.local/share/dew/bin/dew-vm"
+            if Fs.is_file!(p1) {
+                return Option.Some(p1)
+            }
+            let p2 = "${oil.strip_trailing_slash(h)}/.local/bin/taza"
+            if Fs.is_file!(p2) {
+                return Option.Some(p2)
+            }
+        },
+        Option.None => {},
+    }
+    return Option.None
+}
+
+fn _dew_roots_dir!() -> str {
+    let xdg = Str.trim(Os.env!("XDG_DATA_HOME"))
+    if xdg != "" {
+        return "${oil.strip_trailing_slash(xdg)}/dew/roots"
+    }
+    return match Os.home_dir!() {
+        Option.Some(h) => "${oil.strip_trailing_slash(h)}/.local/share/dew/roots",
+        Option.None => "/tmp/dew-roots",
+    }
+}
+
+// Compile `dew.taza` + generated shim into portable `.tzb` bytecode cached in `std.Store` (zero clang!).
+pub fn ensure_bytecode!(
+    root_dir: str,
+    cl: trust_store.LoadedClosure,
+    spec: dew_script_parse.DewScriptSpec,
+    mode: str,
+) -> Result<(str, bool), str> {
+    let vm_bin = match find_vm_bin!() {
+        Option.Some(p) => p,
+        Option.None => return Result.Err("dew.taza requires bundled `dew-vm` (or `taza`) on PATH or DEW_VM_BIN"),
+    }
+    let vm_real = match Fs.realpath!(vm_bin) {
+        Result.Ok(rp) => rp,
+        Result.Err(_) => vm_bin,
+    }
+    let vm_hash = match Fs.hash_file!(vm_real) {
+        Result.Ok(h) => h,
+        Result.Err(_) => vm_real,
+    }
+    let sdk_src = dew_script_parse.dew_sdk_source()
+    let pure_only = mode == "check"
+    let shim_src = if pure_only {
+        dew_script_parse.generate_check_entry_shim(spec)
+    } else {
+        dew_script_parse.generate_task_entry_shim(spec)
+    }
+    let sdk_hash = Crypto.sha256(sdk_src)
+    let shim_hash = Crypto.sha256(shim_src)
+
+    let store = Store.open_default!()?
+    let recipe = Store.recipe("dew-script-${mode}")
+        |> Store.with_target("tzb-portable")
+        |> Store.with_version(dew_script_parse.DEW_RUNNER_ABI_VERSION)
+        |> Store.with_input("closure", cl.closure_hash)
+        |> Store.with_input("sdk", sdk_hash)
+        |> Store.with_input("shim", shim_hash)
+        |> Store.with_input("vm", vm_hash)
+        |> Store.with_input("mode", mode)
+
+    let rhash = Store.recipe_hash(recipe)
+    let lock_path = "${store.root}/tmp/compile-${Str.substr(rhash, 0, 16)}.lock"
+    let _ = Fs.mkdir_all!("${store.root}/tmp")
+    let flk = Fs.lock_file!(lock_path)?
+    defer Fs.unlock_file!(flk)
+
+    let art = store |> Store.realize!(recipe, |out_dir| => {
+        let stage = Fs.temp_dir!("dew-script-stage-")?
+        defer {
+            let _ = Fs.remove_tree_force!(stage)
+        }
+        // Write exact in-memory closure bytes (zero TOCTOU!)
+        for rel in cl.file_order {
+            let content = Map.get_or(cl.files, rel, "")
+            let dst = if rel == "dew.taza" {
+                "${stage}/dew_user.taza"
+            } else {
+                "${stage}/${rel}"
+            }
+            let par = _parent_dir(dst)
+            if par != "" && !Fs.is_dir!(par) {
+                let _ = Fs.mkdir_all!(par)?
+            }
+            let _ = Fs.write_file!(dst, content)?
+        }
+        let _ = Fs.write_file!("${stage}/dew_sdk.taza", sdk_src)?
+        let _ = Fs.write_file!("${stage}/_dew_entry.taza", shim_src)?
+
+        var build_args: [str] = ["build", "--bytecode"]
+        if pure_only {
+            build_args = push(build_args, "--pure-only")
+        }
+        build_args = push(build_args, "${stage}/_dew_entry.taza")
+        build_args = push(build_args, "-o")
+        build_args = push(build_args, "${out_dir}/runner.tzb")
+
+        let res = Os.cmd(vm_real, build_args)
+            |> Os.with_cwd(stage)
+            |> Os.with_no_net
+            |> Os.exec_with!?
+        if res.status != 0 {
+            var detail = Str.trim(if Str.trim(res.stderr) != "" { res.stderr } else { res.stdout })
+            detail = Str.replace(detail, "${stage}/dew_user.taza", "dew.taza")
+            detail = Str.replace(detail, "dew_user.taza", "dew.taza")
+            return Result.Err("dew.taza compile error:\n${detail}")
+        }
+        Result.Ok(true)
+    })?
+
+    // Keep one GC root symlink per repo/mode so Store.gc! preserves active runners
+    let rdir = _dew_roots_dir!()
+    if Fs.mkdir_all!(rdir) == Result.Ok(true) {
+        let rkey = sym_locks.repo_store_key(cl.repo_realpath)
+        let _ = store |> Store.link_root!(art, "${rdir}/${rkey}-${mode}")
+    }
+
+    return Result.Ok(("${art.path}/runner.tzb", art.from_cache))
+}
+
+fn _collect_check_files!(root_dir: str, spec: dew_script_parse.DewScriptSpec) -> Map<str, str> {
+    var out: Map<str, str> = Map.new()
+    var patterns: [str] = []
+    for c in dew_script_parse.list_checks(spec) {
+        for p in c.watch_files {
+            patterns = push(patterns, p)
+        }
+    }
+    let clean = oil.strip_trailing_slash(root_dir)
+    if len(patterns) > 0 {
+        var added = 0
+        for pat in patterns {
+            if added >= 256 {
+                break
+            }
+            if !Str.contains(pat, "*") && !Str.contains(pat, "?") {
+                let full = "${clean}/${pat}"
+                if Fs.is_file!(full) {
+                    match Fs.size!(full) {
+                        Result.Ok(sz) if sz <= 262144 => {
+                            match Fs.read_file!(full) {
+                                Result.Ok(txt) => {
+                                    out = Map.set(out, pat, txt)
+                                    added += 1
+                                },
+                                Result.Err(_) => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                continue
+            }
+            let wopts = Fs.walk_options()
+                |> Fs.walk_respect_gitignore(true)
+                |> Fs.walk_ignore_dirs([".git", ".dew", ".taza", "node_modules", "target", "dist"])
+                |> Fs.walk_max_entries(2000)
+                |> Fs.walk_skip_errors(true)
+            match Fs.walk_with!(clean, wopts) {
+                Result.Ok(entries) => {
+                    for ent in entries {
+                        if added >= 256 {
+                            break
+                        }
+                        if ent.kind == Fs.EntryKind.File && Fs.glob_match(pat, ent.rel_path) {
+                            match Fs.size!(ent.path) {
+                                Result.Ok(sz) if sz <= 262144 => {
+                                    match Fs.read_file!(ent.path) {
+                                        Result.Ok(txt) => {
+                                            out = Map.set(out, ent.rel_path, txt)
+                                            added += 1
+                                        },
+                                        Result.Err(_) => {},
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        }
+        return out
+    }
+    // Default when no @files declared: load standard small root manifests/configs (<= 128 KB)
+    let default_names = ["taza.toml", "dew.toml", "package.json", "Cargo.toml", "pyproject.toml", "go.mod", "Makefile", "README.md"]
+    for nm in default_names {
+        let full = "${clean}/${nm}"
+        if Fs.is_file!(full) {
+            match Fs.size!(full) {
+                Result.Ok(sz) if sz <= 131072 => {
+                    match Fs.read_file!(full) {
+                        Result.Ok(txt) => {
+                            out = Map.set(out, nm, txt)
+                        },
+                        Result.Err(_) => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return out
+}
+
+// Tier 1: Run all pure `pub fn check_*` functions from dew.taza inside kernel sandbox + --pure-only + step budget!
+// Safe to run automatically without trust prompts.
+pub fn run_dew_taza_checks!(root_dir: str, only_rel_path: str) -> Result<[DewCheckViolation], str> {
+    if !has_dew_taza!(root_dir) {
+        return Result.Ok([])
+    }
+    let cl = trust_store.load_closure!(root_dir)?
+    let spec = dew_script_parse.parse_dew_script(cl.main_src)?
+    let checks = dew_script_parse.list_checks(spec)
+    var pure_checks = 0
+    for c in checks {
+        if !c.is_impure {
+            pure_checks += 1
+        }
+    }
+    if pure_checks == 0 {
+        return Result.Ok([])
+    }
+    let (tzb_path, _) = ensure_bytecode!(root_dir, cl, spec, "check")?
+    let vm_bin = match find_vm_bin!() {
+        Option.Some(p) => p,
+        Option.None => return Result.Err("dew-vm / taza not found"),
+    }
+    let vm_real = match Fs.realpath!(vm_bin) {
+        Result.Ok(rp) => rp,
+        Result.Err(_) => vm_bin,
+    }
+    let files_map = _collect_check_files!(root_dir, spec)
+    var file_entries: [Json.Entry] = []
+    for k in Array.sort_str(Map.keys(files_map)) {
+        file_entries = push(file_entries, Json.entry(k, Json.encode_str(Map.get_or(files_map, k, ""))))
+    }
+    let db_path = ast_db.index_db_path(root_dir)
+    let ctx_json = Json.object([
+        Json.entry("root", Json.encode_str(".")),
+        Json.entry("db_path", Json.encode_str(if Fs.is_file!(db_path) { ".dew/index.db" } else { "" })),
+        Json.entry("only_file", Json.encode_str(only_rel_path)),
+        Json.entry("files", Json.object(file_entries)),
+    ])
+
+    let art_dir = _parent_dir(tzb_path)
+    let vm_dir = _parent_dir(vm_real)
+    var readable = Os.system_runtime_paths!()
+    readable = push(readable, art_dir)
+    if vm_dir != "" {
+        readable = push(readable, vm_dir)
+    }
+    if Fs.is_file!(db_path) {
+        readable = push(readable, _parent_dir(db_path))
+    }
+
+    let exec_spec = Os.cmd(vm_real, ["exec", "--pure-only", "--max-steps", "20000000", tzb_path])
+        |> Os.with_cwd(cl.repo_realpath)
+        |> Os.with_clean_env
+        |> Os.with_stdin(ctx_json)
+        |> Os.with_no_net
+        |> Os.with_read_only_fs([])
+        |> Os.with_readable_paths(readable)
+
+    let res = Os.exec_with!(exec_spec)?
+    if res.status != 0 {
+        let detail = Str.trim(if Str.trim(res.stderr) != "" { res.stderr } else { res.stdout })
+        return Result.Err("dew.taza check failed (exit ${res.status}): ${detail}")
+    }
+    let raw_out = Str.trim(res.stdout)
+    if raw_out == "" {
+        return Result.Ok([])
+    }
+    let doc = Json.parse(raw_out)?
+    if Json.kind(doc) != "array" {
+        return Result.Err("dew.taza check returned non-array JSON")
+    }
+    var out: [DewCheckViolation] = []
+    for item in Json.array_items(doc) {
+        let rel = Json.str_or(item, "path", "dew.taza")
+        if only_rel_path != "" && rel != only_rel_path {
+            continue
+        }
+        let rule_nm = Json.str_or(item, "rule", "dew.taza")
+        let ln = Json.i64_or(item, "line", 1)
+        let col = Json.i64_or(item, "col", 0)
+        let sev = Json.i64_or(item, "severity", 1)
+        let msg = Json.str_or(item, "message", "check '${rule_nm}' failed")
+        out = push(out, DewCheckViolation {
+            rule_name: rule_nm,
+            path: rel,
+            line: if ln > 0 { ln } else { 1 },
+            col: col,
+            severity: sev,
+            message: "[${rule_nm}] ${msg}",
+        })
+    }
+    return Result.Ok(out)
+}
+
+// Tier 2: Run an effectful `pub fn task_*!` from dew.taza (hash-pinned trust, @depends, @depends_post, @confirm).
+pub fn run_dew_task!(
+    root_dir: str,
+    task_name: str,
+    task_args: [str],
+    opts: TaskRunOptions,
+) -> Result<i64, str> {
+    if !has_dew_taza!(root_dir) {
+        return Result.Err("no dew.taza found in ${root_dir}")
+    }
+    let cl = trust_store.load_closure!(root_dir)?
+    let spec = dew_script_parse.parse_dew_script(cl.main_src)?
+    let (run_order, post_order) = dew_script_parse.resolve_task_order(spec, task_name)?
+    let target = run_order[len(run_order) - 1]
+
+    // Dry-run does not require executing any code
+    if opts.dry_run {
+        Io.println!("dew.taza dry-run plan for '${target.cli_name}':")
+        var step_i = 1
+        for st in run_order {
+            let arg_s = if st.cli_name == target.cli_name && len(task_args) > 0 {
+                " " + Str.join(task_args, " ")
+            } else {
+                ""
+            }
+            Io.println!("  ${step_i}. ${st.cli_name}${arg_s}")
+            step_i += 1
+        }
+        for pst in post_order {
+            Io.println!("  post: ${pst.cli_name} (always runs)")
+        }
+        return Result.Ok(0)
+    }
+
+    // Fail-closed hash-pinned trust gate!
+    match trust_store.check_trust!(cl) {
+        trust_store.TrustStatus.Trusted => {},
+        trust_store.TrustStatus.Untrusted => {
+            return Result.Err("dew.taza is not trusted for '${cl.repo_realpath}' (sha256:${Str.substr(cl.closure_hash, 0, 12)}).\nInspect dew.taza and run `dew trust` to approve Tier 2 task execution.")
+        },
+        trust_store.TrustStatus.Changed(changes) => {
+            let diff_txt = Str.join(changes, "\n  ")
+            return Result.Err("dew.taza changed since last approval (sha256:${Str.substr(cl.closure_hash, 0, 12)}):\n  ${diff_txt}\nReview the changes and run `dew trust` to re-approve.")
+        },
+    }
+
+    // Optional confirmation prompt (@confirm)
+    if target.confirm != "" && !opts.yes {
+        if !Io.is_tty!() {
+            return Result.Err("task '${target.cli_name}' requires confirmation ('${target.confirm}'); pass --yes in non-interactive mode")
+        }
+        let ans = match Io.prompt!("${target.confirm} [y/N] ") {
+            Option.Some(s) => Str.lower(Str.trim(s)),
+            Option.None => "",
+        }
+        if ans != "y" && ans != "yes" {
+            Io.println!("cancelled")
+            return Result.Ok(1)
+        }
+    }
+
+    let (tzb_path, _) = ensure_bytecode!(root_dir, cl, spec, "task")?
+    let vm_bin = match find_vm_bin!() {
+        Option.Some(p) => p,
+        Option.None => return Result.Err("dew-vm / taza not found"),
+    }
+    let vm_real = match Fs.realpath!(vm_bin) {
+        Result.Ok(rp) => rp,
+        Result.Err(_) => vm_bin,
+    }
+
+    var ran_main = false
+    var final_code = 0
+
+    for st in run_order {
+        let is_target = st.cli_name == target.cli_name
+        var exec_args: [str] = ["exec"]
+        if opts.max_steps > 0 {
+            exec_args = push(exec_args, "--max-steps")
+            exec_args = push(exec_args, "${opts.max_steps}")
+        }
+        exec_args = push(exec_args, tzb_path)
+        exec_args = push(exec_args, "--")
+        exec_args = push(exec_args, "--dew-task")
+        exec_args = push(exec_args, st.cli_name)
+        if is_target {
+            for a in task_args {
+                exec_args = push(exec_args, a)
+            }
+            ran_main = true
+        }
+        let t0 = Time.now_ms!()
+        if opts.summary_mode {
+            let out = Os.cmd(vm_real, exec_args)
+                |> Os.with_cwd(cl.repo_realpath)
+                |> Os.exec_with!?
+            let dt = Time.now_ms!() - t0
+            if out.status == 0 {
+                Io.println!("[${st.cli_name}] passed in ${dt}ms")
+            } else {
+                Io.eprintln!("[${st.cli_name}] FAILED (exit ${out.status}) in ${dt}ms:")
+                if Str.trim(out.stdout) != "" {
+                    Io.eprintln!(out.stdout)
+                }
+                if Str.trim(out.stderr) != "" {
+                    Io.eprintln!(out.stderr)
+                }
+                final_code = out.status
+                break
+            }
+        } else {
+            let code = Os.cmd(vm_real, exec_args)
+                |> Os.with_cwd(cl.repo_realpath)
+                |> Os.exec_interactive_with!?
+            if code != 0 {
+                final_code = code
+                break
+            }
+        }
+    }
+
+    // @depends_post teardown always runs if target started (even on failure!)
+    if ran_main && len(post_order) > 0 {
+        for pst in post_order {
+            let p_args = ["exec", tzb_path, "--", "--dew-task", pst.cli_name]
+            let _ = Os.cmd(vm_real, p_args)
+                |> Os.with_cwd(cl.repo_realpath)
+                |> Os.exec_interactive_with!
+        }
+    }
+
+    return Result.Ok(final_code)
+}
+
+// ==================== END-TO-END VM + SANDBOX + TRUST + CACHE TEST ====================
+fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
+    match find_vm_bin!() {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-taza-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    let prev_trust = Os.env!("DEW_TRUST_DIR")
+    let prev_store = Os.env!("TAZA_STORE")
+    defer {
+        if prev_trust == "" { let _ = Os.unset_env!("DEW_TRUST_DIR") } else { let _ = Os.set_env!("DEW_TRUST_DIR", prev_trust) }
+        if prev_store == "" { let _ = Os.unset_env!("TAZA_STORE") } else { let _ = Os.set_env!("TAZA_STORE", prev_store) }
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    let repo = "${tmp}/repo"
+    let trust_d = "${tmp}/trust"
+    let store_d = "${tmp}/store"
+    let _ = Fs.mkdir_all!(repo)
+    let _ = Fs.mkdir_all!(trust_d)
+    let _ = Fs.mkdir_all!(store_d)
+    let _ = Os.set_env!("DEW_TRUST_DIR", trust_d)
+    let _ = Os.set_env!("TAZA_STORE", store_d)
+
+    let _ = Fs.write_file!("${repo}/taza.toml", "name = \"demo\"\nversion = \"1.0.0\"\n")
+    let script = "import dew_sdk\nimport std.Io\nimport std.Str\n\n// @files taza.toml\n// Verify version is 2.0.0.\npub fn check_ver(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {\n    let src = match dew_sdk.file_text(ctx, \"taza.toml\") {\n        Option.Some(s) => s,\n        Option.None => return [],\n    }\n    if !Str.contains(src, \"2.0.0\") {\n        return [dew_sdk.error(\"check-ver\", \"taza.toml\", 2, \"expected version 2.0.0\")]\n    }\n    return []\n}\n\n// Print a greeting.\npub fn task_hello!(who: str) -> Result<i64, str> {\n    Io.println!(\"hi \${who}\")\n    return Result.Ok(0)\n}\n"
+    let _ = Fs.write_file!("${repo}/dew.taza", script)
+
+    // 1. Tier 1 pure check runs WITHOUT trust approval, inside kernel sandbox + --pure-only!
+    match run_dew_taza_checks!(repo, "") {
+        Result.Ok(vs) => {
+            Test.assert_eq_i64!(len(vs), 1, "Tier 1 pure check returned 1 violation without trust prompt")
+            Test.assert_eq_str!(vs[0].path, "taza.toml", "violation path")
+            Test.assert_true!(Str.contains(vs[0].message, "expected version 2.0.0"), "violation message")
+        },
+        Result.Err(e) => { Test.fail!("Tier 1 check failed: ${e}"); return },
+    }
+
+    // 2. Second Tier 1 run hits cached .tzb in std.Store!
+    let cl = match trust_store.load_closure!(repo) {
+        Result.Ok(c) => c,
+        Result.Err(e) => { Test.fail!("load_closure: ${e}"); return },
+    }
+    let sp = match dew_script_parse.parse_dew_script(cl.main_src) {
+        Result.Ok(s) => s,
+        Result.Err(e) => { Test.fail!("parse_dew_script: ${e}"); return },
+    }
+    match ensure_bytecode!(repo, cl, sp, "check") {
+        Result.Ok(pair) => Test.assert_true!(pair.1, "second ensure_bytecode! hit std.Store cache"),
+        Result.Err(e) => { Test.fail!("ensure_bytecode cache check: ${e}"); return },
+    }
+
+    // 3. Tier 2 task is BLOCKED before `dew trust`
+    let blocked = match run_dew_task!(repo, "hello", ["world"], default_task_run_options()) {
+        Result.Ok(_) => false,
+        Result.Err(e) => Str.contains(e, "not trusted"),
+    }
+    Test.assert_true!(blocked, "Tier 2 task blocked before dew trust")
+
+    // 4. Approve via `dew trust` -> Tier 2 task executes cleanly via cached .tzb!
+    match trust_store.approve_trust!(repo) {
+        Result.Ok(_) => {},
+        Result.Err(e) => { Test.fail!("approve_trust: ${e}"); return },
+    }
+    let sum_opts = TaskRunOptions { ..default_task_run_options(), summary_mode: true }
+    match run_dew_task!(repo, "hello", ["world"], sum_opts) {
+        Result.Ok(code) => Test.assert_eq_i64!(code, 0, "trusted Tier 2 task exited 0"),
+        Result.Err(e) => { Test.fail!("trusted task failed: ${e}"); return },
+    }
+
+    // 5. Modify dew.taza -> Tier 2 task is immediately blocked with semantic diff!
+    let modified = script + "\npub fn task_sneaky!() -> Result<i64, str> { return Result.Ok(0) }\n"
+    let _ = Fs.write_file!("${repo}/dew.taza", modified)
+    let blocked_diff = match run_dew_task!(repo, "hello", ["world"], sum_opts) {
+        Result.Ok(_) => false,
+        Result.Err(e) => Str.contains(e, "changed since last approval") && Str.contains(e, "task_sneaky"),
+    }
+    Test.assert_true!(blocked_diff, "modifying dew.taza blocks Tier 2 with semantic diff naming task_sneaky")
+
+    // 6. Verify `dew --taza-init` template (example_dew_taza) compiles & executes cleanly in BOTH Tier 1 & Tier 2!
+    let tpl_repo = "${tmp}/tpl_repo"
+    let _ = Fs.mkdir_all!(tpl_repo)
+    let _ = Fs.write_file!("${tpl_repo}/dew.taza", dew_script_parse.example_dew_taza())
+    let _ = Fs.write_file!("${tpl_repo}/README.md", "# Demo\nDO_NOT_SHIP\n")
+    match run_dew_taza_checks!(tpl_repo, "") {
+        Result.Ok(vs) => {
+            Test.assert_eq_i64!(len(vs), 1, "example_dew_taza Tier 1 check caught DO_NOT_SHIP in README.md")
+            Test.assert_eq_str!(vs[0].path, "README.md", "example_dew_taza violation path")
+        },
+        Result.Err(e) => { Test.fail!("example_dew_taza Tier 1 check failed: ${e}"); return },
+    }
+    match trust_store.approve_trust!(tpl_repo) {
+        Result.Ok(_) => {},
+        Result.Err(e) => { Test.fail!("approve tpl_repo: ${e}"); return },
+    }
+    match run_dew_task!(tpl_repo, "hello", ["dew", "--loud"], sum_opts) {
+        Result.Ok(code) => Test.assert_eq_i64!(code, 0, "example_dew_taza hello --loud exited 0"),
+        Result.Err(e) => { Test.fail!("example_dew_taza hello failed: ${e}"); return },
+    }
+}

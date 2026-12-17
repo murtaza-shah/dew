@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.26)'
+        description: 'Release tag (e.g. v0.0.27)'
         required: true
-        default: 'v0.0.26'
+        default: 'v0.0.27'
 
 permissions: {}
 
 env:
   TAZA_REPO: murtaza-shah/taza
-  TAZA_RELEASE: v0.0.17
+  TAZA_RELEASE: v0.0.18
 
 jobs:
   build:
@@ -28,13 +28,13 @@ jobs:
         include:
           - os: macos-latest
             target: macos-arm64
-            taza_sha256: 6c101f9dda31779b07777646d4eb03d34146aa543b2cc8236ec68eab04a6eb8a
+            taza_sha256: a7273ed95ab85e9849d3be3c62e42237faf7b36474b6b79974344be24f2d4ccf
           - os: ubuntu-latest
             target: linux-amd64
-            taza_sha256: 96c96c3af017e33e94ac014a5959a9fc097ee83ca24e52ad00a3f9460bc1fac9
+            taza_sha256: 7e52ccc3ab5e77825c766d9ec0f3f59fde825d583bb9794c142159a548f5ab57
           - os: ubuntu-24.04-arm
             target: linux-arm64
-            taza_sha256: 1f286fef199e0541c022bd15872e174222e6dba5636aa1dcdefa891e3cb665ef
+            taza_sha256: b0467cd22e5e5525247ef5ef20039ea3733f7366a95d0dfb5537e0660e3486bc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
 
@@ -91,13 +91,15 @@ jobs:
           ./dist/dew --version
           ./dist/dew --help
 
-      - name: Package release archives (dew + dew-ts + taza toolchain)
+      - name: Package release archives (dew + dew-ts + dew-vm + taza toolchain)
         env:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
+          cp "$HOME/.local/taza/taza" dist/dew-vm
+          chmod +x dist/dew-vm
           archive="dist/dew-${RELEASE_TAG}-${TARGET}.tar.gz"
-          tar -czf "$archive" -C dist dew dew-ts
+          tar -czf "$archive" -C dist dew dew-ts dew-vm
           cp "/tmp/taza-${TAZA_RELEASE}-${TARGET}.tar.gz" dist/
           ls -lh dist/*.tar.gz
 
@@ -139,20 +141,20 @@ jobs:
 
           A fast, crisp modal terminal text editor written in Taza (${TAZA_RELEASE}) with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), oil.nvim-style directory editing (\`dew <dir>\` / \`-\`), window splits (\`Ctrl+W v/s/w/q\`), \`which-key\` pending popups, \`flash.nvim\` viewport jumps (\`gs\` / \`<Space>j\` / \`Ctrl+S\` in \`/\`), live \`/\` incsearch preview, \`Comment.nvim\` (\`gcc\`/\`gc\`), \`gitsigns\` hunk gutter (\`]c\`/\`[c\`, \`<Space>hp\`/\`<Space>hr\`), sticky AST context headers, async fuzzy finder & grep with live context previews & \`Tab\` truncation cycling, native \`.taza/taza.db\` intelligence, multi-language LSP (auto-discovering Neovim Mason servers), and a zero-dependency Tree-sitter sidecar (\`dew-ts\`) powering \`.dew/index.db\` SQLite ASTs, AST text objects (\`daf\`/\`dif\`/\`dac\`/\`daa\`), impact-ranked \`:review\` (\`]r\`/\`[r\`), AST symbol locks (\`dew lock\`/\`:lock\`), \`dew check\`, \`dew example\`, \`dew query\`, syntax-verified \`dew apply\`, semantic \`dew diff\`, surgical \`dew slice\`, polyglot \`gv\` variable lifecycles, language-agnostic PBT/MBT/fuzzing, and isolated polyglot mutation testing (\`dew mutate\`) with diff, directory, file, symbol, and full-suite scopes.
 
-          ### Install \`dew\` + \`dew-ts\` (macOS Apple Silicon)
+          ### Install \`dew\` + \`dew-ts\` + \`dew-vm\` (macOS Apple Silicon)
 
           \`\`\`sh
           curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-macos-arm64.tar.gz" | tar -xz
-          sudo mv dew dew-ts /usr/local/bin/
+          sudo mv dew dew-ts dew-vm /usr/local/bin/
           dew --help
           \`\`\`
 
-          ### Install \`dew\` + \`dew-ts\` (Linux)
+          ### Install \`dew\` + \`dew-ts\` + \`dew-vm\` (Linux)
 
           \`\`\`sh
           # Replace linux-amd64 with linux-arm64 on ARM
           curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-linux-amd64.tar.gz" | tar -xz
-          sudo mv dew dew-ts /usr/local/bin/
+          sudo mv dew dew-ts dew-vm /usr/local/bin/
           dew --help
           \`\`\`
 

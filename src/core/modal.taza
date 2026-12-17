@@ -508,6 +508,8 @@ pub enum ShellAction {
     ShowTsStatus,
     ShowLspStatus,
     RunArchRules,
+    OpenTaskRunner,
+    RunDewTask(str),
     JumpFunc(bool),
     AstExpandSelection,
     AstShrinkSelection,
@@ -4189,6 +4191,19 @@ pub strict machine Editor {
                 }
                 if cmd == "check" || cmd == "rules" {
                     ctx.pending_action = ShellAction.RunArchRules
+                    return Normal
+                }
+                if cmd == "run" || cmd == "tasks" {
+                    ctx.pending_action = ShellAction.OpenTaskRunner
+                    return Normal
+                }
+                if Str.starts_with(cmd, "run ") {
+                    let arg = Str.trim(Str.substr(cmd, 4, len(cmd) - 4))
+                    if arg == "" {
+                        ctx.pending_action = ShellAction.OpenTaskRunner
+                    } else {
+                        ctx.pending_action = ShellAction.RunDewTask(arg)
+                    }
                     return Normal
                 }
                 if cmd == "query" || Str.starts_with(cmd, "query ") {

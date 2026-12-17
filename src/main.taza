@@ -7,6 +7,7 @@ import core.ast_diff
 import core.ast_textobj
 import core.buffer
 import core.config
+import core.dew_script_parse
 import core.highlight
 import core.modal
 import core.mutate
@@ -17,6 +18,7 @@ import core.rules_parse
 import core.sym_locks
 import core.tape
 import core.types
+import dew_script
 import diff
 import lsp_client
 import mutate_runner
@@ -40,9 +42,10 @@ import std.Time
 import sym_locks_store
 import tape_store
 import taza_db
+import trust_store
 import ts_client
 
-const DEW_VERSION = "0.0.26"
+const DEW_VERSION = "0.0.27"
 
 fn _normalize_dir!(raw: str) -> str {
     let abs = if raw == "." || raw == "./" || raw == "" {
@@ -901,8 +904,8 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
             (_send_or_keep(ed, modal.EditorEvent.SetStatus(lsp_client.status_summary!(lsp_mgr), false)), authors, ts_hl)
         },
         modal.ShellAction.RunArchRules => {
-            if !rules.has_dew_toml!(root_dir) {
-                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("no dew.toml found in ${root_dir}", false)), authors, ts_hl)
+            if !rules.has_dew_toml!(root_dir) && !dew_script.has_dew_taza!(root_dir) {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("no dew.toml or dew.taza found in ${root_dir}", false)), authors, ts_hl)
             }
             match rules.run_rules!(root_dir, "") {
                 Result.Ok(vs) => {
@@ -920,12 +923,62 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                             Result.Ok(rs) => len(rs),
                             Result.Err(_) => 0,
                         }
-                        return (_send_or_keep(next_ed, modal.EditorEvent.SetStatus("dew check: ok (${loaded_rs} rule(s), 0 violations)", false)), authors, ts_hl)
+                        return (_send_or_keep(next_ed, modal.EditorEvent.SetStatus("dew check: ok (${loaded_rs} toml rule(s), 0 violations)", false)), authors, ts_hl)
                     }
                     let items = rules.violations_to_picker(root_dir, vs)
-                    (_send_or_keep(next_ed, modal.EditorEvent.OpenPicker(types.PickerMode.Diagnostics, "dew.toml Rules (${len(vs)} violation(s))", items, false)), authors, ts_hl)
+                    (_send_or_keep(next_ed, modal.EditorEvent.OpenPicker(types.PickerMode.Diagnostics, "dew Rules (${len(vs)} violation(s))", items, false)), authors, ts_hl)
                 },
-                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew.toml error: ${e}", true)), authors, ts_hl),
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew check error: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.OpenTaskRunner => {
+            let eff_root = if dew_script.has_dew_taza!(root_dir) {
+                root_dir
+            } else {
+                match dew_script.find_dew_taza!(root_dir) {
+                    Option.Some(pair) => pair.1,
+                    Option.None => return (_send_or_keep(ed, modal.EditorEvent.SetStatus("no dew.taza found in ${root_dir}", false)), authors, ts_hl),
+                }
+            }
+            let dpath = "${oil.strip_trailing_slash(eff_root)}/dew.taza"
+            match Fs.read_file!(dpath) {
+                Result.Ok(src) => match dew_script_parse.parse_dew_script(src) {
+                    Result.Ok(spec) => {
+                        let items = dew_script_parse.tasks_to_picker(dpath, spec)
+                        if len(items) == 0 {
+                            return (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew.taza: no pub fn task_*! exports found", false)), authors, ts_hl)
+                        }
+                        (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Symbols, "dew.taza Tasks (${len(items)}) — Enter jump, :run <name>", items, false)), authors, ts_hl)
+                    },
+                    Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew.taza parse error: ${e}", true)), authors, ts_hl),
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew.taza read error: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.RunDewTask(raw_cmd) => {
+            let parts = Str.split(Str.trim(raw_cmd), " ")
+            var clean_parts: [str] = []
+            for p in parts {
+                if Str.trim(p) != "" {
+                    clean_parts = push(clean_parts, Str.trim(p))
+                }
+            }
+            if len(clean_parts) == 0 {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("usage: :run <task> [args...]", true)), authors, ts_hl)
+            }
+            let tname = clean_parts[0]
+            let targs = Array.drop(clean_parts, 1)
+            let opts = dew_script.TaskRunOptions {
+                ..dew_script.default_task_run_options(),
+                summary_mode: true,
+                yes: false,
+            }
+            match dew_script.run_dew_task!(root_dir, tname, targs, opts) {
+                Result.Ok(code) => {
+                    let msg = if code == 0 { "dew run ${tname}: ok" } else { "dew run ${tname}: exit ${code}" }
+                    (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, code != 0)), authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew run error: ${e}", true)), authors, ts_hl),
             }
         },
         modal.ShellAction.JumpFunc(forward) => {
@@ -1398,24 +1451,30 @@ fn _run_dew_check_cli!(args: [str]) -> Result<i64, str> {
     }
     let root_dir = match rules.find_dew_toml!(base_dir) {
         Option.Some(pair) => pair.1,
-        Option.None => oil.strip_trailing_slash(base_dir),
+        Option.None => match dew_script.find_dew_taza!(base_dir) {
+            Option.Some(pair2) => pair2.1,
+            Option.None => oil.strip_trailing_slash(base_dir),
+        },
     }
     let has_locks = len(sym_locks_store.load_locks!(root_dir)) > 0
-    if !rules.has_dew_toml!(root_dir) && !has_locks {
-        return Result.Err("no dew.toml or symbol locks found in ${root_dir} (run 'dew example' to generate example.dew.toml)")
+    let has_script = dew_script.has_dew_taza!(root_dir)
+    if !rules.has_dew_toml!(root_dir) && !has_locks && !has_script {
+        return Result.Err("no dew.toml, dew.taza, or symbol locks found in ${root_dir} (run 'dew example' to generate example.dew.toml)")
     }
     let loaded_rules = rules.load_rules!(root_dir)?
-    // Refresh .dew/index.db via dew-ts sidecar before checking rules
-    match ts_client.start!(root_dir) {
-        Option.Some(tc) => {
-            defer ts_client.shutdown!(Option.Some(tc))
-            let _ = ts_client.index_workspace_sync!(tc, force_reindex)
-        },
-        Option.None => {
-            if !Fs.is_file!(ast_db.index_db_path(root_dir)) {
-                return Result.Err("dew-ts sidecar not found and no .dew/index.db exists")
-            }
-        },
+    // Refresh .dew/index.db via dew-ts sidecar before checking rules (when dew.toml/locks exist)
+    if len(loaded_rules) > 0 || has_locks {
+        match ts_client.start!(root_dir) {
+            Option.Some(tc) => {
+                defer ts_client.shutdown!(Option.Some(tc))
+                let _ = ts_client.index_workspace_sync!(tc, force_reindex)
+            },
+            Option.None => {
+                if !Fs.is_file!(ast_db.index_db_path(root_dir)) {
+                    return Result.Err("dew-ts sidecar not found and no .dew/index.db exists")
+                }
+            },
+        }
     }
     let violations = rules.run_rules!(root_dir, "")?
     var errs = 0
@@ -1448,9 +1507,26 @@ fn _run_dew_check_cli!(args: [str]) -> Result<i64, str> {
             }
         }
     }
+    var script_checks = 0
+    if has_script {
+        match Fs.read_file!("${root_dir}/dew.taza") {
+            Result.Ok(src) => match dew_script_parse.parse_dew_script(src) {
+                Result.Ok(sp) => {
+                    for c in dew_script_parse.list_checks(sp) {
+                        if !c.is_impure {
+                            script_checks += 1
+                        }
+                    }
+                },
+                Result.Err(_) => {},
+            },
+            Result.Err(_) => {},
+        }
+    }
+    let total_rules = len(loaded_rules) + script_checks
     let st = ast_db.stats!(root_dir)
     if errs == 0 && warns == 0 {
-        Io.println!("dew check: ok (${len(loaded_rules)} rule(s), ${st.0} file(s), ${st.1} AST nodes)")
+        Io.println!("dew check: ok (${total_rules} rule(s), ${st.0} file(s), ${st.1} AST nodes)")
         return Result.Ok(0)
     }
     Io.eprintln!("dew check: ${errs} error(s), ${warns} warning(s) across ${st.0} file(s)")
@@ -1762,6 +1838,59 @@ fn _run_dew_lock_cli!(args: [str]) -> Result<i64, str> {
         ""
     }
     Io.println!("dew lock: sealed ${lk.rel_path}::${lk.symbol}${mode_s}")
+    return Result.Ok(0)
+}
+
+fn _run_dew_taza_init_cli!(args: [str]) -> Result<i64, str> {
+    var target = ""
+    var force = false
+    var to_stdout = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew --taza-init [path] [--force] [--stdout]\n\nGenerates a runnable dew.taza walkthrough showcasing Tier 1 sandboxed pure checks,\nTier 2 trusted tasks, @depends/@depends_post/@confirm/@files attributes, kernel\nsandboxing, and std.Store caching (runs via dew's zero-clang VM).\n\nOptions:\n  [path]          Output file or directory (default: dew.taza)\n  -f, --force     Overwrite output file if it already exists\n  --stdout        Print template to stdout instead of writing a file\n  -h, --help      Show this help message")
+            return Result.Ok(0)
+        } else if a == "-f" || a == "--force" {
+            force = true
+        } else if a == "--stdout" {
+            to_stdout = true
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("unknown option '${a}' (try 'dew --taza-init --help')")
+        } else if target == "" {
+            target = a
+        } else {
+            return Result.Err("unexpected argument '${a}' (try 'dew --taza-init --help')")
+        }
+        i += 1
+    }
+    let content = dew_script_parse.example_dew_taza()
+    if to_stdout {
+        Io.print!(content)
+        return Result.Ok(0)
+    }
+    let out_path = if target == "" {
+        "dew.taza"
+    } else if Fs.is_dir!(target) {
+        let clean = oil.strip_trailing_slash(target)
+        if clean == "" || clean == "/" {
+            "/dew.taza"
+        } else {
+            "${clean}/dew.taza"
+        }
+    } else {
+        target
+    }
+    if Fs.exists!(out_path) && !force {
+        return Result.Err("${out_path} already exists (pass --force to overwrite)")
+    }
+    let _ = Fs.write_file!(out_path, content)?
+    Io.println!("dew --taza-init: wrote ${out_path}")
+    Io.println!("Next steps:")
+    Io.println!("  dew run --list               # inspect tasks & checks (zero compile)")
+    Io.println!("  dew check                    # run Tier 1 pure checks in kernel sandbox")
+    Io.println!("  dew trust                    # approve Tier 2 tasks for this repo")
+    Io.println!("  dew run hello world --loud   # run a typed task via zero-clang VM")
     return Result.Ok(0)
 }
 
@@ -2428,8 +2557,155 @@ fn _run_dew_ts_cli!(raw_args: [str]) -> Result<i64, str> {
     return Result.Err("unknown `dew ts` subcommand '${sub}' (expected status or install)")
 }
 
+fn _run_dew_trust_cli!(args: [str]) -> Result<i64, str> {
+    var revoke = false
+    var status_only = false
+    var target = ""
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew trust [dir] [--status | --revoke]\n\nApproves (or checks/revokes) the current SHA-256 closure of dew.taza + local imports\nfor Tier 2 effectful task execution. Stored strictly outside the repo.")
+            return Result.Ok(0)
+        } else if a == "--revoke" || a == "--deny" {
+            revoke = true
+        } else if a == "--status" {
+            status_only = true
+        } else if target == "" {
+            target = a
+        }
+        i += 1
+    }
+    let base_dir = if target == "" { Os.cwd!() } else { lsp_client.abs_path!(target) }
+    let root_dir = match dew_script.find_dew_taza!(base_dir) {
+        Option.Some(pair) => pair.1,
+        Option.None => return Result.Err("no dew.taza found in ${base_dir}"),
+    }
+    if revoke {
+        let removed = trust_store.revoke_trust!(root_dir)?
+        if removed {
+            Io.println!("dew trust: revoked approval for ${root_dir}")
+        } else {
+            Io.println!("dew trust: no existing approval for ${root_dir}")
+        }
+        return Result.Ok(0)
+    }
+    if status_only {
+        let cl = trust_store.load_closure!(root_dir)?
+        match trust_store.check_trust!(cl) {
+            trust_store.TrustStatus.Trusted => {
+                Io.println!("trusted: ${cl.repo_realpath} (sha256:${Str.substr(cl.closure_hash, 0, 12)}, ${len(cl.file_order)} file(s))")
+                return Result.Ok(0)
+            },
+            trust_store.TrustStatus.Untrusted => {
+                Io.println!("untrusted: ${cl.repo_realpath} (sha256:${Str.substr(cl.closure_hash, 0, 12)})")
+                return Result.Ok(1)
+            },
+            trust_store.TrustStatus.Changed(changes) => {
+                Io.println!("changed (re-approval required): ${cl.repo_realpath} (sha256:${Str.substr(cl.closure_hash, 0, 12)})")
+                for c in changes {
+                    Io.println!("  ${c}")
+                }
+                return Result.Ok(1)
+            },
+        }
+    }
+    let rec = trust_store.approve_trust!(root_dir)?
+    Io.println!("dew trust: approved ${rec.repo_realpath} (sha256:${Str.substr(rec.closure_hash, 0, 12)}, ${len(rec.files)} file(s))")
+    return Result.Ok(0)
+}
+
+fn _run_dew_run_cli!(args: [str]) -> Result<i64, str> {
+    var list_only = false
+    var json_out = false
+    var opts = dew_script.default_task_run_options()
+    var task_name = ""
+    var task_args: [str] = []
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if task_name == "" {
+            if a == "-h" || a == "--help" {
+                Io.println!("Usage: dew run [flags] [<task> [args...]]\n\nRuns tasks defined in dew.taza using the zero-clang cached Taza VM.\n\nFlags:\n  --list, -l     List discovered tasks and Tier 3 pure checks (zero compile)\n  --json         Emit discovered tasks & params as JSON (zero compile)\n  --dry-run, -n  Print task DAG order without executing\n  --yes, -y      Skip @confirm prompts\n  --summary      Agent/CI output mode (1-line pass, full buffered output on failure)")
+                return Result.Ok(0)
+            } else if a == "--list" || a == "-l" {
+                list_only = true
+            } else if a == "--json" {
+                json_out = true
+            } else if a == "--dry-run" || a == "-n" {
+                opts = dew_script.TaskRunOptions { ..opts, dry_run: true }
+            } else if a == "--yes" || a == "-y" {
+                opts = dew_script.TaskRunOptions { ..opts, yes: true }
+            } else if a == "--summary" {
+                opts = dew_script.TaskRunOptions { ..opts, summary_mode: true }
+            } else if a == "--" {
+                i += 1
+                while i < len(args) {
+                    if task_name == "" {
+                        task_name = args[i]
+                    } else {
+                        task_args = push(task_args, args[i])
+                    }
+                    i += 1
+                }
+                break
+            } else if !Str.starts_with(a, "-") {
+                task_name = a
+            } else {
+                return Result.Err("unknown `dew run` flag '${a}' (run `dew run --help`)")
+            }
+        } else {
+            if a == "--" {
+                i += 1
+                while i < len(args) {
+                    task_args = push(task_args, args[i])
+                    i += 1
+                }
+                break
+            }
+            task_args = push(task_args, a)
+        }
+        i += 1
+    }
+
+    let cwd = Os.cwd!()
+    let root_dir = match dew_script.find_dew_taza!(cwd) {
+        Option.Some(pair) => pair.1,
+        Option.None => return Result.Err("no dew.taza found in ${cwd} or parent directories"),
+    }
+    let src = Fs.read_file!("${root_dir}/dew.taza")?
+    let spec = dew_script_parse.parse_dew_script(src)?
+
+    if json_out {
+        Io.println!(dew_script_parse.format_task_json(spec))
+        return Result.Ok(0)
+    }
+    if list_only || task_name == "" {
+        if !list_only && task_name == "" {
+            match dew_script_parse.find_default_task(spec) {
+                Option.Some(def_t) => {
+                    return dew_script.run_dew_task!(root_dir, def_t.cli_name, [], opts)
+                },
+                Option.None => {},
+            }
+        }
+        Io.println!(dew_script_parse.format_task_list(spec))
+        return Result.Ok(0)
+    }
+    return dew_script.run_dew_task!(root_dir, task_name, task_args, opts)
+}
+
 fn run!() -> Result<i64, str> {
     let raw_args = Os.args!()
+    if len(raw_args) >= 2 && (raw_args[1] == "--taza-init" || raw_args[1] == "taza-init") && !Fs.is_file!(raw_args[1]) {
+        return _run_dew_taza_init_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "run" && !Fs.is_file!("run") {
+        return _run_dew_run_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "trust" && !Fs.is_file!("trust") {
+        return _run_dew_trust_cli!(raw_args)
+    }
     if len(raw_args) >= 2 && raw_args[1] == "hash" && !Fs.is_file!("hash") {
         return _run_dew_hash_cli!(raw_args)
     }
@@ -2472,7 +2748,7 @@ fn run!() -> Result<i64, str> {
     if len(raw_args) >= 2 && raw_args[1] == "example" && !Fs.is_file!("example") {
         return _run_dew_example_cli!(raw_args)
     }
-    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example)")
+    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, run, trust, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, --taza-init)")
         |> Cli.version(DEW_VERSION)
         |> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
         |> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")

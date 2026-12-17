@@ -1,0 +1,992 @@
+import core.types
+import std.Array
+import std.Conv
+import std.Json
+import std.Map
+import std.Set
+import std.Str
+
+// ==================== PURE TIER-0 DISCOVERY & SHIM GENERATOR FOR dew.taza ====================
+
+pub struct TaskParam {
+    name: str,
+    ty: str,
+    optional: bool,
+}
+
+pub enum ExportKind {
+    Check,
+    Plan,
+    Task,
+}
+
+pub struct DewExport {
+    kind: ExportKind,
+    fn_name: str,
+    cli_name: str,
+    is_impure: bool,
+    params: [TaskParam],
+    ret_ty: str,
+    doc: str,
+    group: str,
+    confirm: str,
+    depends: [str],
+    depends_post: [str],
+    watch_files: [str],
+    is_private: bool,
+    is_default: bool,
+    os_filter: str,
+    line: i64,
+}
+
+pub struct DewScriptSpec {
+    exports: [DewExport],
+    local_imports: [str],
+}
+
+fn _is_ident_char(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 33
+}
+
+fn _split_csv(raw: str) -> [str] {
+    var out: [str] = []
+    for part in Str.split(raw, ",") {
+        let t = Str.trim(part)
+        if t != "" {
+            out = push(out, t)
+        }
+    }
+    return out
+}
+
+// Validate a local import module path (e.g. "scripts.helpers") — rejects traversal, leading slash, URLs.
+pub fn validate_local_import_rel(mod_path: str) -> Result<str, str> {
+    let s = Str.trim(mod_path)
+    if s == "" {
+        return Result.Err("empty import path")
+    }
+    if Str.starts_with(s, "/") || Str.contains(s, "\\") || Str.contains(s, "..") || Str.contains(s, "://") {
+        return Result.Err("unsafe import path '${mod_path}' (must stay inside repository)")
+    }
+    let segs = Str.split(s, ".")
+    var parts: [str] = []
+    for seg in segs {
+        let t = Str.trim(seg)
+        if t == "" || t == "." || t == ".." {
+            return Result.Err("invalid import segment in '${mod_path}'")
+        }
+        parts = push(parts, t)
+    }
+    return Result.Ok(Str.join(parts, "/") + ".taza")
+}
+
+// Extract local (non-std, non-dew_sdk) import relative file paths from a Taza source file.
+pub fn parse_local_imports(src: str) -> Result<[str], str> {
+    var out: [str] = []
+    var seen: Set<str> = Set.new()
+    for raw_line in Str.lines(src) {
+        let t = Str.trim(raw_line)
+        if !Str.starts_with(t, "import ") {
+            continue
+        }
+        var rest = Str.trim(Str.substr(t, 7, len(t) - 7))
+        // Strip trailing " as Alias" or ".{...}"
+        let as_idx = Str.find(rest, " as ")
+        if as_idx > 0 {
+            rest = Str.trim(Str.substr(rest, 0, as_idx))
+        }
+        let br_idx = Str.find(rest, ".{")
+        if br_idx > 0 {
+            rest = Str.trim(Str.substr(rest, 0, br_idx))
+        }
+        if rest == "" || Str.starts_with(rest, "std.") || rest == "dew_sdk" || Str.starts_with(rest, "dew_sdk.") {
+            continue
+        }
+        let rel = validate_local_import_rel(rest)?
+        if !Set.has(seen, rel) {
+            seen = Set.add(seen, rel)
+            out = push(out, rel)
+        }
+    }
+    return Result.Ok(Array.sort_str(out))
+}
+
+fn _parse_params(raw: str) -> [TaskParam] {
+    let trimmed = Str.trim(raw)
+    if trimmed == "" {
+        return []
+    }
+    // Split on top-level commas (respecting <> and [] and ())
+    var parts: [str] = []
+    var cur_start = 0
+    var depth = 0
+    var i = 0
+    let n = len(trimmed)
+    while i < n {
+        let b = Str.byte_at(trimmed, i)
+        if b == 60 || b == 91 || b == 40 {
+            depth += 1
+        } else if b == 62 || b == 93 || b == 41 {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if b == 44 && depth == 0 {
+            parts = push(parts, Str.trim(Str.substr(trimmed, cur_start, i - cur_start)))
+            cur_start = i + 1
+        }
+        i += 1
+    }
+    if cur_start < n {
+        parts = push(parts, Str.trim(Str.substr(trimmed, cur_start, n - cur_start)))
+    }
+    var out: [TaskParam] = []
+    for p in parts {
+        if p == "" {
+            continue
+        }
+        let colon = Str.find(p, ":")
+        if colon <= 0 {
+            continue
+        }
+        let pname = Str.trim(Str.substr(p, 0, colon))
+        let pty = Str.trim(Str.substr(p, colon + 1, len(p) - colon - 1))
+        let is_opt = Str.starts_with(pty, "Option<")
+        out = push(out, TaskParam {
+            name: pname,
+            ty: pty,
+            optional: is_opt,
+        })
+    }
+    return out
+}
+
+fn _kebab(s: str) -> str {
+    return Str.replace(s, "_", "-")
+}
+
+// Pure Tier-0 parser: extracts all pub fn check_*, plan_*, task_*! declarations, typed params, docs, and @tags.
+pub fn parse_dew_script(src: str) -> Result<DewScriptSpec, str> {
+    let imports = parse_local_imports(src)?
+    let lines = Str.lines(src)
+    var exports: [DewExport] = []
+    var pending_docs: [str] = []
+    var group = ""
+    var confirm = ""
+    var depends: [str] = []
+    var depends_post: [str] = []
+    var watch_files: [str] = []
+    var is_private = false
+    var is_default = false
+    var os_filter = ""
+
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i]
+        let t = Str.trim(ln)
+        if Str.starts_with(t, "//") {
+            let body = Str.trim(Str.substr(t, 2, len(t) - 2))
+            if Str.starts_with(body, "@group ") {
+                group = Str.trim(Str.substr(body, 7, len(body) - 7))
+            } else if body == "@confirm" {
+                confirm = "Proceed?"
+            } else if Str.starts_with(body, "@confirm ") {
+                confirm = Str.trim(Str.substr(body, 9, len(body) - 9))
+            } else if Str.starts_with(body, "@depends ") {
+                depends = depends + _split_csv(Str.substr(body, 9, len(body) - 9))
+            } else if Str.starts_with(body, "@depends_post ") {
+                depends_post = depends_post + _split_csv(Str.substr(body, 14, len(body) - 14))
+            } else if Str.starts_with(body, "@files ") {
+                watch_files = watch_files + _split_csv(Str.substr(body, 7, len(body) - 7))
+            } else if body == "@private" {
+                is_private = true
+            } else if body == "@default" {
+                is_default = true
+            } else if Str.starts_with(body, "@os ") {
+                os_filter = Str.lower(Str.trim(Str.substr(body, 4, len(body) - 4)))
+            } else if !Str.starts_with(body, "===") {
+                if body != "" {
+                    pending_docs = push(pending_docs, body)
+                }
+            }
+            i += 1
+            continue
+        }
+        if t == "" {
+            pending_docs = []
+            group = ""
+            confirm = ""
+            depends = []
+            depends_post = []
+            watch_files = []
+            is_private = false
+            is_default = false
+            os_filter = ""
+            i += 1
+            continue
+        }
+        if Str.starts_with(t, "pub fn ") {
+            let rest = Str.trim(Str.substr(t, 7, len(t) - 7))
+            let lp = Str.find(rest, "(")
+            if lp > 0 {
+                let fn_name = Str.trim(Str.substr(rest, 0, lp))
+                // Collect signature across lines until matching ')'
+                var sig_acc = Str.substr(rest, lp + 1, len(rest) - lp - 1)
+                var j = i
+                while Str.find(sig_acc, ")") < 0 && j + 1 < len(lines) {
+                    j += 1
+                    sig_acc = sig_acc + " " + Str.trim(lines[j])
+                }
+                let rp = Str.find(sig_acc, ")")
+                if rp >= 0 {
+                    let params_raw = Str.substr(sig_acc, 0, rp)
+                    let after_rp = Str.trim(Str.substr(sig_acc, rp + 1, len(sig_acc) - rp - 1))
+                    var ret_ty = "void"
+                    if Str.starts_with(after_rp, "->") {
+                        var rpart = Str.trim(Str.substr(after_rp, 2, len(after_rp) - 2))
+                        let brace = Str.find(rpart, "{")
+                        if brace >= 0 {
+                            rpart = Str.trim(Str.substr(rpart, 0, brace))
+                        }
+                        if rpart != "" {
+                            ret_ty = rpart
+                        }
+                    }
+                    let is_impure = Str.ends_with(fn_name, "!")
+                    let bare_name = if is_impure {
+                        Str.substr(fn_name, 0, len(fn_name) - 1)
+                    } else {
+                        fn_name
+                    }
+                    var matched = false
+                    var kind = ExportKind.Task
+                    var cli_name = ""
+                    if Str.starts_with(bare_name, "check_") && len(bare_name) > 6 {
+                        kind = ExportKind.Check
+                        cli_name = _kebab(Str.substr(bare_name, 6, len(bare_name) - 6))
+                        matched = true
+                    } else if Str.starts_with(bare_name, "plan_") && len(bare_name) > 5 {
+                        kind = ExportKind.Plan
+                        cli_name = _kebab(Str.substr(bare_name, 5, len(bare_name) - 5))
+                        matched = true
+                    } else if Str.starts_with(bare_name, "task_") && len(bare_name) > 5 {
+                        kind = ExportKind.Task
+                        cli_name = _kebab(Str.substr(bare_name, 5, len(bare_name) - 5))
+                        matched = true
+                    }
+                    if matched {
+                        let doc = if len(pending_docs) > 0 {
+                            pending_docs[0]
+                        } else {
+                            ""
+                        }
+                        exports = push(exports, DewExport {
+                            kind: kind,
+                            fn_name: fn_name,
+                            cli_name: cli_name,
+                            is_impure: is_impure,
+                            params: _parse_params(params_raw),
+                            ret_ty: ret_ty,
+                            doc: doc,
+                            group: group,
+                            confirm: confirm,
+                            depends: depends,
+                            depends_post: depends_post,
+                            watch_files: watch_files,
+                            is_private: is_private,
+                            is_default: is_default,
+                            os_filter: os_filter,
+                            line: i + 1,
+                        })
+                    }
+                }
+            }
+        }
+        pending_docs = []
+        group = ""
+        confirm = ""
+        depends = []
+        depends_post = []
+        watch_files = []
+        is_private = false
+        is_default = false
+        os_filter = ""
+        i += 1
+    }
+    return Result.Ok(DewScriptSpec {
+        exports: exports,
+        local_imports: imports,
+    })
+}
+
+pub fn find_task(spec: DewScriptSpec, name: str) -> Option<DewExport> {
+    let want = _kebab(Str.trim(name))
+    for ex in spec.exports {
+        if ex.kind == ExportKind.Task && (ex.cli_name == want || ex.fn_name == name) {
+            return Option.Some(ex)
+        }
+    }
+    return Option.None
+}
+
+pub fn find_default_task(spec: DewScriptSpec) -> Option<DewExport> {
+    for ex in spec.exports {
+        if ex.kind == ExportKind.Task && ex.is_default {
+            return Option.Some(ex)
+        }
+    }
+    return Option.None
+}
+
+pub fn list_checks(spec: DewScriptSpec) -> [DewExport] {
+    var out: [DewExport] = []
+    for ex in spec.exports {
+        if ex.kind == ExportKind.Check {
+            out = push(out, ex)
+        }
+    }
+    return out
+}
+
+pub fn list_tasks(spec: DewScriptSpec, include_private: bool) -> [DewExport] {
+    var out: [DewExport] = []
+    for ex in spec.exports {
+        if ex.kind == ExportKind.Task && (include_private || !ex.is_private) {
+            out = push(out, ex)
+        }
+    }
+    return out
+}
+
+// Resolve topological execution order for a task's @depends (cycle-safe!) plus its @depends_post teardown list.
+fn _visit_dep(
+    spec: DewScriptSpec,
+    name: str,
+    visiting: Set<str>,
+    visited: Set<str>,
+    order: [DewExport],
+) -> Result<(Set<str>, [DewExport]), str> {
+    let key = _kebab(name)
+    if Set.has(visited, key) {
+        return Result.Ok((visited, order))
+    }
+    if Set.has(visiting, key) {
+        return Result.Err("dew.taza: circular @depends involving task '${key}'")
+    }
+    let ex = match find_task(spec, key) {
+        Option.Some(e) => e,
+        Option.None => return Result.Err("dew.taza: unknown @depends task '${name}'"),
+    }
+    let next_visiting = Set.add(visiting, key)
+    var cur_visited = visited
+    var cur_order = order
+    for dep in ex.depends {
+        let (v2, o2) = _visit_dep(spec, dep, next_visiting, cur_visited, cur_order)?
+        cur_visited = v2
+        cur_order = o2
+    }
+    cur_visited = Set.add(cur_visited, key)
+    cur_order = push(cur_order, ex)
+    return Result.Ok((cur_visited, cur_order))
+}
+
+pub fn resolve_task_order(spec: DewScriptSpec, target_name: str) -> Result<([DewExport], [DewExport]), str> {
+    let target = match find_task(spec, target_name) {
+        Option.Some(e) => e,
+        Option.None => return Result.Err("dew.taza: unknown task '${target_name}' (run `dew run --list`)"),
+    }
+    let (_, run_order) = _visit_dep(spec, target.cli_name, Set.new(), Set.new(), [])?
+    var post_order: [DewExport] = []
+    for pn in target.depends_post {
+        match find_task(spec, pn) {
+            Option.Some(pe) => {
+                post_order = push(post_order, pe)
+            },
+            Option.None => return Result.Err("dew.taza: unknown @depends_post task '${pn}'"),
+        }
+    }
+    return Result.Ok((run_order, post_order))
+}
+
+// ==================== CLI & EDITOR FORMATTING ====================
+
+pub fn format_param_sig(params: [TaskParam]) -> str {
+    var parts: [str] = []
+    for p in params {
+        if p.ty == "bool" {
+            parts = push(parts, "[--${_kebab(p.name)}]")
+        } else if p.optional {
+            parts = push(parts, "[${p.name}]")
+        } else {
+            parts = push(parts, "<${p.name}:${p.ty}>")
+        }
+    }
+    return Str.join(parts, " ")
+}
+
+pub fn format_task_list(spec: DewScriptSpec) -> str {
+    let tasks = list_tasks(spec, false)
+    let checks = list_checks(spec)
+    var lines: [str] = []
+    if len(tasks) > 0 {
+        lines = push(lines, "Tasks (dew run <task> [args...]):")
+        for t in tasks {
+            let sig = format_param_sig(t.params)
+            let left = if sig != "" {
+                "  ${t.cli_name} ${sig}"
+            } else {
+                "  ${t.cli_name}"
+            }
+            var padded = left
+            while len(padded) < 30 {
+                padded = padded + " "
+            }
+            let grp = if t.group != "" {
+                "[${t.group}] "
+            } else {
+                ""
+            }
+            let doc = if t.doc != "" {
+                t.doc
+            } else {
+                "(line ${t.line})"
+            }
+            lines = push(lines, "${padded} ${grp}${doc}")
+        }
+    }
+    if len(checks) > 0 {
+        if len(lines) > 0 {
+            lines = push(lines, "")
+        }
+        lines = push(lines, "Tier 3 Pure Checks (auto-run by `dew check`):")
+        for c in checks {
+            var padded = "  ${c.cli_name}"
+            while len(padded) < 30 {
+                padded = padded + " "
+            }
+            let doc = if c.doc != "" {
+                c.doc
+            } else {
+                "(line ${c.line})"
+            }
+            lines = push(lines, "${padded} ${doc}")
+        }
+    }
+    if len(lines) == 0 {
+        return "dew.taza: no pub fn task_*! or check_* exports found"
+    }
+    return Str.join(lines, "\n")
+}
+
+pub fn format_task_json(spec: DewScriptSpec) -> str {
+    var items: [str] = []
+    for ex in spec.exports {
+        let kind_s = match ex.kind {
+            ExportKind.Check => "check",
+            ExportKind.Plan => "plan",
+            ExportKind.Task => "task",
+        }
+        var p_items: [str] = []
+        for p in ex.params {
+            p_items = push(p_items, Json.object([
+                Json.entry("name", Json.encode_str(p.name)),
+                Json.entry("type", Json.encode_str(p.ty)),
+                Json.entry("optional", Json.encode_bool(p.optional)),
+            ]))
+        }
+        items = push(items, Json.object([
+            Json.entry("kind", Json.encode_str(kind_s)),
+            Json.entry("name", Json.encode_str(ex.cli_name)),
+            Json.entry("fn_name", Json.encode_str(ex.fn_name)),
+            Json.entry("impure", Json.encode_bool(ex.is_impure)),
+            Json.entry("doc", Json.encode_str(ex.doc)),
+            Json.entry("group", Json.encode_str(ex.group)),
+            Json.entry("confirm", Json.encode_str(ex.confirm)),
+            Json.entry("private", Json.encode_bool(ex.is_private)),
+            Json.entry("line", Json.encode_i64(ex.line)),
+            Json.entry("params", Json.array(p_items)),
+        ]))
+    }
+    return Json.object([
+        Json.entry("exports", Json.array(items)),
+    ])
+}
+
+pub fn tasks_to_picker(dew_taza_path: str, spec: DewScriptSpec) -> [types.PickerItem] {
+    var out: [types.PickerItem] = []
+    for t in list_tasks(spec, false) {
+        let sig = format_param_sig(t.params)
+        let title = if sig != "" {
+            "${t.cli_name}  ${sig}"
+        } else {
+            t.cli_name
+        }
+        let sub = if t.doc != "" {
+            t.doc
+        } else if t.group != "" {
+            "[${t.group}] dew.taza:${t.line}"
+        } else {
+            "dew.taza:${t.line}"
+        }
+        out = push(out, types.PickerItem {
+            title: title,
+            subtitle: sub,
+            path: dew_taza_path,
+            line: t.line,
+            col: 0,
+        })
+    }
+    return out
+}
+
+// ==================== EMBEDDED SDK & AUTO-GENERATED ENTRY SHIM ====================
+
+pub const DEW_RUNNER_ABI_VERSION = "dew-runner-v1"
+
+// Embedded `dew_sdk.taza` compiled alongside `dew.taza` in the temp staging dir.
+pub fn dew_sdk_source() -> str {
+    let lines = [
+        "import std.Io",
+        "import std.Json",
+        "import std.Map",
+        "import std.Os",
+        "import std.Str",
+        "",
+        "pub struct Violation {",
+        "    rule: str,",
+        "    path: str,",
+        "    line: i64,",
+        "    col: i64,",
+        "    severity: i64,",
+        "    message: str,",
+        "}",
+        "",
+        "pub struct CheckCtx {",
+        "    root: str,",
+        "    db_path: str,",
+        "    only_file: str,",
+        "    files: Map<str, str>,",
+        "}",
+        "",
+        "pub fn error(rule: str, path: str, line: i64, message: str) -> Violation {",
+        "    return Violation { rule: rule, path: path, line: line, col: 0, severity: 1, message: message }",
+        "}",
+        "",
+        "pub fn warning(rule: str, path: str, line: i64, message: str) -> Violation {",
+        "    return Violation { rule: rule, path: path, line: line, col: 0, severity: 2, message: message }",
+        "}",
+        "",
+        "pub fn info(rule: str, path: str, line: i64, message: str) -> Violation {",
+        "    return Violation { rule: rule, path: path, line: line, col: 0, severity: 3, message: message }",
+        "}",
+        "",
+        "// Pure file lookup from the pre-loaded read-only CheckCtx file map (works inside pure fn check_*!).",
+        "pub fn file_text(ctx: CheckCtx, rel_path: str) -> Option<str> {",
+        "    return Map.get(ctx.files, rel_path)",
+        "}",
+        "",
+        "pub fn encode_violations(vs: [Violation]) -> str {",
+        "    var items: [str] = []",
+        "    for v in vs {",
+        "        items = push(items, Json.object([",
+        "            Json.entry(\"rule\", Json.encode_str(v.rule)),",
+        "            Json.entry(\"path\", Json.encode_str(v.path)),",
+        "            Json.entry(\"line\", Json.encode_i64(v.line)),",
+        "            Json.entry(\"col\", Json.encode_i64(v.col)),",
+        "            Json.entry(\"severity\", Json.encode_i64(v.severity)),",
+        "            Json.entry(\"message\", Json.encode_str(v.message)),",
+        "        ]))",
+        "    }",
+        "    return Json.array(items)",
+        "}",
+        "",
+        "pub fn read_check_ctx!() -> CheckCtx {",
+        "    var lines: [str] = []",
+        "    while true {",
+        "        match Io.read_line!() {",
+        "            Option.Some(ln) => { lines = push(lines, ln) },",
+        "            Option.None => break,",
+        "        }",
+        "    }",
+        "    let raw = Str.join(lines, \"\\n\")",
+        "    var root = \".\"",
+        "    var db_path = \"\"",
+        "    var only_file = \"\"",
+        "    var files: Map<str, str> = Map.new()",
+        "    match Json.parse(raw) {",
+        "        Result.Ok(doc) => {",
+        "            root = Json.str_or(doc, \"root\", \".\")",
+        "            db_path = Json.str_or(doc, \"db_path\", \"\")",
+        "            only_file = Json.str_or(doc, \"only_file\", \"\")",
+        "            let fobj = Json.get(doc, \"files\")",
+        "            if Json.kind(fobj) == \"object\" {",
+        "                for k in Json.keys(fobj) {",
+        "                    let fv = Json.get(fobj, k)",
+        "                    if Json.kind(fv) == \"string\" {",
+        "                        files = Map.set(files, k, Json.as_str(fv))",
+        "                    }",
+        "                }",
+        "            }",
+        "        },",
+        "        Result.Err(_) => {},",
+        "    }",
+        "    return CheckCtx { root: root, db_path: db_path, only_file: only_file, files: files }",
+        "}",
+        "",
+        "// Run an Os.ExecSpec and return Result.Err with captured output on non-zero exit.",
+        "pub fn run_ok!(spec: Os.ExecSpec, label: str) -> Result<Os.ExecOutput, str> {",
+        "    let out = Os.exec_with!(spec)?",
+        "    if out.status != 0 {",
+        "        let detail = Str.trim(if out.stderr != \"\" { out.stderr } else { out.stdout })",
+        "        return Result.Err(\"\${label} failed (exit \${out.status}): \${detail}\")",
+        "    }",
+        "    return Result.Ok(out)",
+        "}",
+        "",
+        "// Pure helper for extracting all top-level key/value strings from simple TOML/YAML-like files.",
+        "pub fn line_value_after(src: str, prefix: str) -> Option<str> {",
+        "    for line in Str.lines(src) {",
+        "        let t = Str.trim(line)",
+        "        if Str.starts_with(t, prefix) {",
+        "            return Option.Some(Str.trim(Str.substr(t, len(prefix), len(t) - len(prefix))))",
+        "        }",
+        "    }",
+        "    return Option.None",
+        "}",
+    ]
+    return Str.join(lines, "\n") + "\n"
+}
+
+// Generate `_dew_entry.taza` dispatching either pure `--dew-check` (mode="check") or `--dew-task` (mode="task").
+// Keeping check-mode entry separate guarantees --pure-only bytecode contains ZERO impure task references!
+pub fn generate_check_entry_shim(spec: DewScriptSpec) -> str {
+    let checks = list_checks(spec)
+    var lines: [str] = [
+        "import dew_sdk",
+        "import dew_user",
+        "import std.Io",
+        "",
+        "// Compile-time purity firewall: every check_* MUST be pure (fn, never fn!).",
+        "fn _run_all_pure_checks(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {",
+        "    var out: [dew_sdk.Violation] = []",
+    ]
+    for c in checks {
+        if c.is_impure {
+            continue
+        }
+        if len(c.params) == 0 {
+            lines = push(lines, "    out = out + dew_user.${c.fn_name}()")
+        } else {
+            lines = push(lines, "    out = out + dew_user.${c.fn_name}(ctx)")
+        }
+    }
+    lines = push(lines, "    return out")
+    lines = push(lines, "}")
+    lines = push(lines, "")
+    lines = push(lines, "fn main!() -> i64 {")
+    lines = push(lines, "    let ctx = dew_sdk.read_check_ctx!()")
+    lines = push(lines, "    let vs = _run_all_pure_checks(ctx)")
+    lines = push(lines, "    Io.println!(dew_sdk.encode_violations(vs))")
+    lines = push(lines, "    return 0")
+    lines = push(lines, "}")
+    return Str.join(lines, "\n") + "\n"
+}
+
+pub fn generate_task_entry_shim(spec: DewScriptSpec) -> str {
+    let tasks = list_tasks(spec, true)
+    var lines: [str] = [
+        "import dew_sdk",
+        "import dew_user",
+        "import std.Conv",
+        "import std.Io",
+        "import std.Os",
+        "import std.Str",
+        "",
+        "fn _has_flag(args: [str], flag: str) -> bool {",
+        "    for a in args {",
+        "        if a == flag { return true }",
+        "    }",
+        "    return false",
+        "}",
+        "",
+        "fn _pos_args(args: [str]) -> [str] {",
+        "    var out: [str] = []",
+        "    for a in args {",
+        "        if !Str.starts_with(a, \"--\") {",
+        "            out = push(out, a)",
+        "        }",
+        "    }",
+        "    return out",
+        "}",
+        "",
+        "fn _dispatch_task!(name: str, targs: [str]) -> Result<i64, str> {",
+        "    let pos = _pos_args(targs)",
+    ]
+    for t in tasks {
+        lines = push(lines, "    if name == \"${t.cli_name}\" || name == \"${t.fn_name}\" {")
+        var call_args: [str] = []
+        var pos_idx = 0
+        var pi = 0
+        while pi < len(t.params) {
+            let p = t.params[pi]
+            let vname = "__p_${pi}"
+            if p.ty == "bool" {
+                let fl = "--${_kebab(p.name)}"
+                lines = push(lines, "        let ${vname} = _has_flag(targs, \"${fl}\")")
+                call_args = push(call_args, vname)
+            } else if p.ty == "[str]" {
+                lines = push(lines, "        let ${vname} = targs")
+                call_args = push(call_args, vname)
+            } else if p.ty == "Option<str>" {
+                lines = push(lines, "        let ${vname}: Option<str> = if len(pos) > ${pos_idx} { Option.Some(pos[${pos_idx}]) } else { Option.None }")
+                call_args = push(call_args, vname)
+                pos_idx += 1
+            } else if p.ty == "i64" {
+                lines = push(lines, "        if len(pos) <= ${pos_idx} { return Result.Err(\"task '${t.cli_name}' requires <${p.name}:i64>\") }")
+                lines = push(lines, "        let ${vname} = Conv.parse_i64(pos[${pos_idx}])?")
+                call_args = push(call_args, vname)
+                pos_idx += 1
+            } else {
+                lines = push(lines, "        if len(pos) <= ${pos_idx} { return Result.Err(\"task '${t.cli_name}' requires <${p.name}:str>\") }")
+                lines = push(lines, "        let ${vname} = pos[${pos_idx}]")
+                call_args = push(call_args, vname)
+                pos_idx += 1
+            }
+            pi += 1
+        }
+        let call_expr = "dew_user.${t.fn_name}(${Str.join(call_args, ", ")})"
+        if Str.starts_with(t.ret_ty, "Result<") {
+            lines = push(lines, "        return ${call_expr}")
+        } else if t.ret_ty == "i64" {
+            lines = push(lines, "        return Result.Ok(${call_expr})")
+        } else {
+            lines = push(lines, "        ${call_expr}")
+            lines = push(lines, "        return Result.Ok(0)")
+        }
+        lines = push(lines, "    }")
+    }
+    lines = push(lines, "    return Result.Err(\"unknown dew.taza task '\${name}'\")")
+    lines = push(lines, "}")
+    lines = push(lines, "")
+    lines = push(lines, "fn main!() -> i64 {")
+    lines = push(lines, "    let args = Os.args!()")
+    lines = push(lines, "    if len(args) < 3 || args[1] != \"--dew-task\" {")
+    lines = push(lines, "        Io.eprintln!(\"usage: dew-runner --dew-task <name> [args...]\")")
+    lines = push(lines, "        return 1")
+    lines = push(lines, "    }")
+    lines = push(lines, "    let tname = args[2]")
+    lines = push(lines, "    var targs: [str] = []")
+    lines = push(lines, "    var k = 3")
+    lines = push(lines, "    while k < len(args) {")
+    lines = push(lines, "        targs = push(targs, args[k])")
+    lines = push(lines, "        k += 1")
+    lines = push(lines, "    }")
+    lines = push(lines, "    return match _dispatch_task!(tname, targs) {")
+    lines = push(lines, "        Result.Ok(code) => code,")
+    lines = push(lines, "        Result.Err(e) => { Io.eprintln!(\"dew.taza error: \${e}\")\n 1 },")
+    lines = push(lines, "    }")
+    lines = push(lines, "}")
+    return Str.join(lines, "\n") + "\n"
+}
+
+// Generate a complete, runnable, compiler-verified walkthrough `dew.taza` template.
+pub fn example_dew_taza() -> str {
+    let lines = [
+        "// =============================================================================",
+        "// dew.taza — Programmable Polyglot Trust Rules & Task Runner Walkthrough",
+        "//",
+        "// Generated by `dew --taza-init`. Runs via dew's bundled zero-clang Taza VM",
+        "// with cached portable `.tzb` bytecode (no `taza` or `clang` install needed!).",
+        "//",
+        "// QUICK START",
+        "//   dew run --list               Discover all tasks & Tier 3 pure checks (<5ms, zero compile)",
+        "//   dew check                    Run Tier 1 pure `check_*` rules in kernel sandbox (no trust prompt)",
+        "//   dew run --dry-run release    Preview @depends / @depends_post DAG order without running",
+        "//   dew trust                    Approve this repo's SHA-256 closure for Tier 2 tasks",
+        "//   dew run hello world --loud   Run a typed task (`str` positional + `--loud` bool flag)",
+        "//   dew run --summary hello dev  Agent/CI summary mode (1-line pass, full dump on fail)",
+        "//   :run  (inside dew editor)    Fuzzy-pick tasks right from your editor",
+        "//",
+        "// EXECUTION TIERS & SECURITY MODEL",
+        "//   Tier 0 (Static)   : `dew run --list` / `--json` / `:run` — AST parse only (no code runs).",
+        "//   Tier 1 (Pure)     : `pub fn check_*` — MUST be pure (no `!`). Compiled with `--pure-only`",
+        "//                       and executed inside OS kernel sandbox (no network, read-only FS,",
+        "//                       step budget). Runs automatically on `dew check` & editor save.",
+        "//   Tier 2 (Tasks)    : `pub fn task_*!` — Full Taza stdlib (`Os`, `Fs`, `Store`, `Http`, `Db`).",
+        "//                       Gated by out-of-repo hash-pinned `dew trust`. Any edit to `dew.taza`",
+        "//                       or its local imports blocks execution and prints a semantic AST diff.",
+        "//",
+        "// EXPORT CONVENTIONS",
+        "//   pub fn check_<name>(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation]",
+        "//     Registered as `<name>` (underscores -> dashes). Runs automatically in `dew check`.",
+        "//   pub fn task_<name>!(<typed params...>) -> Result<i64, str>",
+        "//     Registered as `dew run <name>`. Zero CLI boilerplate: parameters map automatically:",
+        "//       arg: str           -> required positional string",
+        "//       arg: i64           -> required positional integer",
+        "//       arg: Option<str>   -> optional positional string",
+        "//       flag: bool         -> optional `--flag` boolean switch (underscores -> dashes)",
+        "//       rest: [str]        -> receives all raw task arguments",
+        "//",
+        "// COMMENT ATTRIBUTES (place directly above `pub fn ...`)",
+        "//   // @files a,b,src/**/*.json   Preload matching repo files into pure `ctx` for `check_*`",
+        "//   // @group <name>              Group label shown in `dew run --list` & `:run`",
+        "//   // @depends a,b               Run prerequisite tasks first (topological, cycle-checked)",
+        "//   // @depends_post cleanup      Guaranteed teardown task (runs even if task fails!)",
+        "//   // @confirm Ship to prod?     Interactive y/N prompt before running (skip with `--yes`)",
+        "//   // @default                   Run this task when invoking bare `dew run`",
+        "//   // @private                   Hide helper task from `dew run --list`",
+        "//   // @os linux|macos            Document/tag platform-specific tasks",
+        "//",
+        "// TAZA SYNTAX CHEAT SHEET",
+        "//   let x = 1          immutable binding      |  var n = 0; n += 1   mutable binding",
+        "//   fn pure(a: i64)    pure (no I/O allowed)  |  fn act!()           impure (I/O allowed)",
+        "//   expr?              propagate Result.Err   |  x |> f(a)           pipeline -> f(x, a)",
+        "//   \"hi \${name}\"       string interpolation   |  defer { ... }       run on scope exit",
+        "//   Stdlib available: std.{Str, Array, Map, Set, Conv, Regex, Json, Toml, Fs, Os, Store, Http, Db, Crypto, Time, Io}",
+        "// =============================================================================",
+        "",
+        "import dew_sdk",
+        "import std.Fs",
+        "import std.Io",
+        "import std.Os",
+        "import std.Store",
+        "import std.Str",
+        "",
+        "// ==================== TIER 1: PURE SANDBOXED CHECKS ====================",
+        "// Runs automatically on `dew check` and editor save with ZERO network / FS-write access.",
+        "",
+        "// @files README.md,package.json,taza.toml,Cargo.toml,pyproject.toml",
+        "// Flag accidental FIXME/DO-NOT-SHIP markers in top-level project manifests & README.",
+        "pub fn check_no_ship_blockers(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {",
+        "    var vs: [dew_sdk.Violation] = []",
+        "    for rel in [\"README.md\", \"package.json\", \"taza.toml\", \"Cargo.toml\", \"pyproject.toml\"] {",
+        "        match dew_sdk.file_text(ctx, rel) {",
+        "            Option.Some(src) => {",
+        "                var line_no = 1",
+        "                for line in Str.lines(src) {",
+        "                    if Str.contains(line, \"DO_NOT_SHIP\") {",
+        "                        vs = push(vs, dew_sdk.error(\"no-ship-blockers\", rel, line_no, \"remove DO_NOT_SHIP marker before release\"))",
+        "                    }",
+        "                    line_no += 1",
+        "                }",
+        "            },",
+        "            Option.None => {},",
+        "        }",
+        "    }",
+        "    return vs",
+        "}",
+        "",
+        "// ==================== TIER 2: TRUSTED REPO TASKS ====================",
+        "// Run `dew trust` once, then invoke any task with `dew run <task> [args...]`.",
+        "",
+        "// @group demo",
+        "// Greet someone with typed positional (`who: str`) and boolean flag (`--loud`).",
+        "pub fn task_hello!(who: str, loud: bool) -> Result<i64, str> {",
+        "    let msg = \"hello, \${who}!\"",
+        "    Io.println!(if loud { Str.upper(msg) } else { msg })",
+        "    return Result.Ok(0)",
+        "}",
+        "",
+        "// @group dev",
+        "// Run a command inside an OS kernel sandbox (zero network + read-only repo + writable tmp).",
+        "pub fn task_hermetic_smoke!() -> Result<i64, str> {",
+        "    let tmp = Fs.temp_dir!(\"dew-hermetic-\")?",
+        "    defer {",
+        "        let _ = Fs.remove_tree_force!(tmp)",
+        "    }",
+        "    let spec = Os.cmd(\"sh\", [\"-c\", \"printf 'sandbox ok on %s\\\\n' \\\"$(uname -s)\\\"\"])",
+        "        |> Os.with_no_net",
+        "        |> Os.with_read_only_fs([tmp])",
+        "        |> Os.with_env(\"TMPDIR\", tmp)",
+        "    let out = dew_sdk.run_ok!(spec, \"hermetic smoke\")?",
+        "    Io.print!(out.stdout)",
+        "    return Result.Ok(0)",
+        "}",
+        "",
+        "// @group dev",
+        "// Cache an artifact in std.Store keyed on content hashes (instant hit when inputs unchanged).",
+        "pub fn task_cached_manifest!() -> Result<i64, str> {",
+        "    let self_hash = Fs.hash_file!(\"dew.taza\")?",
+        "    let store = Store.open_default!()?",
+        "    let recipe = Store.recipe(\"dew-walkthrough-stamp\")",
+        "        |> Store.with_target(\"\${Os.os()}-\${Os.arch()}\")",
+        "        |> Store.with_input(\"dew.taza\", self_hash)",
+        "    let art = store |> Store.realize!(recipe, |out_dir| => {",
+        "        let _ = Fs.write_file!(\"\${out_dir}/stamp.txt\", \"dew.taza=\${self_hash}\\n\")?",
+        "        Result.Ok(true)",
+        "    })?",
+        "    let status = if art.from_cache { \"cache-hit\" } else { \"built\" }",
+        "    Io.println!(\"artifact (\${status}): \${art.path} [\${Str.substr(art.tree_hash, 0, 12)}]\")",
+        "    return Result.Ok(0)",
+        "}",
+        "",
+        "// @private",
+        "// Prerequisite task run automatically before `release` via @depends.",
+        "pub fn task_prep!() -> Result<i64, str> {",
+        "    Io.println!(\"[prep] pre-flight checks ok\")",
+        "    return Result.Ok(0)",
+        "}",
+        "",
+        "// @private",
+        "// Guaranteed teardown task run after `release` via @depends_post (even on failure).",
+        "pub fn task_cleanup!() -> Result<i64, str> {",
+        "    Io.println!(\"[cleanup] teardown complete\")",
+        "    return Result.Ok(0)",
+        "}",
+        "",
+        "// @group release",
+        "// @depends prep, hermetic-smoke",
+        "// @depends_post cleanup",
+        "// @confirm Run walkthrough release task?",
+        "// Example DAG task with @depends, @depends_post, @confirm, and typed args.",
+        "pub fn task_release!(tag: str, dry_run: bool) -> Result<i64, str> {",
+        "    if dry_run {",
+        "        Io.println!(\"[release] dry-run for \${tag}\")",
+        "        return Result.Ok(0)",
+        "    }",
+        "    Io.println!(\"[release] shipping \${tag} (customize this task for your repo!)\")",
+        "    return Result.Ok(0)",
+        "}",
+    ]
+    return Str.join(lines, "\n") + "\n"
+}
+
+// ==================== PURE UNIT TESTS ====================
+expect {
+    let raw = example_dew_taza()
+    match parse_dew_script(raw) {
+        Result.Ok(sp) => {
+            let ok_chk = len(list_checks(sp)) == 1 && list_checks(sp)[0].cli_name == "no-ship-blockers"
+            let ok_tsk = len(list_tasks(sp, false)) == 4 && len(list_tasks(sp, true)) == 6
+            let ok_dag = match resolve_task_order(sp, "release") {
+                Result.Ok(pair) => len(pair.0) == 3 && pair.0[0].cli_name == "prep" && pair.0[1].cli_name == "hermetic-smoke" && pair.0[2].cli_name == "release" && len(pair.1) == 1 && pair.1[0].cli_name == "cleanup",
+                Result.Err(_) => false,
+            }
+            ok_chk && ok_tsk && ok_dag
+        },
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    let sample = "import dew_sdk\nimport helpers.ver\n\n// Check version parity across manifests.\npub fn check_version_parity(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {\n    return []\n}\n\n// @group release\n// @depends verify\n// @confirm Ship release?\n// Bump project version.\npub fn task_bump!(tag: str, dry_run: bool) -> Result<i64, str> {\n    return Result.Ok(0)\n}\n\n// Run checks and tests.\npub fn task_verify!() -> Result<i64, str> {\n    return Result.Ok(0)\n}\n"
+    match parse_dew_script(sample) {
+        Result.Ok(sp) => {
+            let ok_imp = len(sp.local_imports) == 1 && sp.local_imports[0] == "helpers/ver.taza"
+            let ok_chk = len(list_checks(sp)) == 1 && list_checks(sp)[0].cli_name == "version-parity"
+            let ok_tsk = len(list_tasks(sp, false)) == 2
+            let ok_ord = match resolve_task_order(sp, "bump") {
+                Result.Ok(pair) => len(pair.0) == 2 && pair.0[0].cli_name == "verify" && pair.0[1].cli_name == "bump",
+                Result.Err(_) => false,
+            }
+            ok_imp && ok_chk && ok_tsk && ok_ord
+        },
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    match validate_local_import_rel("../../etc/passwd") {
+        Result.Ok(_) => false,
+        Result.Err(_) => true,
+    }
+}

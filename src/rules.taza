@@ -5,6 +5,7 @@ import core.oil
 import core.rules_parse
 import core.sym_locks
 import core.types
+import dew_script
 import std.Db
 import std.Fs
 import std.Map
@@ -194,10 +195,25 @@ fn _default_msg(rule: rules_parse.ArchRule, fallback: str) -> str {
 pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], str> {
     let rules = load_rules!(root_dir)?
     let sym_reps = sym_locks_store.verify_all!(root_dir, Time.now_ms!())
-    if len(rules) == 0 && len(sym_reps) == 0 {
+    let has_script = dew_script.has_dew_taza!(root_dir)
+    if len(rules) == 0 && len(sym_reps) == 0 && !has_script {
         return Result.Ok([])
     }
     var out: [RuleViolation] = []
+    // Tier 3 pure `check_*` functions in dew.taza (sandboxed + --pure-only, zero trust prompt)
+    if has_script {
+        let script_vs = dew_script.run_dew_taza_checks!(root_dir, only_rel_path)?
+        for sv in script_vs {
+            out = push(out, RuleViolation {
+                rule_name: sv.rule_name,
+                path: sv.path,
+                line: sv.line,
+                col: sv.col,
+                severity: sv.severity,
+                message: sv.message,
+            })
+        }
+    }
     // Always verify out-of-repo AST symbol locks (even if dew.toml has 0 [[rule]] blocks!)
     for rep in sym_reps {
         let lk = rep.lock
@@ -616,14 +632,20 @@ pub fn spawn_check_file!(root_dir: str, file_path: str, bus: async_jobs.BgBus) -
         return
     }
     let abs_fp = _abs_path!(file_path)
-    let eff_root = if has_dew_toml!(root_dir) {
+    let eff_root = if has_dew_toml!(root_dir) || dew_script.has_dew_taza!(root_dir) {
         root_dir
     } else {
         match find_dew_toml!(abs_fp) {
             Option.Some(pair) => pair.1,
-            Option.None => match find_dew_toml!(root_dir) {
-                Option.Some(pair2) => pair2.1,
-                Option.None => return,
+            Option.None => match dew_script.find_dew_taza!(abs_fp) {
+                Option.Some(pair_s) => pair_s.1,
+                Option.None => match find_dew_toml!(root_dir) {
+                    Option.Some(pair2) => pair2.1,
+                    Option.None => match dew_script.find_dew_taza!(root_dir) {
+                        Option.Some(pair3) => pair3.1,
+                        Option.None => return,
+                    },
+                },
             },
         }
     }
