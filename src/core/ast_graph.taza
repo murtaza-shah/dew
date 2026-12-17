@@ -406,6 +406,136 @@ expect {
     len(es) == 1 && es[0].src_name == "outer" && es[0].dst_name == "dot" && es[0].dst_raw == "math.dot"
 }
 
+// Pure wildcard identifier matcher supporting '*' and '?' (plus trailing .name / ::name match).
+fn _wild_at(pat: str, pi: i64, text: str, ti: i64) -> bool {
+    let pn = len(pat)
+    let tn = len(text)
+    if pi >= pn {
+        return ti >= tn
+    }
+    if Str.byte_at(pat, pi) == 42 {
+        if _wild_at(pat, pi + 1, text, ti) {
+            return true
+        }
+        if ti < tn {
+            return _wild_at(pat, pi, text, ti + 1)
+        }
+        return false
+    }
+    if ti >= tn {
+        return false
+    }
+    if Str.byte_at(pat, pi) == 63 || Str.byte_at(pat, pi) == Str.byte_at(text, ti) {
+        return _wild_at(pat, pi + 1, text, ti + 1)
+    }
+    return false
+}
+
+pub fn name_matches(pat_in: str, actual: str) -> bool {
+    let pat = Str.trim(pat_in)
+    if pat == "" || actual == "" {
+        return false
+    }
+    if pat == "*" || pat == actual {
+        return true
+    }
+    if Str.contains(pat, "*") || Str.contains(pat, "?") {
+        if _wild_at(pat, 0, actual, 0) {
+            return true
+        }
+        let short = extract_short_callee(actual)
+        if short != actual && _wild_at(pat, 0, short, 0) {
+            return true
+        }
+        return false
+    }
+    return actual == pat || Str.ends_with(actual, ".${pat}") || Str.ends_with(actual, "::${pat}")
+}
+
+// Pure cycle-safe BFS: returns the shortest call path [start_fn, ..., target] that reaches
+// any callee matching `target_pat` WITHOUT passing through any function that calls `guard_pat`.
+pub fn find_unprotected_reach(
+    edges: [CallEdgeRef],
+    start_fn: str,
+    target_pat: str,
+    guard_pat: str,
+    max_depth: i64,
+) -> Option<[str]> {
+    if start_fn == "" || Str.trim(target_pat) == "" {
+        return Option.None
+    }
+    let lim = if max_depth <= 0 { 12 } else { max_depth }
+    var adj: Map<str, [(str, str)]> = Map.new()
+    for e in edges {
+        if e.caller == "" || e.callee == "" {
+            continue
+        }
+        let cur = match Map.get(adj, e.caller) {
+            Option.Some(xs) => xs,
+            Option.None => [],
+        }
+        adj = Map.set(adj, e.caller, push(cur, (e.callee, e.dst_raw)))
+    }
+    var visited: Set<str> = Set.add(Set.new(), start_fn)
+    var q_node: [str] = [start_fn]
+    var q_path: [[str]] = [[start_fn]]
+    var qi = 0
+    while qi < len(q_node) {
+        let u = q_node[qi]
+        let path = q_path[qi]
+        qi += 1
+        if len(path) - 1 >= lim {
+            continue
+        }
+        let callees = match Map.get(adj, u) {
+            Option.Some(xs) => xs,
+            Option.None => [],
+        }
+        // If `u` calls any function matching `guard_pat`, this branch is protected!
+        if Str.trim(guard_pat) != "" {
+            var guarded = false
+            for pair in callees {
+                if name_matches(guard_pat, pair.0) || name_matches(guard_pat, pair.1) {
+                    guarded = true
+                    break
+                }
+            }
+            if guarded {
+                continue
+            }
+        }
+        for pair in callees {
+            let v = pair.0
+            let vraw = pair.1
+            if name_matches(target_pat, v) || name_matches(target_pat, vraw) {
+                return Option.Some(push(path, v))
+            }
+            if !Set.has(visited, v) {
+                visited = Set.add(visited, v)
+                q_node = push(q_node, v)
+                q_path = push(q_path, push(path, v))
+            }
+        }
+    }
+    return Option.None
+}
+
+expect {
+    let es = [
+        CallEdgeRef { caller: "handle_bad", caller_path: "r.c", callee: "export_rows", line: 2, dst_raw: "export_rows" },
+        CallEdgeRef { caller: "export_rows", caller_path: "r.c", callee: "db_write_rows", line: 5, dst_raw: "db_write_rows" },
+        CallEdgeRef { caller: "handle_ok", caller_path: "r.c", callee: "require_auth", line: 9, dst_raw: "require_auth" },
+        CallEdgeRef { caller: "handle_ok", caller_path: "r.c", callee: "export_rows", line: 10, dst_raw: "export_rows" },
+    ]
+    let bad = find_unprotected_reach(es, "handle_bad", "db_write_*", "require_auth", 8)
+    let ok = find_unprotected_reach(es, "handle_ok", "db_write_*", "require_auth", 8)
+    let bad_ok = match bad {
+        Option.Some(p) => len(p) == 3 && p[0] == "handle_bad" && p[1] == "export_rows" && p[2] == "db_write_rows",
+        Option.None => false,
+    }
+    bad_ok && ok == Option.None
+}
+
 expect {
     // Cycle A -> B -> C -> A; impact(A) must terminate and reach B (depth 1) and C (depth 2)
     let es = [CallEdgeRef {

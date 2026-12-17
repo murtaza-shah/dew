@@ -13,6 +13,8 @@ pub struct MutateConfig {
     max_mutants: i64,
     jobs: i64,
     min_kill_rate: i64,
+    sandbox: bool,
+    allow_net: bool,
 }
 
 pub struct LineRange {
@@ -68,6 +70,18 @@ pub fn default_mutate_config() -> MutateConfig {
         max_mutants: 0,
         jobs: 4,
         min_kill_rate: 0,
+        sandbox: true,
+        allow_net: false,
+    }
+}
+
+fn _tbl_bool(tbl: Map<str, Toml.Value>, key: str, fallback: bool) -> bool {
+    return match Map.get(tbl, key) {
+        Option.Some(v) => match v {
+            Toml.Value.Bool(b) => b,
+            _ => fallback,
+        },
+        Option.None => fallback,
     }
 }
 
@@ -124,6 +138,8 @@ pub fn parse_mutate_config(raw: str) -> Result<MutateConfig, str> {
                 max_mutants: _tbl_i64(t, "max_mutants", defs.max_mutants),
                 jobs: _tbl_i64(t, "jobs", defs.jobs),
                 min_kill_rate: _tbl_i64(t, "min_kill_rate", defs.min_kill_rate),
+                sandbox: _tbl_bool(t, "sandbox", defs.sandbox),
+                allow_net: _tbl_bool(t, "allow_net", defs.allow_net),
             }),
             _ => Result.Err("[mutate] must be a TOML table"),
         },

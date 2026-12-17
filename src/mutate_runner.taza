@@ -111,15 +111,27 @@ fn _prepare_overlay_workspace!(root_dir: str, rel_path: str, mutated_src: str) -
     }
 }
 
-// ==================== WATCHDOG-PROTECTED SHELL EXECUTION ====================
+// ==================== WATCHDOG-PROTECTED (AND KERNEL-SANDBOXED) SHELL EXECUTION ====================
 // Returns (exit_code, timed_out, captured_output)
-fn _run_shell_cmd!(workdir: str, cmd: str, timeout_ms: i64, capture: bool) -> Result<(i64, bool, str), str> {
+fn _run_shell_cmd!(workdir: str, cmd: str, timeout_ms: i64, capture: bool, sandbox: bool, allow_net: bool) -> Result<(i64, bool, str), str> {
     let full_cmd = if capture {
         "( ${cmd} ) 2>&1"
     } else {
         "( ${cmd} ) >/dev/null 2>&1"
     }
-    let p = Os.cmd("sh", ["-c", full_cmd]) |> Os.with_cwd(workdir) |> Os.spawn_proc_with!?
+    var spec = Os.cmd("sh", ["-c", full_cmd]) |> Os.with_cwd(workdir)
+    if sandbox {
+        var writable = [workdir, "/tmp"]
+        let env_tmp = Str.trim(Os.env!("TMPDIR"))
+        if env_tmp != "" && env_tmp != "/tmp" && Fs.is_dir!(env_tmp) {
+            writable = push(writable, env_tmp)
+        }
+        spec = spec |> Os.with_read_only_fs(writable)
+        if !allow_net {
+            spec = spec |> Os.with_no_net
+        }
+    }
+    let p = Os.spawn_proc_with!(spec)?
     let done_cell = cell_new!(false)
     let to_cell = cell_new!(false)
     if timeout_ms > 0 {
@@ -471,7 +483,7 @@ pub fn collect_mutants!(root_dir: str, cfg: mutate.MutateConfig, targets: [str],
 }
 
 // ==================== PARALLEL MUTATION EXECUTION ENGINE ====================
-fn _eval_single_mutant!(root_dir: str, test_cmd: str, timeout_ms: i64, m: mutate.Mutant) -> mutate.MutantResult {
+fn _eval_single_mutant!(root_dir: str, test_cmd: str, timeout_ms: i64, m: mutate.Mutant, sandbox: bool, allow_net: bool) -> mutate.MutantResult {
     let t0 = Time.now_ms!()
     let full = ast_db.full_path(m.rel_path, root_dir)
     let orig_src = match Fs.read_file!(full) {
@@ -496,7 +508,7 @@ fn _eval_single_mutant!(root_dir: str, test_cmd: str, timeout_ms: i64, m: mutate
     defer {
         let _ = Fs.remove_tree_force!(ws)
     }
-    return match _run_shell_cmd!(ws, test_cmd, timeout_ms, false) {
+    return match _run_shell_cmd!(ws, test_cmd, timeout_ms, false, sandbox, allow_net) {
         Result.Err(_) => mutate.MutantResult {
             mutant: m,
             outcome: mutate.MutantOutcome.Error,
@@ -523,6 +535,10 @@ fn _eval_single_mutant!(root_dir: str, test_cmd: str, timeout_ms: i64, m: mutate
 }
 
 pub fn run_mutation_suite!(root_dir: str, test_cmd: str, mutants: [mutate.Mutant], timeout_ms: i64, jobs: i64) -> Result<MutateReport, str> {
+    return run_mutation_suite_with!(root_dir, test_cmd, mutants, timeout_ms, jobs, true, false)
+}
+
+pub fn run_mutation_suite_with!(root_dir: str, test_cmd: str, mutants: [mutate.Mutant], timeout_ms: i64, jobs: i64, sandbox: bool, allow_net: bool) -> Result<MutateReport, str> {
     let suite_t0 = Time.now_ms!()
     // 1. Run baseline test suite on clean workspace first!
     let base_t0 = Time.now_ms!()
@@ -531,7 +547,7 @@ pub fn run_mutation_suite!(root_dir: str, test_cmd: str, mutants: [mutate.Mutant
     } else {
         30000
     }
-    let (base_code, base_to, base_out) = _run_shell_cmd!(root_dir, test_cmd, base_timeout, true)?
+    let (base_code, base_to, base_out) = _run_shell_cmd!(root_dir, test_cmd, base_timeout, true, false, true)?
     let baseline_ms = Time.now_ms!() - base_t0
     if base_to {
         return Result.Err("baseline test command timed out after ${base_timeout}ms: ${test_cmd}")
@@ -593,7 +609,7 @@ pub fn run_mutation_suite!(root_dir: str, test_cmd: str, mutants: [mutate.Mutant
                     break
                 }
                 let m = mutants[my_i]
-                let r = _eval_single_mutant!(root_dir, test_cmd, eff_timeout, m)
+                let r = _eval_single_mutant!(root_dir, test_cmd, eff_timeout, m, sandbox, allow_net)
                 let _ = Sync.with_mutex!(mu, || {
                     let cur_m = cell_get!(res_map)
                     cell_set!(res_map, Map.set(cur_m, my_i, r))
@@ -683,7 +699,7 @@ pub fn run_mutate_init!(root_dir: str, cmd_override: str, to_stdout: bool, force
     var timeout_ms = 5000
     var timing_note = ""
     let t0 = Time.now_ms!()
-    match _run_shell_cmd!(root_dir, cmd, 15000, false) {
+    match _run_shell_cmd!(root_dir, cmd, 15000, false, false, true) {
         Result.Ok(res) => {
             let bms = Time.now_ms!() - t0
             if !res.1 && res.0 == 0 {

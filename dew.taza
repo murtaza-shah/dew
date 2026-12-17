@@ -102,6 +102,91 @@ pub fn check_version_parity(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {
     return vs
 }
 
+// @files src/main.taza
+// Ensure every CLI subcommand dispatched in run!() is documented in Cli.app("dew", ...) help text.
+pub fn check_cli_help_parity(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {
+    let main_src = match dew_sdk.file_text(ctx, MAIN_TAZA_PATH) {
+        Option.Some(s) => s,
+        Option.None => return [],
+    }
+    var help_line = ""
+    var help_ln_no = 1
+    var subcmds: [(str, i64)] = []
+    var ln_no = 1
+    var in_run = false
+    for line in Str.lines(main_src) {
+        let t = Str.trim(line)
+        if Str.starts_with(t, "fn run!()") {
+            in_run = true
+        } else if in_run && Str.starts_with(t, "let cli = Cli.app(\"dew\",") {
+            help_line = t
+            help_ln_no = ln_no
+            break
+        } else if in_run && Str.contains(t, "raw_args[1] == \"") {
+            let needle = "raw_args[1] == \""
+            let pos = Str.find(t, needle)
+            if pos >= 0 {
+                let rest = Str.substr(t, pos + len(needle), len(t) - pos - len(needle))
+                let q2 = Str.find(rest, "\"")
+                if q2 > 0 {
+                    let cmd = Str.substr(rest, 0, q2)
+                    subcmds = push(subcmds, (cmd, ln_no))
+                }
+            }
+        }
+        ln_no += 1
+    }
+    if help_line == "" {
+        return []
+    }
+    var vs: [dew_sdk.Violation] = []
+    for pair in subcmds {
+        let cmd = pair.0
+        if !Str.contains(help_line, cmd) {
+            vs = push(vs, dew_sdk.error("cli-help-parity", MAIN_TAZA_PATH, help_ln_no, "CLI subcommand '${cmd}' (dispatched at line ${pair.1}) is missing from Cli.app(\"dew\", ...) help text"))
+        }
+    }
+    return vs
+}
+
+// @files src/core/modal.taza,src/core/render.taza
+// Ensure core editor :commands implemented in modal.taza are documented in render.taza's <Space>? help menu.
+pub fn check_editor_help_parity(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {
+    let render_src = match dew_sdk.file_text(ctx, "src/core/render.taza") {
+        Option.Some(s) => s,
+        Option.None => return [],
+    }
+    let modal_src = match dew_sdk.file_text(ctx, "src/core/modal.taza") {
+        Option.Some(s) => s,
+        Option.None => return [],
+    }
+    var vs: [dew_sdk.Violation] = []
+    for cmd in ["check", "run", "query", "apply", "diff", "review", "slice", "lock", "ts"] {
+        if Str.contains(modal_src, "cmd == \"${cmd}\"") && !Str.contains(render_src, ":${cmd}") {
+            vs = push(vs, dew_sdk.error("editor-help-parity", "src/core/render.taza", 740, "editor command ':${cmd}' exists in src/core/modal.taza but is missing from <Space>? help in render.taza"))
+        }
+    }
+    return vs
+}
+
+// Clean architecture layers: pure core never imports shell/store/runner modules, and stores never import main/runners.
+pub fn check_layers(g: dew_sdk.Graph) -> [dew_sdk.Violation] {
+    return dew_sdk.layers(g, [
+        dew_sdk.layer("core", "src/core/**", []),
+        dew_sdk.layer("stores", "src/*_store.taza", ["core"]),
+        dew_sdk.layer("runners", "src/*_runner.taza", ["core", "stores"]),
+        dew_sdk.layer("shell", "src/main.taza", ["core", "stores", "runners"]),
+    ])
+}
+
+// Diff-aware ABI guard: warn when dew_sdk_source changes semantically without touching DEW_RUNNER_ABI_VERSION.
+pub fn check_sdk_abi_diff(d: dew_sdk.Diff) -> [dew_sdk.Violation] {
+    return d
+        |> dew_sdk.changed_in("src/core/dew_script_parse.taza")
+        |> dew_sdk.where_change(|c| c.symbol == "dew_sdk_source" || c.symbol == "generate_check_entry_shim")
+        |> dew_sdk.warn_each_change("sdk-abi-reminder", "dew_sdk/shim changed — verify DEW_RUNNER_ABI_VERSION was bumped if wire schema changed")
+}
+
 // ==================== TIER 2 REPO TASKS (zero-boilerplate `dew run <task>`) ====================
 
 fn _taza_bin!() -> str {
@@ -197,4 +282,19 @@ pub fn task_build!(link: bool) -> Result<i64, str> {
     let status = if art.from_cache { "cache-hit" } else { "built" }
     Io.println!("dew ${ver} (${target}): ${status} -> ${art.path} [${Str.substr(art.tree_hash, 0, 16)}]")
     return Result.Ok(0)
+}
+
+// @group test
+// Run kernel-sandboxed mutation testing on a pure src/core/ file using the zero-clang VM test runner.
+pub fn task_mutate_core!(target: Option<str>) -> Result<i64, str> {
+    let f = match target {
+        Option.Some(p) => p,
+        Option.None => "src/core/dew_script_parse.taza",
+    }
+    let taza = _taza_bin!()
+    let dew_bin = if Fs.is_file!("./dew") { "./dew" } else { "dew" }
+    let test_cmd = "${taza} test --vm ${f}"
+    let rc = Os.cmd(dew_bin, ["mutate", f, "--cmd", test_cmd, "--jobs", "2", "--max", "20"])
+        |> Os.exec_interactive_with!?
+    return Result.Ok(rc)
 }

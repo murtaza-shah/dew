@@ -1,6 +1,7 @@
 import ast_db
 import async_jobs
 import core.ast_diff
+import core.ast_graph
 import core.oil
 import core.rules_parse
 import core.sym_locks
@@ -513,6 +514,46 @@ pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], 
                 })
             }
         }
+        // Tier 1i: forbid_reaches (transitive call-graph reachability with optional `symbols` filter & `unless_calls` guard!)
+        if rule.forbid_reaches != "" {
+            let all_edges = ast_db.load_all_call_edges!(root_dir)
+            let stmt = taza_db_prepare!(db, "SELECT f.path, n.start_line, n.start_col, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND (n.kind LIKE '%function%' OR n.kind LIKE '%method%') AND n.name != '' ORDER BY f.path, n.start_line")
+            while taza_db_step!(stmt) == 1 {
+                let rel = taza_db_col_str(stmt, 0)
+                let ln = taza_db_col_i64(stmt, 1)
+                let col = taza_db_col_i64(stmt, 2)
+                let fname = taza_db_col_str(stmt, 3)
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                if rule.symbols != "" && !ast_graph.name_matches(rule.symbols, fname) {
+                    continue
+                }
+                match ast_graph.find_unprotected_reach(all_edges, fname, rule.forbid_reaches, rule.unless_calls, 12) {
+                    Option.Some(chain) => {
+                        let path_s = Str.join(chain, " → ")
+                        let guard_note = if rule.unless_calls != "" {
+                            " without calling '${rule.unless_calls}'"
+                        } else {
+                            ""
+                        }
+                        let base = _default_msg(rule, "'${fname}' reaches '${rule.forbid_reaches}'${guard_note}")
+                        out = push(out, RuleViolation {
+                            rule_name: rule.name,
+                            path: rel,
+                            line: ln,
+                            col: col,
+                            severity: rule.severity,
+                            message: "[${rule.name}] ${base} (${path_s})",
+                        })
+                    },
+                    Option.None => {},
+                }
+            }
+        }
         // Tier 2: Read-only custom SQL rule returning (path, line[, message])
         if rule.sql_query != "" {
             let safe_sql = rules_parse.validate_readonly_sql(rule.sql_query)?
@@ -817,5 +858,38 @@ fn test_example_dew_toml_runs_cleanly!() -> void {
     match run_rules!(tmp, "") {
         Result.Ok(_) => {},
         Result.Err(e) => Test.fail!("example_dew_toml failed to execute cleanly against .dew/index.db: ${e}"),
+    }
+}
+
+fn test_dew_rules_forbid_reaches_with_guard!() -> void {
+    match ts_client.find_sidecar_bin!() {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-rules-reaches-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    defer { let _ = Fs.remove_all!(tmp) }
+    let client = match ts_client.start!(tmp) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    defer { ts_client.shutdown!(Option.Some(client)) }
+    if !ts_client.has_parser!(client, "c") {
+        return
+    }
+    let toml = "[[rule]]\nname = \"auth-boundary\"\nfiles = \"src/routes/**\"\nsymbols = \"handle_*\"\nforbid_reaches = \"db_write_*\"\nunless_calls = \"require_auth\"\nmessage = \"route reaches DB write without auth\"\n"
+    let _ = Fs.mkdir_all!("${tmp}/src/routes")
+    let _ = Fs.write_file!("${tmp}/dew.toml", toml)
+    let routes_c = "void db_write_row(void) {}\nvoid require_auth(void) {}\nvoid save_helper(void) { db_write_row(); }\nvoid handle_bad(void) { save_helper(); }\nvoid handle_good(void) { require_auth(); save_helper(); }\n"
+    let _ = Fs.write_file!("${tmp}/src/routes/api.c", routes_c)
+    let _ = ts_client.index_workspace_sync!(client, true)
+    match run_rules!(tmp, "") {
+        Result.Ok(vs) => {
+            Test.assert_eq_i64!(len(vs), 1, "only handle_bad violates auth-boundary; handle_good is guarded by require_auth")
+            Test.assert_true!(Str.contains(vs[0].message, "handle_bad") && Str.contains(vs[0].message, "db_write_row"), "violation shows full call chain")
+        },
+        Result.Err(e) => Test.fail!("run_rules! forbid_reaches failed: ${e}"),
     }
 }

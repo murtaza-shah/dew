@@ -1,9 +1,14 @@
 import ast_db
+import core.ast_diff
+import core.ast_graph
+import core.buffer
 import core.dew_script_parse
 import core.oil
 import core.sym_locks
+import diff
 import std.Array
 import std.Crypto
+import std.Db
 import std.Fs
 import std.Io
 import std.Json
@@ -15,6 +20,288 @@ import std.Str
 import std.Test
 import std.Time
 import trust_store
+import ts_client
+
+extern fn taza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn taza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn taza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn taza_db_step!(stmt: Db.Stmt) -> i64
+extern fn taza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn taza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+struct _WireFuncInfo {
+    name: str,
+    path: str,
+    kind: str,
+    line: i64,
+    end_line: i64,
+    lines: i64,
+    doc: str,
+    callers: [str],
+    callees: [str],
+    mutations: i64,
+    is_used: bool,
+}
+
+struct _WireTypeInfo {
+    name: str,
+    path: str,
+    kind: str,
+    line: i64,
+    end_line: i64,
+    doc: str,
+}
+
+struct _WireImportInfo {
+    path: str,
+    module: str,
+    line: i64,
+}
+
+struct _WireGraph {
+    functions: [_WireFuncInfo],
+    types: [_WireTypeInfo],
+    imports: [_WireImportInfo],
+    files: [str],
+}
+
+struct _WireDiffChange {
+    symbol: str,
+    path: str,
+    kind: str,
+    line: i64,
+    added: bool,
+    removed: bool,
+    sig_changed: bool,
+    body_changed: bool,
+    impact_count: i64,
+}
+
+struct _WireDiff {
+    base_ref: str,
+    changes: [_WireDiffChange],
+    touched_files: [str],
+    added_files: [str],
+}
+
+struct _WireCheckCtx {
+    root: str,
+    db_path: str,
+    only_file: str,
+    files: Map<str, str>,
+    graph: _WireGraph,
+    diff: _WireDiff,
+}
+
+fn _empty_wire_graph() -> _WireGraph {
+    return _WireGraph { functions: [], types: [], imports: [], files: [] }
+}
+
+fn _empty_wire_diff() -> _WireDiff {
+    return _WireDiff { base_ref: "HEAD", changes: [], touched_files: [], added_files: [] }
+}
+
+fn _load_graph_snapshot!(root_dir: str) -> _WireGraph {
+    let db_path = ast_db.index_db_path(root_dir)
+    if !Fs.is_file!(db_path) {
+        return _empty_wire_graph()
+    }
+    let db = match Db.open!(db_path) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return _empty_wire_graph(),
+    }
+    let _ = Db.exec!(db, "PRAGMA busy_timeout = 2000")
+    let _ = Db.exec!(db, "PRAGMA query_only = ON")
+
+    var files: [str] = []
+    {
+        let st = taza_db_prepare!(db, "SELECT path FROM ts_files ORDER BY path")
+        while taza_db_step!(st) == 1 {
+            files = push(files, taza_db_col_str(st, 0))
+        }
+    }
+
+    var imports: [_WireImportInfo] = []
+    {
+        let st = taza_db_prepare!(db, "SELECT path, module, start_line FROM v_imports ORDER BY path, start_line")
+        while taza_db_step!(st) == 1 {
+            imports = push(imports, _WireImportInfo {
+                path: taza_db_col_str(st, 0),
+                module: taza_db_col_str(st, 1),
+                line: taza_db_col_i64(st, 2),
+            })
+        }
+    }
+
+    var callers_map: Map<str, [str]> = Map.new()
+    var callees_map: Map<str, [str]> = Map.new()
+    {
+        let st = taza_db_prepare!(db, "SELECT e.src_name, e.dst_name, e.dst_raw FROM ts_edges e WHERE e.kind = 'calls' AND e.src_name != '' AND e.dst_name != '' ORDER BY e.src_name, e.line")
+        while taza_db_step!(st) == 1 {
+            let src = taza_db_col_str(st, 0)
+            let dst = taza_db_col_str(st, 1)
+            let prev_ce = match Map.get(callees_map, src) { Option.Some(xs) => xs, Option.None => [] }
+            callees_map = Map.set(callees_map, src, push(prev_ce, dst))
+            let prev_cr = match Map.get(callers_map, dst) { Option.Some(xs) => xs, Option.None => [] }
+            callers_map = Map.set(callers_map, dst, push(prev_cr, src))
+        }
+    }
+
+    var unref_set: Set<str> = Set.new()
+    {
+        let st = taza_db_prepare!(db, "SELECT path, name, start_line FROM v_unreferenced_decls")
+        while taza_db_step!(st) == 1 {
+            let k = "${taza_db_col_str(st, 0)}:${taza_db_col_i64(st, 2)}:${taza_db_col_str(st, 1)}"
+            unref_set = Set.add(unref_set, k)
+        }
+    }
+
+    var writes_by_file: Map<str, [i64]> = Map.new()
+    {
+        let st = taza_db_prepare!(db, "SELECT f.path, v.line FROM ts_var_events v JOIN ts_files f ON f.id = v.file_id WHERE v.event_kind IN ('assign', 'field_assign')")
+        while taza_db_step!(st) == 1 {
+            let fp = taza_db_col_str(st, 0)
+            let ln = taza_db_col_i64(st, 1)
+            let prev = match Map.get(writes_by_file, fp) { Option.Some(xs) => xs, Option.None => [] }
+            writes_by_file = Map.set(writes_by_file, fp, push(prev, ln))
+        }
+    }
+
+    var funcs: [_WireFuncInfo] = []
+    var types_out: [_WireTypeInfo] = []
+    {
+        let st = taza_db_prepare!(db, "SELECT path, kind, name, start_line, end_line, doc FROM v_decls ORDER BY path, start_line")
+        while taza_db_step!(st) == 1 {
+            let fp = taza_db_col_str(st, 0)
+            let kd = taza_db_col_str(st, 1)
+            let nm = taza_db_col_str(st, 2)
+            let sl = taza_db_col_i64(st, 3)
+            let el = taza_db_col_i64(st, 4)
+            let dc = taza_db_col_str(st, 5)
+            if Str.contains(kd, "parameter") || Str.contains(kd, "field") {
+                continue
+            }
+            if Str.contains(kd, "function") || Str.contains(kd, "method") || Str.contains(kd, "constructor") {
+                var muts = 0
+                match Map.get(writes_by_file, fp) {
+                    Option.Some(wlines) => {
+                        for wl in wlines {
+                            if wl >= sl && wl <= el {
+                                muts += 1
+                            }
+                        }
+                    },
+                    Option.None => {},
+                }
+                let uk = "${fp}:${sl}:${nm}"
+                let lcount = if el >= sl { el - sl + 1 } else { 1 }
+                funcs = push(funcs, _WireFuncInfo {
+                    name: nm,
+                    path: fp,
+                    kind: kd,
+                    line: sl,
+                    end_line: el,
+                    lines: lcount,
+                    doc: dc,
+                    callers: match Map.get(callers_map, nm) { Option.Some(xs) => xs, Option.None => [] },
+                    callees: match Map.get(callees_map, nm) { Option.Some(xs) => xs, Option.None => [] },
+                    mutations: muts,
+                    is_used: !Set.has(unref_set, uk),
+                })
+            } else if Str.contains(kd, "struct") || Str.contains(kd, "class") || Str.contains(kd, "enum") || Str.contains(kd, "interface") || Str.contains(kd, "trait") || Str.contains(kd, "type_") {
+                types_out = push(types_out, _WireTypeInfo {
+                    name: nm,
+                    path: fp,
+                    kind: kd,
+                    line: sl,
+                    end_line: el,
+                    doc: dc,
+                })
+            }
+        }
+    }
+
+    return _WireGraph {
+        functions: funcs,
+        types: types_out,
+        imports: imports,
+        files: files,
+    }
+}
+
+fn _load_diff_snapshot!(root_dir: str) -> _WireDiff {
+    let clean = oil.strip_trailing_slash(root_dir)
+    if !Fs.is_dir!("${clean}/.git") && !Fs.is_file!("${clean}/.git") {
+        return _empty_wire_diff()
+    }
+    var touched: [str] = []
+    var added: [str] = []
+    var seen_t: Set<str> = Set.new()
+    var seen_a: Set<str> = Set.new()
+    match Os.exec!("git", ["-C", clean, "status", "--porcelain"]) {
+        Result.Ok(r) if r.status == 0 => {
+            for raw_ln in Str.lines(r.stdout) {
+                if len(raw_ln) < 4 {
+                    continue
+                }
+                let code = Str.substr(raw_ln, 0, 2)
+                var rel = Str.trim(Str.substr(raw_ln, 3, len(raw_ln) - 3))
+                let arrow = Str.find(rel, " -> ")
+                if arrow > 0 {
+                    rel = Str.trim(Str.substr(rel, arrow + 4, len(rel) - arrow - 4))
+                }
+                if rel != "" && !Set.has(seen_t, rel) {
+                    seen_t = Set.add(seen_t, rel)
+                    touched = push(touched, rel)
+                }
+                if (code == "??" || Str.starts_with(code, "A")) && rel != "" && !Set.has(seen_a, rel) {
+                    seen_a = Set.add(seen_a, rel)
+                    added = push(added, rel)
+                }
+            }
+        },
+        _ => {},
+    }
+
+    var changes: [_WireDiffChange] = []
+    let ts_opt = ts_client.start!(clean)
+    defer ts_client.shutdown!(ts_opt)
+    let cmd = ast_diff.DiffCmd { git_ref: "HEAD", staged: false, sig_only: false, json_out: false }
+    let empty_bufs: Map<str, buffer.Buffer> = Map.new()
+    match diff.run_diff!(clean, ts_opt, cmd, empty_bufs) {
+        Result.Ok(dr) => {
+            let edges = ast_db.load_all_call_edges!(clean)
+            for it in dr.items {
+                let p = if it.new_path != "" { it.new_path } else { it.old_path }
+                let ln = if it.new_line > 0 { it.new_line } else { it.old_line }
+                let is_add = it.kind == ast_diff.DiffKind.Added
+                let is_rem = it.kind == ast_diff.DiffKind.Deleted
+                let is_sig = it.kind == ast_diff.DiffKind.SigChanged || it.kind == ast_diff.DiffKind.SigAndBodyChanged
+                let is_body = it.kind == ast_diff.DiffKind.BodyChanged || it.kind == ast_diff.DiffKind.SigAndBodyChanged
+                let imp = len(ast_graph.compute_impact(edges, it.name, 6))
+                changes = push(changes, _WireDiffChange {
+                    symbol: it.name,
+                    path: p,
+                    kind: it.decl_kind,
+                    line: if ln > 0 { ln } else { 1 },
+                    added: is_add,
+                    removed: is_rem,
+                    sig_changed: is_sig,
+                    body_changed: is_body,
+                    impact_count: imp,
+                })
+            }
+        },
+        Result.Err(_) => {},
+    }
+
+    return _WireDiff {
+        base_ref: "HEAD",
+        changes: changes,
+        touched_files: Array.sort_str(touched),
+        added_files: Array.sort_str(added),
+    }
+}
 
 pub struct DewCheckViolation {
     rule_name: str,
@@ -352,17 +639,26 @@ pub fn run_dew_taza_checks!(root_dir: str, only_rel_path: str) -> Result<[DewChe
         Result.Err(_) => vm_bin,
     }
     let files_map = _collect_check_files!(root_dir, spec)
-    var file_entries: [Json.Entry] = []
-    for k in Array.sort_str(Map.keys(files_map)) {
-        file_entries = push(file_entries, Json.entry(k, Json.encode_str(Map.get_or(files_map, k, ""))))
+    let graph_snap = if dew_script_parse.check_needs_graph(spec) {
+        _load_graph_snapshot!(root_dir)
+    } else {
+        _empty_wire_graph()
+    }
+    let diff_snap = if dew_script_parse.check_needs_diff(spec) {
+        _load_diff_snapshot!(root_dir)
+    } else {
+        _empty_wire_diff()
     }
     let db_path = ast_db.index_db_path(root_dir)
-    let ctx_json = Json.object([
-        Json.entry("root", Json.encode_str(".")),
-        Json.entry("db_path", Json.encode_str(if Fs.is_file!(db_path) { ".dew/index.db" } else { "" })),
-        Json.entry("only_file", Json.encode_str(only_rel_path)),
-        Json.entry("files", Json.object(file_entries)),
-    ])
+    let ctx_wire = _WireCheckCtx {
+        root: ".",
+        db_path: if Fs.is_file!(db_path) { ".dew/index.db" } else { "" },
+        only_file: only_rel_path,
+        files: files_map,
+        graph: graph_snap,
+        diff: diff_snap,
+    }
+    let ctx_json = to_json(ctx_wire)
 
     let art_dir = _parent_dir(tzb_path)
     let vm_dir = _parent_dir(vm_real)
@@ -653,5 +949,86 @@ fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
     match run_dew_task!(tpl_repo, "hello", ["dew", "--loud"], sum_opts) {
         Result.Ok(code) => Test.assert_eq_i64!(code, 0, "example_dew_taza hello --loud exited 0"),
         Result.Err(e) => { Test.fail!("example_dew_taza hello failed: ${e}"); return },
+    }
+}
+
+fn test_dew_taza_fluent_graph_layers_and_diff!() -> void {
+    match find_vm_bin!() {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    match ts_client.find_sidecar_bin!() {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-fluent-rules-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    let prev_store = Os.env!("TAZA_STORE")
+    defer {
+        if prev_store == "" { let _ = Os.unset_env!("TAZA_STORE") } else { let _ = Os.set_env!("TAZA_STORE", prev_store) }
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    let repo = "${tmp}/repo"
+    let store_d = "${tmp}/store"
+    let _ = Fs.mkdir_all!("${repo}/src/domain")
+    let _ = Fs.mkdir_all!("${repo}/src/web")
+    let _ = Fs.mkdir_all!("${repo}/src/api")
+    let _ = Fs.mkdir_all!(store_d)
+    let _ = Os.set_env!("TAZA_STORE", store_d)
+
+    let client = match ts_client.start!(repo) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    if !ts_client.has_parser!(client, "c") {
+        ts_client.shutdown!(Option.Some(client))
+        return
+    }
+
+    // Init a real git repo for Diff rules
+    let _ = Os.exec!("git", ["-C", repo, "init", "-q"])
+    let _ = Os.exec!("git", ["-C", repo, "config", "user.email", "test@dew.local"])
+    let _ = Os.exec!("git", ["-C", repo, "config", "user.name", "Dew Test"])
+
+    let _ = Fs.write_file!("${repo}/src/web/handler.c", "void db_write_order(void) {}\nvoid require_auth(void) {}\nvoid save_order(void) { db_write_order(); }\nvoid handle_bad(void) { save_order(); }\nvoid handle_good(void) { require_auth(); save_order(); }\n")
+    // Domain layer illegally includes web/handler.c!
+    let _ = Fs.write_file!("${repo}/src/domain/order.c", "#include \"../web/handler.c\"\nint domain_calc(int x) { return x + 1; }\n")
+    let _ = Fs.write_file!("${repo}/src/api/public.c", "int create_charge(int amount) { return amount; }\n")
+
+    let _ = Os.exec!("git", ["-C", repo, "add", "."])
+    let _ = Os.exec!("git", ["-C", repo, "commit", "-q", "-m", "init"])
+
+    // Now break create_charge's signature in working tree WITHOUT touching CHANGELOG.md!
+    let _ = Fs.write_file!("${repo}/src/api/public.c", "int create_charge(int amount, int currency) { return amount + currency; }\n")
+
+    let _ = ts_client.index_workspace_sync!(client, true)
+    ts_client.shutdown!(Option.Some(client))
+
+    // Zero-SQL fluent dew.taza using dew_sdk.Graph, dew_sdk.layers, and dew_sdk.Diff!
+    let dew_taza = "import dew_sdk\n\npub fn check_auth_boundary(g: dew_sdk.Graph) -> [dew_sdk.Violation] {\n    return g\n        |> dew_sdk.functions_in(\"src/web/**\")\n        |> dew_sdk.named(\"handle_*\")\n        |> dew_sdk.forbid_reaches(g, \"db_write_*\", \"require_auth\")\n        |> dew_sdk.error_each(\"auth-boundary\", \"route reaches DB write without require_auth\")\n}\n\npub fn check_layers(g: dew_sdk.Graph) -> [dew_sdk.Violation] {\n    return dew_sdk.layers(g, [\n        dew_sdk.layer(\"domain\", \"src/domain/**\", []),\n        dew_sdk.layer(\"web\", \"src/web/**\", [\"domain\"]),\n    ])\n}\n\npub fn check_api_stable(d: dew_sdk.Diff) -> [dew_sdk.Violation] {\n    return d\n        |> dew_sdk.changed_in(\"src/api/**\")\n        |> dew_sdk.sig_changed\n        |> dew_sdk.unless_touched(d, \"CHANGELOG.md\")\n        |> dew_sdk.error_each_change(\"api-stable\", \"public signature changed without CHANGELOG.md\")\n}\n"
+    let _ = Fs.write_file!("${repo}/dew.taza", dew_taza)
+
+    match run_dew_taza_checks!(repo, "") {
+        Result.Ok(vs) => {
+            var saw_auth = false
+            var saw_layer = false
+            var saw_api = false
+            for v in vs {
+                if v.rule_name == "auth-boundary" && Str.contains(v.message, "handle_bad") {
+                    saw_auth = true
+                } else if v.rule_name == "layers" && v.path == "src/domain/order.c" {
+                    saw_layer = true
+                } else if v.rule_name == "api-stable" && Str.contains(v.message, "create_charge") {
+                    saw_api = true
+                }
+            }
+            Test.assert_eq_i64!(len(vs), 3, "expected exactly 3 fluent rule violations (auth-boundary, layers, api-stable)")
+            Test.assert_true!(saw_auth, "fluent Graph forbid_reaches caught handle_bad and skipped guarded handle_good")
+            Test.assert_true!(saw_layer, "fluent layers caught domain -> web violation")
+            Test.assert_true!(saw_api, "fluent Diff sig_changed + unless_touched caught create_charge")
+        },
+        Result.Err(e) => Test.fail!("fluent checks failed: ${e}"),
     }
 }

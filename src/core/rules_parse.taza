@@ -6,9 +6,12 @@ pub struct ArchRule {
     name: str,
     files: str,
     except: str,
+    symbols: str,
     severity: i64,
     forbid_import: str,
     forbid_call: str,
+    forbid_reaches: str,
+    unless_calls: str,
     forbid_kind: str,
     max_fn_lines: i64,
     max_reassignments: i64,
@@ -24,9 +27,12 @@ pub fn empty_rule() -> ArchRule {
         name: "",
         files: "**",
         except: "",
+        symbols: "",
         severity: 1,
         forbid_import: "",
         forbid_call: "",
+        forbid_reaches: "",
+        unless_calls: "",
         forbid_kind: "",
         max_fn_lines: 0,
         max_reassignments: -1,
@@ -103,12 +109,18 @@ fn _apply_field(r_in: ArchRule, key: str, val: str) -> Result<ArchRule, str> {
         r.files = val
     } else if key == "except" {
         r.except = val
+    } else if key == "symbols" {
+        r.symbols = val
     } else if key == "severity" {
         r.severity = _parse_severity(val)
     } else if key == "forbid_import" {
         r.forbid_import = val
     } else if key == "forbid_call" {
         r.forbid_call = val
+    } else if key == "forbid_reaches" {
+        r.forbid_reaches = val
+    } else if key == "unless_calls" {
+        r.unless_calls = val
     } else if key == "forbid_kind" {
         r.forbid_kind = val
     } else if key == "max_fn_lines" {

@@ -45,7 +45,7 @@ import taza_db
 import trust_store
 import ts_client
 
-const DEW_VERSION = "0.0.27"
+const DEW_VERSION = "0.0.28"
 
 fn _normalize_dir!(raw: str) -> str {
     let abs = if raw == "." || raw == "./" || raw == "" {
@@ -1462,8 +1462,20 @@ fn _run_dew_check_cli!(args: [str]) -> Result<i64, str> {
         return Result.Err("no dew.toml, dew.taza, or symbol locks found in ${root_dir} (run 'dew example' to generate example.dew.toml)")
     }
     let loaded_rules = rules.load_rules!(root_dir)?
-    // Refresh .dew/index.db via dew-ts sidecar before checking rules (when dew.toml/locks exist)
-    if len(loaded_rules) > 0 || has_locks {
+    var script_needs_graph = false
+    if has_script {
+        match Fs.read_file!("${root_dir}/dew.taza") {
+            Result.Ok(src) => match dew_script_parse.parse_dew_script(src) {
+                Result.Ok(sp) => {
+                    script_needs_graph = dew_script_parse.check_needs_graph(sp)
+                },
+                Result.Err(_) => {},
+            },
+            Result.Err(_) => {},
+        }
+    }
+    // Refresh .dew/index.db via dew-ts sidecar before checking rules (when dew.toml/locks/Graph checks exist)
+    if len(loaded_rules) > 0 || has_locks || script_needs_graph {
         match ts_client.start!(root_dir) {
             Option.Some(tc) => {
                 defer ts_client.shutdown!(Option.Some(tc))
@@ -2273,6 +2285,7 @@ fn _run_dew_mutate_cli!(args: [str]) -> Result<i64, str> {
     var dry_run = false
     var json_out = false
     var strict = false
+    var no_sandbox = false
     var i = 2
     while i < len(args) {
         let a = args[i]
@@ -2293,6 +2306,8 @@ fn _run_dew_mutate_cli!(args: [str]) -> Result<i64, str> {
             continue
         } else if a == "--all" {
             all_files = true
+        } else if a == "--no-sandbox" {
+            no_sandbox = true
         } else if (a == "--jobs" || a == "-j") && i + 1 < len(args) {
             jobs_override = Conv.parse_i64(args[i + 1])?
             i += 2
@@ -2374,7 +2389,8 @@ fn _run_dew_mutate_cli!(args: [str]) -> Result<i64, str> {
         Io.println!("dew mutate: running ${len(mutants)} mutant(s) with '${test_cmd}' (${eff_jobs} worker(s))...")
     }
     let started_ms = Time.now_ms!()
-    let rep = mutate_runner.run_mutation_suite!(root_dir, test_cmd, mutants, eff_timeout, eff_jobs)?
+    let eff_sandbox = if no_sandbox { false } else { cfg.sandbox }
+    let rep = mutate_runner.run_mutation_suite_with!(root_dir, test_cmd, mutants, eff_timeout, eff_jobs, eff_sandbox, cfg.allow_net)?
     let scope_label = if len(targets) > 0 {
         Str.join(targets, ",")
     } else if all_files {
@@ -2748,7 +2764,7 @@ fn run!() -> Result<i64, str> {
     if len(raw_args) >= 2 && raw_args[1] == "example" && !Fs.is_file!("example") {
         return _run_dew_example_cli!(raw_args)
     }
-    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, run, trust, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, --taza-init)")
+    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, run, trust, hash, ts, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, --taza-init)")
         |> Cli.version(DEW_VERSION)
         |> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
         |> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")
