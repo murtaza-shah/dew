@@ -1,4 +1,5 @@
 import async_jobs
+import core.dew_script_parse
 import core.types
 import std.Conv
 import std.Crypto
@@ -233,22 +234,73 @@ pub fn find_lsp_bin!(bin_name: str) -> Option<str> {
     return Option.None
 }
 
+fn _cache_base_dir!() -> str {
+    let xdg = Str.trim(Os.env!("XDG_CACHE_HOME"))
+    if xdg != "" {
+        return _trim_slash(xdg)
+    }
+    return match Os.home_dir!() {
+        Option.Some(home) => "${_trim_slash(home)}/.cache",
+        Option.None => "/tmp",
+    }
+}
+
 pub fn jdtls_workspace_dir!(root_dir: str) -> str {
     let abs_root = abs_path!(root_dir)
     let h = Crypto.sha256(abs_root)
     let key = if len(h) >= 16 { Str.substr(h, 0, 16) } else { h }
-    let xdg = Str.trim(Os.env!("XDG_CACHE_HOME"))
-    let base = if xdg != "" {
-        xdg
-    } else {
-        match Os.home_dir!() {
-            Option.Some(home) => "${home}/.cache",
-            Option.None => "/tmp",
-        }
-    }
-    let dir = "${base}/dew/jdtls/${key}"
+    let dir = "${_cache_base_dir!()}/dew/jdtls/${key}"
     let _ = Fs.mkdir_all!(dir)
     return dir
+}
+
+// Materialize the embedded `dew_sdk.taza` module into a content-addressed cache dir so `taza lsp`
+// resolves `import dew_sdk` when editing `dew.taza` in any repository.
+pub fn dew_sdk_lib_dir!() -> Option<str> {
+    let sdk_src = dew_script_parse.dew_sdk_source()
+    let h = Crypto.sha256(sdk_src)
+    let key = if len(h) >= 16 { Str.substr(h, 0, 16) } else { h }
+    let dir = "${_cache_base_dir!()}/dew/sdk/${key}"
+    let target = "${dir}/dew_sdk.taza"
+    if Fs.is_file!(target) {
+        return Option.Some(dir)
+    }
+    match Fs.mkdir_all!(dir) {
+        Result.Ok(_) => {},
+        Result.Err(_) => return Option.None,
+    }
+    let tmp = "${target}.tmp.${Os.pid!()}"
+    match Fs.write_file!(tmp, sdk_src) {
+        Result.Ok(_) => {},
+        Result.Err(_) => return Option.None,
+    }
+    match Fs.rename!(tmp, target) {
+        Result.Ok(_) => return Option.Some(dir),
+        Result.Err(_) => {
+            let _ = Fs.remove!(tmp)
+            if Fs.is_file!(target) {
+                return Option.Some(dir)
+            }
+            return Option.None
+        },
+    }
+}
+
+pub fn merge_taza_lib(existing: str, extra_dir: str) -> str {
+    let clean_extra = _trim_slash(extra_dir)
+    if clean_extra == "" {
+        return existing
+    }
+    let clean_existing = Str.trim(existing)
+    if clean_existing == "" {
+        return clean_extra
+    }
+    for part in Str.split(clean_existing, ":") {
+        if _trim_slash(part) == clean_extra {
+            return clean_existing
+        }
+    }
+    return "${clean_existing}:${clean_extra}"
 }
 
 fn _resolve_server_cmd!(lang_id: str, root_dir: str) -> Option<(str, [str], str)> {
@@ -274,6 +326,14 @@ fn _resolve_server_cmd!(lang_id: str, root_dir: str) -> Option<(str, [str], str)
             return Option.Some((env_taza, ["lsp"], "taza lsp"))
         }
         match find_lsp_bin!("taza") {
+            Option.Some(p) => return Option.Some((p, ["lsp"], "taza lsp")),
+            Option.None => {},
+        }
+        let env_vm = Str.trim(Os.env!("DEW_VM_BIN"))
+        if env_vm != "" && Fs.is_file!(env_vm) {
+            return Option.Some((env_vm, ["lsp"], "taza lsp"))
+        }
+        match find_lsp_bin!("dew-vm") {
             Option.Some(p) => return Option.Some((p, ["lsp"], "taza lsp")),
             Option.None => {},
         }
@@ -917,10 +977,19 @@ fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.
         Option.Some(spec) => spec,
         Option.None => return Option.None,
     }
-    let base_spec = if root_dir != "" {
+    var base_spec = if root_dir != "" {
         Os.cmd(cmd, argv) |> Os.with_cwd(root_dir)
     } else {
         Os.cmd(cmd, argv)
+    }
+    if lang_id == "taza" {
+        match dew_sdk_lib_dir!() {
+            Option.Some(sdk_dir) => {
+                let merged_lib = merge_taza_lib(Os.env!("TAZA_LIB"), sdk_dir)
+                base_spec = base_spec |> Os.with_env("TAZA_LIB", merged_lib)
+            },
+            Option.None => {},
+        }
     }
     let proc_spec = base_spec |> Os.with_piped_stderr
     let proc = match Os.spawn_proc_with!(proc_spec) {
@@ -1297,4 +1366,108 @@ fn test_jdtls_workspace_dir_and_lsp_handshake!() -> void {
     let idx_open = Str.find(log_txt, "\"method\": \"textDocument/didOpen\"")
     Test.assert_true!(idx_inited >= 0 && idx_open > idx_inited, "queued didOpen flushed strictly AFTER initialized")
     Test.assert_true!(Str.contains(log_txt, "\"id\": 99"), "server->client workspace/configuration request answered")
+}
+
+fn test_dew_sdk_lsp_resolution!() -> void {
+    Test.assert_eq_str!(merge_taza_lib("", "/tmp/sdk"), "/tmp/sdk", "merge_taza_lib with empty existing")
+    Test.assert_eq_str!(merge_taza_lib("/a/lib", "/tmp/sdk/"), "/a/lib:/tmp/sdk", "merge_taza_lib appends new dir")
+    Test.assert_eq_str!(merge_taza_lib("/a/lib:/tmp/sdk", "/tmp/sdk"), "/a/lib:/tmp/sdk", "merge_taza_lib deduplicates existing dir")
+
+    let tmp = match Fs.temp_dir!("dew-sdk-lsp-test-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    let prev_xdg = Os.env!("XDG_CACHE_HOME")
+    defer {
+        if prev_xdg == "" {
+            let _ = Os.unset_env!("XDG_CACHE_HOME")
+        } else {
+            let _ = Os.set_env!("XDG_CACHE_HOME", prev_xdg)
+        }
+        let _ = Fs.remove_all!(tmp)
+    }
+    let _ = Os.set_env!("XDG_CACHE_HOME", "${tmp}/cache")
+
+    let sdk_dir = match dew_sdk_lib_dir!() {
+        Option.Some(d) => d,
+        Option.None => {
+            Test.fail!("dew_sdk_lib_dir! returned None")
+            return
+        },
+    }
+    let sdk_dir2 = match dew_sdk_lib_dir!() {
+        Option.Some(d) => d,
+        Option.None => "",
+    }
+    Test.assert_eq_str!(sdk_dir, sdk_dir2, "dew_sdk_lib_dir! is deterministic and idempotent")
+    let sdk_file = "${sdk_dir}/dew_sdk.taza"
+    Test.assert_true!(Fs.is_file!(sdk_file), "materialized dew_sdk.taza exists")
+    let written = match Fs.read_file!(sdk_file) { Result.Ok(s) => s, Result.Err(_) => "" }
+    Test.assert_eq_str!(written, dew_script_parse.dew_sdk_source(), "materialized dew_sdk.taza matches embedded source")
+
+    // End-to-end test against real `taza lsp` when available on PATH / TAZA_BIN.
+    let has_taza = match _resolve_server_cmd!("taza", tmp) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+    if !has_taza {
+        return
+    }
+    let repo = "${tmp}/repo"
+    let _ = Fs.mkdir_all!(repo)
+    let dew_path = "${repo}/dew.taza"
+    let valid_src = "import dew_sdk\n\npub fn check_ok(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {\n    match dew_sdk.file_text(ctx, \"README.md\") {\n        Option.Some(_) => return [],\n        Option.None => return [dew_sdk.error(\"readme\", \"README.md\", 1, \"missing\")],\n    }\n}\n"
+    let _ = Fs.write_file!(dew_path, valid_src)
+
+    let bus = async_jobs.bus_new!()
+    let mgr = manager_new!()
+    defer shutdown_all!(mgr)
+    ensure_open!(mgr, dew_path, valid_src, repo, bus)
+
+    var got_valid = false
+    var valid_diags: [types.DiagItem] = []
+    var polls = 0
+    while !got_valid && polls < 80 {
+        let _ = Os.exec!("sleep", ["0.05"])
+        for ev in async_jobs.bus_drain!(bus) {
+            match ev {
+                async_jobs.BgEvent.LspDiagnostics(info) => {
+                    if info.0 == dew_path {
+                        valid_diags = info.1
+                        got_valid = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        polls += 1
+    }
+    Test.assert_true!(got_valid, "taza lsp published diagnostics for dew.taza")
+    Test.assert_eq_i64!(len(valid_diags), 0, "valid dew.taza importing dew_sdk has zero LSP errors")
+
+    // Verify real errors in dew.taza are still reported!
+    let broken_src = "import dew_sdk\n\npub fn check_bad(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {\n    return [dew_sdk.error(\"bad\", \"a.txt\", \"not-an-int\", \"oops\")]\n}\n"
+    did_change!(mgr, dew_path, broken_src)
+    var got_err = false
+    var err_count = 0
+    polls = 0
+    while !got_err && polls < 80 {
+        let _ = Os.exec!("sleep", ["0.05"])
+        for ev in async_jobs.bus_drain!(bus) {
+            match ev {
+                async_jobs.BgEvent.LspDiagnostics(info) => {
+                    if info.0 == dew_path && len(info.1) > 0 {
+                        err_count = len(info.1)
+                        got_err = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        polls += 1
+    }
+    Test.assert_true!(got_err && err_count > 0, "taza lsp reports real type errors in dew.taza")
 }

@@ -21,6 +21,7 @@ import core.types
 import dew_script
 import diff
 import lsp_client
+import mcp
 import mutate_runner
 import pbt_runner
 import pbt_store
@@ -685,7 +686,8 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                         lsp_client.did_save!(lsp_mgr, target, text)
                         _trigger_ts_parse!(ts_opt, target, text, bus)
                         rules.spawn_check_file!(root_dir, target, bus)
-                        if Str.ends_with(target, ".taza") {
+                        let is_dew_script = target == "dew.taza" || Str.ends_with(target, "/dew.taza")
+                        if Str.ends_with(target, ".taza") && !is_dew_script {
                             async_jobs.spawn_taza_refresh!(target, bus)
                         }
                         (next_ed, authors, ts_hl)
@@ -2726,6 +2728,9 @@ fn _run_dew_run_cli!(args: [str]) -> Result<i64, str> {
 
 fn run!() -> Result<i64, str> {
     let raw_args = Os.args!()
+    if len(raw_args) >= 2 && raw_args[1] == "mcp" && !Fs.is_file!("mcp") {
+        return mcp.run_mcp_cli!(raw_args)
+    }
     if len(raw_args) >= 2 && (raw_args[1] == "--taza-init" || raw_args[1] == "taza-init") && !Fs.is_file!(raw_args[1]) {
         return _run_dew_taza_init_cli!(raw_args)
     }
@@ -2777,7 +2782,7 @@ fn run!() -> Result<i64, str> {
     if len(raw_args) >= 2 && raw_args[1] == "example" && !Fs.is_file!("example") {
         return _run_dew_example_cli!(raw_args)
     }
-    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: check, run, trust, hash, ts, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, --taza-init)")
+    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: mcp, check, run, trust, hash, ts, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, --taza-init)")
         |> Cli.version(DEW_VERSION)
         |> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
         |> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")

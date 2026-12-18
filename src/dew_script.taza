@@ -19,6 +19,7 @@ import std.Store
 import std.Str
 import std.Test
 import std.Time
+import taza_db
 import trust_store
 import ts_client
 
@@ -94,25 +95,241 @@ struct _WireCheckCtx {
 }
 
 fn _empty_wire_graph() -> _WireGraph {
-    return _WireGraph { functions: [], types: [], imports: [], files: [] }
+    return _WireGraph {
+        functions: [],
+        types: [],
+        imports: [],
+        files: [],
+    }
 }
 
 fn _empty_wire_diff() -> _WireDiff {
-    return _WireDiff { base_ref: "HEAD", changes: [], touched_files: [], added_files: [] }
+    return _WireDiff {
+        base_ref: "HEAD",
+        changes: [],
+        touched_files: [],
+        added_files: [],
+    }
+}
+
+fn _taza_edge_caller_name(name: str, qname: str) -> str {
+    if name != "" {
+        return name
+    }
+    let slash = Str.find(qname, "/")
+    if slash > 0 {
+        return Str.substr(qname, 0, slash)
+    }
+    return ""
+}
+
+fn _merge_taza_graph!(root_dir: str, base: _WireGraph) -> _WireGraph {
+    let found = match taza_db.find_project_db!(root_dir) {
+        Option.Some(p) => p,
+        Option.None => return base,
+    }
+    let db = match Db.open!(found.0) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return base,
+    }
+    let _ = Db.exec!(db, "PRAGMA busy_timeout = 2000")
+    let _ = Db.exec!(db, "PRAGMA query_only = ON")
+    var files = base.files
+    var seen_files: Set<str> = Set.new()
+    for fp in files {
+        seen_files = Set.add(seen_files, fp)
+    }
+    {
+        let st = taza_db_prepare!(db, "SELECT path FROM modules WHERE origin = 'project' AND path NOT LIKE 'std/%' ORDER BY path")
+        while taza_db_step!(st) == 1 {
+            let rel = ast_db.rel_to_root(taza_db_col_str(st, 0), found.1)
+            if rel != "" && !Set.has(seen_files, rel) {
+                seen_files = Set.add(seen_files, rel)
+                files = push(files, rel)
+            }
+        }
+    }
+    var imports = base.imports
+    {
+        let st = taza_db_prepare!(db, "SELECT m.path, COALESCE(n.qname, ''), COALESCE(n.name, ''), COALESCE(n.start_line, 1) FROM nodes n JOIN modules m ON m.id = n.module_id WHERE m.origin = 'project' AND n.tombstoned = 0 AND n.kind = 'import' ORDER BY m.path, n.start_line")
+        while taza_db_step!(st) == 1 {
+            let rel = ast_db.rel_to_root(taza_db_col_str(st, 0), found.1)
+            let qn = taza_db_col_str(st, 1)
+            let nm = taza_db_col_str(st, 2)
+            let ln = taza_db_col_i64(st, 3)
+            let mod_name = if Str.starts_with(qn, "import:") {
+                Str.substr(qn, 7, len(qn) - 7)
+            } else {
+                nm
+            }
+            if mod_name != "" {
+                imports = push(imports, _WireImportInfo {
+                    path: rel,
+                    module: mod_name,
+                    line: ln,
+                })
+            }
+        }
+    }
+    var callers_by_id: Map<i64, [str]> = Map.new()
+    var callees_by_fn: Map<str, [str]> = Map.new()
+    var seen_in_edges: Set<str> = Set.new()
+    var seen_out_edges: Set<str> = Set.new()
+    {
+        let st = taza_db_prepare!(db, "SELECT mr.path, COALESCE(r.name, ''), COALESCE(r.qname, ''), e.dst_node_id, COALESCE(c.name, ''), COALESCE(c.qname, '') FROM edges e JOIN nodes r ON r.id = e.src_node_id JOIN nodes c ON c.id = e.dst_node_id JOIN modules mr ON mr.id = r.module_id WHERE e.kind = 'calls' AND mr.origin = 'project' AND r.tombstoned = 0 AND c.tombstoned = 0")
+        while taza_db_step!(st) == 1 {
+            let src_rel = ast_db.rel_to_root(taza_db_col_str(st, 0), found.1)
+            let src = _taza_edge_caller_name(taza_db_col_str(st, 1), taza_db_col_str(st, 2))
+            let dst_id = taza_db_col_i64(st, 3)
+            let cn = taza_db_col_str(st, 4)
+            let dst = if cn != "" {
+                cn
+            } else {
+                taza_db_col_str(st, 5)
+            }
+            if src == "" || dst == "" {
+                continue
+            }
+            let src_fn_key = "${src_rel}:${src}"
+            let out_k = "${src_fn_key}\t${dst}"
+            if !Set.has(seen_out_edges, out_k) {
+                seen_out_edges = Set.add(seen_out_edges, out_k)
+                let prev_ce = match Map.get(callees_by_fn, src_fn_key) {
+                    Option.Some(xs) => xs,
+                    Option.None => [],
+                }
+                callees_by_fn = Map.set(callees_by_fn, src_fn_key, push(prev_ce, dst))
+            }
+            let in_k = "${dst_id}\t${src_fn_key}"
+            if !Set.has(seen_in_edges, in_k) {
+                seen_in_edges = Set.add(seen_in_edges, in_k)
+                let prev_cr = match Map.get(callers_by_id, dst_id) {
+                    Option.Some(xs) => xs,
+                    Option.None => [],
+                }
+                callers_by_id = Map.set(callers_by_id, dst_id, push(prev_cr, src))
+            }
+        }
+    }
+    var writes_by_file: Map<str, [i64]> = Map.new()
+    {
+        let st = taza_db_prepare!(db, "SELECT m.path, COALESCE(e.start_line, 0) FROM var_events e JOIN symbols s ON s.id = e.symbol_id JOIN modules m ON m.id = s.module_id WHERE m.origin = 'project' AND e.event_kind IN ('assign', 'field_assign')")
+        while taza_db_step!(st) == 1 {
+            let rel = ast_db.rel_to_root(taza_db_col_str(st, 0), found.1)
+            let ln = taza_db_col_i64(st, 1)
+            let prev = match Map.get(writes_by_file, rel) {
+                Option.Some(xs) => xs,
+                Option.None => [],
+            }
+            writes_by_file = Map.set(writes_by_file, rel, push(prev, ln))
+        }
+    }
+    var docs_by_id: Map<i64, str> = Map.new()
+    {
+        let st = taza_db_prepare!(db, "SELECT t.node_id, GROUP_CONCAT(TRIM(REPLACE(t.text, '//', '')), ' ') FROM trivia t JOIN nodes n ON n.id = t.node_id JOIN modules m ON m.id = n.module_id WHERE m.origin = 'project' AND t.side = 'leading' AND t.kind IN ('line_comment', 'block_comment') GROUP BY t.node_id")
+        while taza_db_step!(st) == 1 {
+            docs_by_id = Map.set(docs_by_id, taza_db_col_i64(st, 0), taza_db_col_str(st, 1))
+        }
+    }
+    var funcs = base.functions
+    var types_out = base.types
+    var seen_funcs: Set<str> = Set.new()
+    for f in funcs {
+        seen_funcs = Set.add(seen_funcs, "${f.path}:${f.line}:${f.name}")
+    }
+    var seen_types: Set<str> = Set.new()
+    for t in types_out {
+        seen_types = Set.add(seen_types, "${t.path}:${t.line}:${t.name}")
+    }
+    {
+        let st = taza_db_prepare!(db, "SELECT n.id, m.path, n.kind, COALESCE(n.name, ''), COALESCE(n.start_line, 1), COALESCE(n.end_line, COALESCE(n.start_line, 1)) FROM nodes n JOIN modules m ON m.id = n.module_id WHERE m.origin = 'project' AND n.tombstoned = 0 AND n.parent_id IS NULL AND n.kind IN ('fn', 'struct', 'enum', 'table', 'machine') AND COALESCE(n.name, '') != '' ORDER BY m.path, n.start_line")
+        while taza_db_step!(st) == 1 {
+            let nid = taza_db_col_i64(st, 0)
+            let rel = ast_db.rel_to_root(taza_db_col_str(st, 1), found.1)
+            let kd = taza_db_col_str(st, 2)
+            let nm = taza_db_col_str(st, 3)
+            let sl = taza_db_col_i64(st, 4)
+            let el = taza_db_col_i64(st, 5)
+            let dc = Map.get_or(docs_by_id, nid, "")
+            let key = "${rel}:${sl}:${nm}"
+            if kd == "fn" {
+                if Set.has(seen_funcs, key) {
+                    continue
+                }
+                seen_funcs = Set.add(seen_funcs, key)
+                var muts = 0
+                match Map.get(writes_by_file, rel) {
+                    Option.Some(wlines) => {
+                        for wl in wlines {
+                            if wl >= sl && wl <= el {
+                                muts += 1
+                            }
+                        }
+                    },
+                    Option.None => {},
+                }
+                let lcount = if el >= sl {
+                    el - sl + 1
+                } else {
+                    1
+                }
+                let crs = match Map.get(callers_by_id, nid) {
+                    Option.Some(xs) => xs,
+                    Option.None => [],
+                }
+                let ces = match Map.get(callees_by_fn, "${rel}:${nm}") {
+                    Option.Some(xs) => xs,
+                    Option.None => [],
+                }
+                let used = nm == "main" || nm == "main!" || Str.starts_with(nm, "test_") || len(crs) > 0
+                funcs = push(funcs, _WireFuncInfo {
+                    name: nm,
+                    path: rel,
+                    kind: kd,
+                    line: sl,
+                    end_line: el,
+                    lines: lcount,
+                    doc: dc,
+                    callers: crs,
+                    callees: ces,
+                    mutations: muts,
+                    is_used: used,
+                })
+            } else {
+                if Set.has(seen_types, key) {
+                    continue
+                }
+                seen_types = Set.add(seen_types, key)
+                types_out = push(types_out, _WireTypeInfo {
+                    name: nm,
+                    path: rel,
+                    kind: kd,
+                    line: sl,
+                    end_line: el,
+                    doc: dc,
+                })
+            }
+        }
+    }
+    return _WireGraph {
+        functions: funcs,
+        types: types_out,
+        imports: imports,
+        files: files,
+    }
 }
 
 fn _load_graph_snapshot!(root_dir: str) -> _WireGraph {
     let db_path = ast_db.index_db_path(root_dir)
     if !Fs.is_file!(db_path) {
-        return _empty_wire_graph()
+        return _merge_taza_graph!(root_dir, _empty_wire_graph())
     }
     let db = match Db.open!(db_path) {
         Result.Ok(d) => d,
-        Result.Err(_) => return _empty_wire_graph(),
+        Result.Err(_) => return _merge_taza_graph!(root_dir, _empty_wire_graph()),
     }
     let _ = Db.exec!(db, "PRAGMA busy_timeout = 2000")
     let _ = Db.exec!(db, "PRAGMA query_only = ON")
-
     var files: [str] = []
     {
         let st = taza_db_prepare!(db, "SELECT path FROM ts_files ORDER BY path")
@@ -120,7 +337,6 @@ fn _load_graph_snapshot!(root_dir: str) -> _WireGraph {
             files = push(files, taza_db_col_str(st, 0))
         }
     }
-
     var imports: [_WireImportInfo] = []
     {
         let st = taza_db_prepare!(db, "SELECT path, module, start_line FROM v_imports ORDER BY path, start_line")
@@ -132,7 +348,6 @@ fn _load_graph_snapshot!(root_dir: str) -> _WireGraph {
             })
         }
     }
-
     var callers_map: Map<str, [str]> = Map.new()
     var callees_map: Map<str, [str]> = Map.new()
     {
@@ -140,13 +355,18 @@ fn _load_graph_snapshot!(root_dir: str) -> _WireGraph {
         while taza_db_step!(st) == 1 {
             let src = taza_db_col_str(st, 0)
             let dst = taza_db_col_str(st, 1)
-            let prev_ce = match Map.get(callees_map, src) { Option.Some(xs) => xs, Option.None => [] }
+            let prev_ce = match Map.get(callees_map, src) {
+                Option.Some(xs) => xs,
+                Option.None => [],
+            }
             callees_map = Map.set(callees_map, src, push(prev_ce, dst))
-            let prev_cr = match Map.get(callers_map, dst) { Option.Some(xs) => xs, Option.None => [] }
+            let prev_cr = match Map.get(callers_map, dst) {
+                Option.Some(xs) => xs,
+                Option.None => [],
+            }
             callers_map = Map.set(callers_map, dst, push(prev_cr, src))
         }
     }
-
     var unref_set: Set<str> = Set.new()
     {
         let st = taza_db_prepare!(db, "SELECT path, name, start_line FROM v_unreferenced_decls")
@@ -155,18 +375,19 @@ fn _load_graph_snapshot!(root_dir: str) -> _WireGraph {
             unref_set = Set.add(unref_set, k)
         }
     }
-
     var writes_by_file: Map<str, [i64]> = Map.new()
     {
         let st = taza_db_prepare!(db, "SELECT f.path, v.line FROM ts_var_events v JOIN ts_files f ON f.id = v.file_id WHERE v.event_kind IN ('assign', 'field_assign')")
         while taza_db_step!(st) == 1 {
             let fp = taza_db_col_str(st, 0)
             let ln = taza_db_col_i64(st, 1)
-            let prev = match Map.get(writes_by_file, fp) { Option.Some(xs) => xs, Option.None => [] }
+            let prev = match Map.get(writes_by_file, fp) {
+                Option.Some(xs) => xs,
+                Option.None => [],
+            }
             writes_by_file = Map.set(writes_by_file, fp, push(prev, ln))
         }
     }
-
     var funcs: [_WireFuncInfo] = []
     var types_out: [_WireTypeInfo] = []
     {
@@ -194,7 +415,11 @@ fn _load_graph_snapshot!(root_dir: str) -> _WireGraph {
                     Option.None => {},
                 }
                 let uk = "${fp}:${sl}:${nm}"
-                let lcount = if el >= sl { el - sl + 1 } else { 1 }
+                let lcount = if el >= sl {
+                    el - sl + 1
+                } else {
+                    1
+                }
                 funcs = push(funcs, _WireFuncInfo {
                     name: nm,
                     path: fp,
@@ -203,8 +428,14 @@ fn _load_graph_snapshot!(root_dir: str) -> _WireGraph {
                     end_line: el,
                     lines: lcount,
                     doc: dc,
-                    callers: match Map.get(callers_map, nm) { Option.Some(xs) => xs, Option.None => [] },
-                    callees: match Map.get(callees_map, nm) { Option.Some(xs) => xs, Option.None => [] },
+                    callers: match Map.get(callers_map, nm) {
+                        Option.Some(xs) => xs,
+                        Option.None => [],
+                    },
+                    callees: match Map.get(callees_map, nm) {
+                        Option.Some(xs) => xs,
+                        Option.None => [],
+                    },
                     mutations: muts,
                     is_used: !Set.has(unref_set, uk),
                 })
@@ -220,13 +451,12 @@ fn _load_graph_snapshot!(root_dir: str) -> _WireGraph {
             }
         }
     }
-
-    return _WireGraph {
+    return _merge_taza_graph!(root_dir, _WireGraph {
         functions: funcs,
         types: types_out,
         imports: imports,
         files: files,
-    }
+    })
 }
 
 fn _load_diff_snapshot!(root_dir: str) -> _WireDiff {
@@ -262,18 +492,30 @@ fn _load_diff_snapshot!(root_dir: str) -> _WireDiff {
         },
         _ => {},
     }
-
     var changes: [_WireDiffChange] = []
     let ts_opt = ts_client.start!(clean)
     defer ts_client.shutdown!(ts_opt)
-    let cmd = ast_diff.DiffCmd { git_ref: "HEAD", staged: false, sig_only: false, json_out: false }
+    let cmd = ast_diff.DiffCmd {
+        git_ref: "HEAD",
+        staged: false,
+        sig_only: false,
+        json_out: false,
+    }
     let empty_bufs: Map<str, buffer.Buffer> = Map.new()
     match diff.run_diff!(clean, ts_opt, cmd, empty_bufs) {
         Result.Ok(dr) => {
             let edges = ast_db.load_all_call_edges!(clean)
             for it in dr.items {
-                let p = if it.new_path != "" { it.new_path } else { it.old_path }
-                let ln = if it.new_line > 0 { it.new_line } else { it.old_line }
+                let p = if it.new_path != "" {
+                    it.new_path
+                } else {
+                    it.old_path
+                }
+                let ln = if it.new_line > 0 {
+                    it.new_line
+                } else {
+                    it.old_line
+                }
                 let is_add = it.kind == ast_diff.DiffKind.Added
                 let is_rem = it.kind == ast_diff.DiffKind.Deleted
                 let is_sig = it.kind == ast_diff.DiffKind.SigChanged || it.kind == ast_diff.DiffKind.SigAndBodyChanged
@@ -283,7 +525,11 @@ fn _load_diff_snapshot!(root_dir: str) -> _WireDiff {
                     symbol: it.name,
                     path: p,
                     kind: it.decl_kind,
-                    line: if ln > 0 { ln } else { 1 },
+                    line: if ln > 0 {
+                        ln
+                    } else {
+                        1
+                    },
                     added: is_add,
                     removed: is_rem,
                     sig_changed: is_sig,
@@ -294,7 +540,6 @@ fn _load_diff_snapshot!(root_dir: str) -> _WireDiff {
         },
         Result.Err(_) => {},
     }
-
     return _WireDiff {
         base_ref: "HEAD",
         changes: changes,
@@ -355,14 +600,22 @@ fn _parent_dir(p: str) -> str {
         i -= 1
     }
     if i <= 0 {
-        return if Str.starts_with(p, "/") { "/" } else { "" }
+        return if Str.starts_with(p, "/") {
+            "/"
+        } else {
+            ""
+        }
     }
     return Str.substr(p, 0, i)
 }
 
 pub fn has_dew_taza!(root_dir: str) -> bool {
     let clean = oil.strip_trailing_slash(root_dir)
-    let p = if clean == "" || clean == "/" { "/dew.taza" } else { "${clean}/dew.taza" }
+    let p = if clean == "" || clean == "/" {
+        "/dew.taza"
+    } else {
+        "${clean}/dew.taza"
+    }
     return Fs.is_file!(p)
 }
 
@@ -373,7 +626,11 @@ pub fn find_dew_taza!(start_path: str) -> Option<(str, str)> {
     }
     var hops = 0
     while dir != "" && hops < 12 {
-        let cand = if dir == "/" { "/dew.taza" } else { "${dir}/dew.taza" }
+        let cand = if dir == "/" {
+            "/dew.taza"
+        } else {
+            "${dir}/dew.taza"
+        }
         if Fs.is_file!(cand) {
             return Option.Some((cand, dir))
         }
@@ -445,12 +702,7 @@ fn _dew_roots_dir!() -> str {
 }
 
 // Compile `dew.taza` + generated shim into portable `.tzb` bytecode cached in `std.Store` (zero clang!).
-pub fn ensure_bytecode!(
-    root_dir: str,
-    cl: trust_store.LoadedClosure,
-    spec: dew_script_parse.DewScriptSpec,
-    mode: str,
-) -> Result<(str, bool), str> {
+pub fn ensure_bytecode!(root_dir: str, cl: trust_store.LoadedClosure, spec: dew_script_parse.DewScriptSpec, mode: str) -> Result<(str, bool), str> {
     let vm_bin = match find_vm_bin!() {
         Option.Some(p) => p,
         Option.None => return Result.Err("dew.taza requires bundled `dew-vm` (or `taza`) on PATH or DEW_VM_BIN"),
@@ -472,7 +724,6 @@ pub fn ensure_bytecode!(
     }
     let sdk_hash = Crypto.sha256(sdk_src)
     let shim_hash = Crypto.sha256(shim_src)
-
     let store = Store.open_default!()?
     let recipe = Store.recipe("dew-script-${mode}")
         |> Store.with_target("tzb-portable")
@@ -482,13 +733,11 @@ pub fn ensure_bytecode!(
         |> Store.with_input("shim", shim_hash)
         |> Store.with_input("vm", vm_hash)
         |> Store.with_input("mode", mode)
-
     let rhash = Store.recipe_hash(recipe)
     let lock_path = "${store.root}/tmp/compile-${Str.substr(rhash, 0, 16)}.lock"
     let _ = Fs.mkdir_all!("${store.root}/tmp")
     let flk = Fs.lock_file!(lock_path)?
     defer Fs.unlock_file!(flk)
-
     let art = store |> Store.realize!(recipe, |out_dir| => {
         let stage = Fs.temp_dir!("dew-script-stage-")?
         defer {
@@ -510,7 +759,6 @@ pub fn ensure_bytecode!(
         }
         let _ = Fs.write_file!("${stage}/dew_sdk.taza", sdk_src)?
         let _ = Fs.write_file!("${stage}/_dew_entry.taza", shim_src)?
-
         var build_args: [str] = ["build", "--bytecode"]
         if pure_only {
             build_args = push(build_args, "--pure-only")
@@ -518,27 +766,25 @@ pub fn ensure_bytecode!(
         build_args = push(build_args, "${stage}/_dew_entry.taza")
         build_args = push(build_args, "-o")
         build_args = push(build_args, "${out_dir}/runner.tzb")
-
-        let res = Os.cmd(vm_real, build_args)
-            |> Os.with_cwd(stage)
-            |> Os.with_no_net
-            |> Os.exec_with!?
+        let res = Os.cmd(vm_real, build_args) |> Os.with_cwd(stage) |> Os.with_no_net |> Os.exec_with!?
         if res.status != 0 {
-            var detail = Str.trim(if Str.trim(res.stderr) != "" { res.stderr } else { res.stdout })
+            var detail = Str.trim(if Str.trim(res.stderr) != "" {
+                res.stderr
+            } else {
+                res.stdout
+            })
             detail = Str.replace(detail, "${stage}/dew_user.taza", "dew.taza")
             detail = Str.replace(detail, "dew_user.taza", "dew.taza")
             return Result.Err("dew.taza compile error:\n${detail}")
         }
         Result.Ok(true)
     })?
-
     // Keep one GC root symlink per repo/mode so Store.gc! preserves active runners
     let rdir = _dew_roots_dir!()
     if Fs.mkdir_all!(rdir) == Result.Ok(true) {
         let rkey = sym_locks.repo_store_key(cl.repo_realpath)
         let _ = store |> Store.link_root!(art, "${rdir}/${rkey}-${mode}")
     }
-
     return Result.Ok(("${art.path}/runner.tzb", art.from_cache))
 }
 
@@ -669,14 +915,17 @@ pub fn run_dew_taza_checks!(root_dir: str, only_rel_path: str) -> Result<[DewChe
     let db_path = ast_db.index_db_path(root_dir)
     let ctx_wire = _WireCheckCtx {
         root: ".",
-        db_path: if Fs.is_file!(db_path) { ".dew/index.db" } else { "" },
+        db_path: if Fs.is_file!(db_path) {
+            ".dew/index.db"
+        } else {
+            ""
+        },
         only_file: only_rel_path,
         files: files_map,
         graph: graph_snap,
         diff: diff_snap,
     }
     let ctx_json = to_json(ctx_wire)
-
     let art_dir = _parent_dir(tzb_path)
     let vm_dir = _parent_dir(vm_real)
     var readable = Os.system_runtime_paths!()
@@ -687,7 +936,6 @@ pub fn run_dew_taza_checks!(root_dir: str, only_rel_path: str) -> Result<[DewChe
     if Fs.is_file!(db_path) {
         readable = push(readable, _parent_dir(db_path))
     }
-
     let exec_spec = Os.cmd(vm_real, ["exec", "--pure-only", "--max-steps", "20000000", tzb_path])
         |> Os.with_cwd(cl.repo_realpath)
         |> Os.with_clean_env
@@ -695,10 +943,13 @@ pub fn run_dew_taza_checks!(root_dir: str, only_rel_path: str) -> Result<[DewChe
         |> Os.with_no_net
         |> Os.with_read_only_fs([])
         |> Os.with_readable_paths(readable)
-
     let res = Os.exec_with!(exec_spec)?
     if res.status != 0 {
-        let detail = Str.trim(if Str.trim(res.stderr) != "" { res.stderr } else { res.stdout })
+        let detail = Str.trim(if Str.trim(res.stderr) != "" {
+            res.stderr
+        } else {
+            res.stdout
+        })
         return Result.Err("dew.taza check failed (exit ${res.status}): ${detail}")
     }
     let raw_out = Str.trim(res.stdout)
@@ -723,7 +974,11 @@ pub fn run_dew_taza_checks!(root_dir: str, only_rel_path: str) -> Result<[DewChe
         out = push(out, DewCheckViolation {
             rule_name: rule_nm,
             path: rel,
-            line: if ln > 0 { ln } else { 1 },
+            line: if ln > 0 {
+                ln
+            } else {
+                1
+            },
             col: col,
             severity: sev,
             message: "[${rule_nm}] ${msg}",
@@ -734,12 +989,7 @@ pub fn run_dew_taza_checks!(root_dir: str, only_rel_path: str) -> Result<[DewChe
 
 // Tier 2 (typed composable error union): Run an effectful `pub fn task_*!` from dew.taza.
 // Propagates `trust_store.UntrustedRepo | trust_store.TrustChanged | TaskConfirmRequired | str` via `?` widening!
-pub fn run_dew_task_typed!(
-    root_dir: str,
-    task_name: str,
-    task_args: [str],
-    opts: TaskRunOptions,
-) -> Result<i64, trust_store.UntrustedRepo | trust_store.TrustChanged | TaskConfirmRequired | str> {
+pub fn run_dew_task_typed!(root_dir: str, task_name: str, task_args: [str], opts: TaskRunOptions) -> Result<i64, trust_store.UntrustedRepo | trust_store.TrustChanged | TaskConfirmRequired | str> {
     if !has_dew_taza!(root_dir) {
         return Result.Err("no dew.taza found in ${root_dir}")
     }
@@ -747,7 +997,6 @@ pub fn run_dew_task_typed!(
     let spec = dew_script_parse.parse_dew_script(cl.main_src)?
     let (run_order, post_order) = dew_script_parse.resolve_task_order(spec, task_name)?
     let target = run_order[len(run_order) - 1]
-
     // Dry-run does not require executing any code
     if opts.dry_run {
         Io.println!("dew.taza dry-run plan for '${target.cli_name}':")
@@ -766,10 +1015,8 @@ pub fn run_dew_task_typed!(
         }
         return Result.Ok(0)
     }
-
     // Fail-closed hash-pinned trust gate (widens UntrustedRepo | TrustChanged automatically via `?`!)
     let _ = trust_store.require_trusted!(cl)?
-
     // Optional confirmation prompt (@confirm)
     if target.confirm != "" && !opts.yes {
         if !Io.is_tty!() {
@@ -787,7 +1034,6 @@ pub fn run_dew_task_typed!(
             return Result.Ok(1)
         }
     }
-
     let (tzb_path, _) = ensure_bytecode!(root_dir, cl, spec, "task")?
     let vm_bin = match find_vm_bin!() {
         Option.Some(p) => p,
@@ -797,10 +1043,8 @@ pub fn run_dew_task_typed!(
         Result.Ok(rp) => rp,
         Result.Err(_) => vm_bin,
     }
-
     var ran_main = false
     var final_code = 0
-
     for st in run_order {
         let is_target = st.cli_name == target.cli_name
         var exec_args: [str] = ["exec"]
@@ -847,7 +1091,6 @@ pub fn run_dew_task_typed!(
             }
         }
     }
-
     // @depends_post teardown always runs if target started (even on failure!)
     if ran_main && len(post_order) > 0 {
         for pst in post_order {
@@ -857,21 +1100,247 @@ pub fn run_dew_task_typed!(
                 |> Os.exec_interactive_with!
         }
     }
-
     return Result.Ok(final_code)
 }
 
 // String-formatted convenience wrapper for CLI/editor callers.
-pub fn run_dew_task!(
-    root_dir: str,
-    task_name: str,
-    task_args: [str],
-    opts: TaskRunOptions,
-) -> Result<i64, str> {
+pub fn run_dew_task!(root_dir: str, task_name: str, task_args: [str], opts: TaskRunOptions) -> Result<i64, str> {
     return match run_dew_task_typed!(root_dir, task_name, task_args, opts) {
         Result.Ok(code) => Result.Ok(code),
         Result.Err(e) => Result.Err(format_task_error(e)),
     }
+}
+
+// ==================== AD-HOC PURE CODE-MODE QUERY ENGINE (TAZA & PYTHONIC DIALECT) ====================
+fn _collect_files_by_globs!(root_dir: str, patterns: [str]) -> Map<str, str> {
+    var out: Map<str, str> = Map.new()
+    if len(patterns) == 0 {
+        return out
+    }
+    let clean = oil.strip_trailing_slash(root_dir)
+    var added = 0
+    for raw_pat in patterns {
+        let pat = Str.trim(raw_pat)
+        if pat == "" || added >= 128 {
+            continue
+        }
+        if !Str.contains(pat, "*") && !Str.contains(pat, "?") {
+            let full = "${clean}/${pat}"
+            if Fs.is_file!(full) {
+                match Fs.size!(full) {
+                    Result.Ok(sz) if sz <= 262144 => {
+                        match Fs.read_file!(full) {
+                            Result.Ok(txt) => {
+                                out = Map.set(out, pat, txt)
+                                added += 1
+                            },
+                            Result.Err(_) => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            continue
+        }
+        let wopts = Fs.walk_options()
+            |> Fs.walk_respect_gitignore(true)
+            |> Fs.walk_ignore_dirs([".git", ".dew", ".taza", "node_modules", "target", "dist"])
+            |> Fs.walk_max_entries(2000)
+            |> Fs.walk_skip_errors(true)
+        match Fs.walk_with!(clean, wopts) {
+            Result.Ok(entries) => {
+                for ent in entries {
+                    if added >= 128 {
+                        break
+                    }
+                    if ent.kind == Fs.EntryKind.File && Fs.glob_match(pat, ent.rel_path) {
+                        match Fs.size!(ent.path) {
+                            Result.Ok(sz) if sz <= 262144 => {
+                                match Fs.read_file!(ent.path) {
+                                    Result.Ok(txt) => {
+                                        out = Map.set(out, ent.rel_path, txt)
+                                        added += 1
+                                    },
+                                    Result.Err(_) => {},
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return out
+}
+
+fn _prepare_query_module(raw_code: str, dialect_in: str) -> str {
+    let trimmed = Str.trim(raw_code)
+    let low_d = Str.lower(Str.trim(dialect_in))
+    let is_py = if low_d == "python" || low_d == "py" {
+        true
+    } else if low_d == "taza" || low_d == "odin" {
+        false
+    } else {
+        Str.contains(trimmed, "def ") && !Str.contains(trimmed, "fn ")
+    }
+    var imports: [str] = []
+    if !Str.contains(trimmed, "import dew_sdk") {
+        imports = push(imports, "import dew_sdk")
+    }
+    if !Str.contains(trimmed, "import std.Str") {
+        imports = push(imports, "import std.Str")
+    }
+    if !Str.contains(trimmed, "import std.Array") {
+        imports = push(imports, "import std.Array")
+    }
+    if !Str.contains(trimmed, "import std.Json") {
+        imports = push(imports, "import std.Json")
+    }
+    if !Str.contains(trimmed, "import std.Conv") {
+        imports = push(imports, "import std.Conv")
+    }
+    if !Str.contains(trimmed, "import std.Map") {
+        imports = push(imports, "import std.Map")
+    }
+    if !Str.contains(trimmed, "import std.Set") {
+        imports = push(imports, "import std.Set")
+    }
+    let hdr = if len(imports) > 0 {
+        Str.join(imports, "\n") + "\n\n"
+    } else {
+        ""
+    }
+    if is_py {
+        if Str.contains(trimmed, "pub def query(") {
+            return hdr + trimmed + "\n"
+        }
+        if Str.contains(trimmed, "def query(") {
+            return hdr + Str.replace(trimmed, "def query(", "pub def query(") + "\n"
+        }
+        var body_lines: [str] = []
+        for ln in Str.lines(raw_code) {
+            body_lines = push(body_lines, "    " + ln)
+        }
+        return hdr + "pub def query(ctx: dew_sdk.CheckCtx) -> str:\n" + Str.join(body_lines, "\n") + "\n"
+    }
+    if Str.contains(trimmed, "pub fn query(") {
+        return hdr + trimmed + "\n"
+    }
+    if Str.contains(trimmed, "fn query(") {
+        return hdr + Str.replace(trimmed, "fn query(", "pub fn query(") + "\n"
+    }
+    return hdr + "pub fn query(ctx: dew_sdk.CheckCtx) -> str {\n" + raw_code + "\n}\n"
+}
+
+// Execute an ad-hoc pure Code-Mode query (Pythonic or Taza dialect) against the workspace's AST graph,
+// semantic git diff, and optional file globs inside Taza's gas-metered --pure-only VM + kernel sandbox.
+pub fn eval_pure_query!(root_dir: str, code: str, dialect: str, file_globs: [str], include_graph: bool, include_diff: bool, max_steps: i64) -> Result<str, str> {
+    if Str.trim(code) == "" {
+        return Result.Err("eval_query: code cannot be empty")
+    }
+    let vm_bin = match find_vm_bin!() {
+        Option.Some(p) => p,
+        Option.None => return Result.Err("eval_query requires bundled `dew-vm` (or `taza`) on PATH or DEW_VM_BIN"),
+    }
+    let vm_real = match Fs.realpath!(vm_bin) {
+        Result.Ok(rp) => rp,
+        Result.Err(_) => vm_bin,
+    }
+    let repo_real = match Fs.realpath!(root_dir) {
+        Result.Ok(rp) => rp,
+        Result.Err(_) => oil.strip_trailing_slash(root_dir),
+    }
+    let query_src = _prepare_query_module(code, dialect)
+    let sdk_src = dew_script_parse.dew_sdk_source()
+    let shim_src = "import dew_sdk\nimport dew_query\nimport std.Io\n\nfn _run_pure_query(ctx: dew_sdk.CheckCtx) -> str {\n    return dew_query.query(ctx)\n}\n\nfn main!() -> i64 {\n    let ctx = dew_sdk.read_check_ctx!()\n    Io.print!(_run_pure_query(ctx))\n    return 0\n}\n"
+    let stage = Fs.temp_dir!("dew-eval-query-")?
+    defer {
+        let _ = Fs.remove_tree_force!(stage)
+    }
+    let _ = Fs.write_file!("${stage}/dew_sdk.taza", sdk_src)?
+    let _ = Fs.write_file!("${stage}/dew_query.taza", query_src)?
+    let _ = Fs.write_file!("${stage}/_dew_entry.taza", shim_src)?
+    let tzb_path = "${stage}/query.tzb"
+    let build_res = Os.cmd(vm_real, ["build", "--bytecode", "--pure-only", "${stage}/_dew_entry.taza", "-o", tzb_path])
+        |> Os.with_cwd(stage)
+        |> Os.with_no_net
+        |> Os.exec_with!?
+    if build_res.status != 0 {
+        var detail = Str.trim(if Str.trim(build_res.stderr) != "" {
+            build_res.stderr
+        } else {
+            build_res.stdout
+        })
+        detail = Str.replace(detail, "${stage}/dew_query.taza", "query")
+        detail = Str.replace(detail, "dew_query.taza", "query")
+        return Result.Err("eval_query compile error:\n${detail}")
+    }
+    let files_map = _collect_files_by_globs!(repo_real, file_globs)
+    let graph_snap = if include_graph {
+        _load_graph_snapshot!(repo_real)
+    } else {
+        _empty_wire_graph()
+    }
+    let diff_snap = if include_diff {
+        _load_diff_snapshot!(repo_real)
+    } else {
+        _empty_wire_diff()
+    }
+    let db_path = ast_db.index_db_path(repo_real)
+    let eff_db_path = if Fs.is_file!(db_path) {
+        ".dew/index.db"
+    } else {
+        match taza_db.find_project_db!(repo_real) {
+            Option.Some(_) => ".taza/taza.db",
+            Option.None => "",
+        }
+    }
+    let ctx_wire = _WireCheckCtx {
+        root: ".",
+        db_path: eff_db_path,
+        only_file: "",
+        files: files_map,
+        graph: graph_snap,
+        diff: diff_snap,
+    }
+    let ctx_json = to_json(ctx_wire)
+    let steps = if max_steps <= 0 {
+        10000000
+    } else if max_steps > 50000000 {
+        50000000
+    } else {
+        max_steps
+    }
+    let vm_dir = _parent_dir(vm_real)
+    var readable = Os.system_runtime_paths!()
+    readable = push(readable, stage)
+    if vm_dir != "" {
+        readable = push(readable, vm_dir)
+    }
+    let exec_res = Os.cmd(vm_real, ["exec", "--pure-only", "--max-steps", "${steps}", tzb_path])
+        |> Os.with_cwd(stage)
+        |> Os.with_clean_env
+        |> Os.with_stdin(ctx_json)
+        |> Os.with_no_net
+        |> Os.with_read_only_fs([])
+        |> Os.with_readable_paths(readable)
+        |> Os.exec_with!?
+    if exec_res.status != 0 {
+        let err_s = Str.trim(if Str.trim(exec_res.stderr) != "" {
+            exec_res.stderr
+        } else {
+            exec_res.stdout
+        })
+        return Result.Err("eval_query runtime error (exit ${exec_res.status}): ${err_s}")
+    }
+    return Result.Ok(exec_res.stdout)
+}
+
+// Concise API reference for dew_sdk exposed via the dew://sdk MCP resource.
+pub fn sdk_quick_ref() -> str {
+    return Str.join(["# dew_sdk Quick Reference for eval_query (Code Mode)", "", "Write a pure function in Pythonic (`dialect: \"python\"`) or Taza (`dialect: \"taza\"`) syntax:", "  Pythonic: `def query(ctx: dew_sdk.CheckCtx) -> str:`", "  Taza:     `fn query(ctx: dew_sdk.CheckCtx) -> str { ... }`", "(Or pass just the function body; dew_sdk, Str, Array, Json, Conv, Map, Set are auto-imported.)", "Pythonic notes: declare mutable locals with `var x = ...`, loop `0..N-1` with `for i in N:`, append with `xs = push(xs, v)`, and use `Str.substr`/`Str.find`/`Str.split`/`Str.join`/`Conv.i64_to_str`.", "", "Available fields on `ctx: dew_sdk.CheckCtx`:", "  - `ctx.graph.functions: [FuncInfo]` — fields: name, path, kind, line, end_line, lines, doc, callers ([str]), callees ([str]), mutations (i64), is_used (bool)", "  - `ctx.graph.types: [TypeInfo]` — fields: name, path, kind, line, end_line, doc", "  - `ctx.graph.imports: [ImportInfo]` — fields: path, module, line", "  - `ctx.graph.files: [str]`", "  - `ctx.diff.changes: [DiffChange]` — fields: symbol, path, kind, line, added, removed, sig_changed, body_changed, impact_count", "  - `ctx.diff.touched_files: [str]`, `ctx.diff.added_files: [str]`", "  - `dew_sdk.file_text(ctx, rel_path) -> Option<str>` (for files matched by `files` globs)", "", "Fluent helpers on `ctx.graph` / `ctx.diff`:", "  - `dew_sdk.functions_in(g, glob)`, `dew_sdk.named(fs, glob)`, `dew_sdk.reaches(g, fn_name, target_glob)`", "  - `dew_sdk.forbid_reaches(fs, g, target_glob, unless_guard)`, `dew_sdk.layers(g, [...])`", "  - `dew_sdk.touched(d, glob)`, `dew_sdk.changed_in(d, glob)`, `dew_sdk.sig_changed(cs)`", "", "Execution guarantees: compile-time purity firewall + VM `--pure-only` + `--max-steps` gas budget + kernel sandbox (no_net, read-only FS, clean env)."], "\n")
 }
 
 // ==================== END-TO-END VM + SANDBOX + TRUST + CACHE TEST ====================
@@ -882,13 +1351,24 @@ fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
     }
     let tmp = match Fs.temp_dir!("dew-taza-e2e-") {
         Result.Ok(d) => d,
-        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
     }
     let prev_trust = Os.env!("DEW_TRUST_DIR")
     let prev_store = Os.env!("TAZA_STORE")
     defer {
-        if prev_trust == "" { let _ = Os.unset_env!("DEW_TRUST_DIR") } else { let _ = Os.set_env!("DEW_TRUST_DIR", prev_trust) }
-        if prev_store == "" { let _ = Os.unset_env!("TAZA_STORE") } else { let _ = Os.set_env!("TAZA_STORE", prev_store) }
+        if prev_trust == "" {
+            let _ = Os.unset_env!("DEW_TRUST_DIR")
+        } else {
+            let _ = Os.set_env!("DEW_TRUST_DIR", prev_trust)
+        }
+        if prev_store == "" {
+            let _ = Os.unset_env!("TAZA_STORE")
+        } else {
+            let _ = Os.set_env!("TAZA_STORE", prev_store)
+        }
         let _ = Fs.remove_tree_force!(tmp)
     }
     let repo = "${tmp}/repo"
@@ -899,11 +1379,9 @@ fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
     let _ = Fs.mkdir_all!(store_d)
     let _ = Os.set_env!("DEW_TRUST_DIR", trust_d)
     let _ = Os.set_env!("TAZA_STORE", store_d)
-
     let _ = Fs.write_file!("${repo}/taza.toml", "name = \"demo\"\nversion = \"1.0.0\"\n")
     let script = "import dew_sdk\nimport std.Io\nimport std.Str\n\n// @files taza.toml\n// Verify version is 2.0.0.\npub fn check_ver(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {\n    let src = match dew_sdk.file_text(ctx, \"taza.toml\") {\n        Option.Some(s) => s,\n        Option.None => return [],\n    }\n    if !Str.contains(src, \"2.0.0\") {\n        return [dew_sdk.error(\"check-ver\", \"taza.toml\", 2, \"expected version 2.0.0\")]\n    }\n    return []\n}\n\n// Print a greeting.\npub fn task_hello!(who: str) -> Result<i64, str> {\n    Io.println!(\"hi \${who}\")\n    return Result.Ok(0)\n}\n"
     let _ = Fs.write_file!("${repo}/dew.taza", script)
-
     // 1. Tier 1 pure check runs WITHOUT trust approval, inside kernel sandbox + --pure-only!
     match run_dew_taza_checks!(repo, "") {
         Result.Ok(vs) => {
@@ -911,23 +1389,33 @@ fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
             Test.assert_eq_str!(vs[0].path, "taza.toml", "violation path")
             Test.assert_true!(Str.contains(vs[0].message, "expected version 2.0.0"), "violation message")
         },
-        Result.Err(e) => { Test.fail!("Tier 1 check failed: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("Tier 1 check failed: ${e}")
+            return
+        },
     }
-
     // 2. Second Tier 1 run hits cached .tzb in std.Store!
     let cl = match trust_store.load_closure!(repo) {
         Result.Ok(c) => c,
-        Result.Err(e) => { Test.fail!("load_closure: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("load_closure: ${e}")
+            return
+        },
     }
     let sp = match dew_script_parse.parse_dew_script(cl.main_src) {
         Result.Ok(s) => s,
-        Result.Err(e) => { Test.fail!("parse_dew_script: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("parse_dew_script: ${e}")
+            return
+        },
     }
     match ensure_bytecode!(repo, cl, sp, "check") {
         Result.Ok(pair) => Test.assert_true!(pair.1, "second ensure_bytecode! hit std.Store cache"),
-        Result.Err(e) => { Test.fail!("ensure_bytecode cache check: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("ensure_bytecode cache check: ${e}")
+            return
+        },
     }
-
     // 3. Tier 2 task is BLOCKED before `dew trust` — verified structurally via composable error union!
     let blocked = match run_dew_task_typed!(repo, "hello", ["world"], default_task_run_options()) {
         Result.Ok(_) => false,
@@ -937,18 +1425,25 @@ fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
         },
     }
     Test.assert_true!(blocked, "Tier 2 task returns typed UntrustedRepo before dew trust")
-
     // 4. Approve via `dew trust` -> Tier 2 task executes cleanly via cached .tzb!
     match trust_store.approve_trust!(repo) {
         Result.Ok(_) => {},
-        Result.Err(e) => { Test.fail!("approve_trust: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("approve_trust: ${e}")
+            return
+        },
     }
-    let sum_opts = TaskRunOptions { ..default_task_run_options(), summary_mode: true }
+    let sum_opts = TaskRunOptions {
+        ..default_task_run_options(),
+        summary_mode: true,
+    }
     match run_dew_task!(repo, "hello", ["world"], sum_opts) {
         Result.Ok(code) => Test.assert_eq_i64!(code, 0, "trusted Tier 2 task exited 0"),
-        Result.Err(e) => { Test.fail!("trusted task failed: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("trusted task failed: ${e}")
+            return
+        },
     }
-
     // 5. Modify dew.taza -> Tier 2 task returns typed TrustChanged with exact semantic diff!
     let modified = script + "\npub fn task_sneaky!() -> Result<i64, str> { return Result.Ok(0) }\n"
     let _ = Fs.write_file!("${repo}/dew.taza", modified)
@@ -960,7 +1455,6 @@ fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
         },
     }
     Test.assert_true!(blocked_diff, "modifying dew.taza returns typed TrustChanged naming task_sneaky")
-
     // 6. Verify `dew --taza-init` template (example_dew_taza) compiles & executes cleanly in BOTH Tier 1 & Tier 2!
     let tpl_repo = "${tmp}/tpl_repo"
     let _ = Fs.mkdir_all!(tpl_repo)
@@ -971,15 +1465,24 @@ fn test_dew_taza_e2e_vm_cache_sandbox_and_trust!() -> void {
             Test.assert_eq_i64!(len(vs), 1, "example_dew_taza Tier 1 check caught DO_NOT_SHIP in README.md")
             Test.assert_eq_str!(vs[0].path, "README.md", "example_dew_taza violation path")
         },
-        Result.Err(e) => { Test.fail!("example_dew_taza Tier 1 check failed: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("example_dew_taza Tier 1 check failed: ${e}")
+            return
+        },
     }
     match trust_store.approve_trust!(tpl_repo) {
         Result.Ok(_) => {},
-        Result.Err(e) => { Test.fail!("approve tpl_repo: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("approve tpl_repo: ${e}")
+            return
+        },
     }
     match run_dew_task!(tpl_repo, "hello", ["dew", "--loud"], sum_opts) {
         Result.Ok(code) => Test.assert_eq_i64!(code, 0, "example_dew_taza hello --loud exited 0"),
-        Result.Err(e) => { Test.fail!("example_dew_taza hello failed: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("example_dew_taza hello failed: ${e}")
+            return
+        },
     }
 }
 
@@ -994,11 +1497,18 @@ fn test_dew_taza_fluent_graph_layers_and_diff!() -> void {
     }
     let tmp = match Fs.temp_dir!("dew-fluent-rules-") {
         Result.Ok(d) => d,
-        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
     }
     let prev_store = Os.env!("TAZA_STORE")
     defer {
-        if prev_store == "" { let _ = Os.unset_env!("TAZA_STORE") } else { let _ = Os.set_env!("TAZA_STORE", prev_store) }
+        if prev_store == "" {
+            let _ = Os.unset_env!("TAZA_STORE")
+        } else {
+            let _ = Os.set_env!("TAZA_STORE", prev_store)
+        }
         let _ = Fs.remove_tree_force!(tmp)
     }
     let repo = "${tmp}/repo"
@@ -1008,7 +1518,6 @@ fn test_dew_taza_fluent_graph_layers_and_diff!() -> void {
     let _ = Fs.mkdir_all!("${repo}/src/api")
     let _ = Fs.mkdir_all!(store_d)
     let _ = Os.set_env!("TAZA_STORE", store_d)
-
     let client = match ts_client.start!(repo) {
         Option.Some(c) => c,
         Option.None => return,
@@ -1017,30 +1526,23 @@ fn test_dew_taza_fluent_graph_layers_and_diff!() -> void {
         ts_client.shutdown!(Option.Some(client))
         return
     }
-
     // Init a real git repo for Diff rules
     let _ = Os.exec!("git", ["-C", repo, "init", "-q"])
     let _ = Os.exec!("git", ["-C", repo, "config", "user.email", "test@dew.local"])
     let _ = Os.exec!("git", ["-C", repo, "config", "user.name", "Dew Test"])
-
     let _ = Fs.write_file!("${repo}/src/web/handler.c", "void db_write_order(void) {}\nvoid require_auth(void) {}\nvoid save_order(void) { db_write_order(); }\nvoid handle_bad(void) { save_order(); }\nvoid handle_good(void) { require_auth(); save_order(); }\n")
     // Domain layer illegally includes web/handler.c!
     let _ = Fs.write_file!("${repo}/src/domain/order.c", "#include \"../web/handler.c\"\nint domain_calc(int x) { return x + 1; }\n")
     let _ = Fs.write_file!("${repo}/src/api/public.c", "int create_charge(int amount) { return amount; }\n")
-
     let _ = Os.exec!("git", ["-C", repo, "add", "."])
     let _ = Os.exec!("git", ["-C", repo, "commit", "-q", "-m", "init"])
-
     // Now break create_charge's signature in working tree WITHOUT touching CHANGELOG.md!
     let _ = Fs.write_file!("${repo}/src/api/public.c", "int create_charge(int amount, int currency) { return amount + currency; }\n")
-
     let _ = ts_client.index_workspace_sync!(client, true)
     ts_client.shutdown!(Option.Some(client))
-
     // Zero-SQL fluent dew.taza using dew_sdk.Graph, dew_sdk.layers, and dew_sdk.Diff!
     let dew_taza = "import dew_sdk\n\npub fn check_auth_boundary(g: dew_sdk.Graph) -> [dew_sdk.Violation] {\n    return g\n        |> dew_sdk.functions_in(\"src/web/**\")\n        |> dew_sdk.named(\"handle_*\")\n        |> dew_sdk.forbid_reaches(g, \"db_write_*\", \"require_auth\")\n        |> dew_sdk.error_each(\"auth-boundary\", \"route reaches DB write without require_auth\")\n}\n\npub fn check_layers(g: dew_sdk.Graph) -> [dew_sdk.Violation] {\n    return dew_sdk.layers(g, [\n        dew_sdk.layer(\"domain\", \"src/domain/**\", []),\n        dew_sdk.layer(\"web\", \"src/web/**\", [\"domain\"]),\n    ])\n}\n\npub fn check_api_stable(d: dew_sdk.Diff) -> [dew_sdk.Violation] {\n    return d\n        |> dew_sdk.changed_in(\"src/api/**\")\n        |> dew_sdk.sig_changed\n        |> dew_sdk.unless_touched(d, \"CHANGELOG.md\")\n        |> dew_sdk.error_each_change(\"api-stable\", \"public signature changed without CHANGELOG.md\")\n}\n"
     let _ = Fs.write_file!("${repo}/dew.taza", dew_taza)
-
     match run_dew_taza_checks!(repo, "") {
         Result.Ok(vs) => {
             var saw_auth = false

@@ -206,9 +206,13 @@ fn _rpc!(client: TsClient, build_req: fn(i64) -> str) -> Option<Json.Value> {
 }
 
 pub fn start!(root_dir: str) -> Option<TsClient> {
-    let bin = match find_sidecar_bin!() {
+    let raw_bin = match find_sidecar_bin!() {
         Option.Some(p) => p,
         Option.None => return Option.None,
+    }
+    let bin = match Fs.realpath!(raw_bin) {
+        Result.Ok(rp) => rp,
+        Result.Err(_) => raw_bin,
     }
     let clean_root = oil.strip_trailing_slash(root_dir)
     let proc_spec = if clean_root != "" && Fs.is_dir!(clean_root) {

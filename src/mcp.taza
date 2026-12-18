@@ -1,0 +1,750 @@
+import apply
+import ast_db
+import core.apply_parse
+import core.ast_diff
+import core.buffer
+import core.mutate
+import core.oil
+import core.pbt_spec
+import dew_script
+import diff
+import mutate_runner
+import pbt_runner
+import pbt_store
+import query
+import rules
+import sem_hash
+import slice
+import std.Array
+import std.Conv
+import std.Fs
+import std.Io
+import std.Json
+import std.Map
+import std.Mcp
+import std.Os
+import std.Str
+import std.Sync
+import std.Test
+import std.Time
+import ts_client
+
+struct _DewMcpEnv {
+    cli_root: str,
+    ts_clients: Sync.Locked<Map<str, ts_client.TsClient>>,
+}
+
+fn _resolve_root!(env: _DewMcpEnv, args: Json.Value) -> Result<str, str> {
+    let explicit = Json.str_or(args, "project_dir", "")
+    let alt = if explicit != "" {
+        explicit
+    } else {
+        Json.str_or(args, "cwd", "")
+    }
+    let base = Mcp.resolve_workspace_root!(alt, env.cli_root)?
+    return Result.Ok(oil.strip_trailing_slash(base))
+}
+
+fn _get_ts!(env: _DewMcpEnv, root_dir: str, ensure_indexed: bool, force_reindex: bool) -> Option<ts_client.TsClient> {
+    let existing = Sync.read_lock!(env.ts_clients, |m| Map.get(m, root_dir))
+    let client_opt = match existing {
+        Option.Some(tc) => Option.Some(tc),
+        Option.None => match ts_client.start!(root_dir) {
+            Option.Some(tc) => {
+                let _ = Sync.update_lock!(env.ts_clients, |m| Map.set(m, root_dir, tc))
+                Option.Some(tc)
+            },
+            Option.None => Option.None,
+        },
+    }
+    match client_opt {
+        Option.Some(tc) => {
+            let db_path = ast_db.index_db_path(root_dir)
+            if force_reindex || (ensure_indexed && !Fs.is_file!(db_path)) {
+                let _ = ts_client.index_workspace_sync!(tc, force_reindex)
+            }
+            return Option.Some(tc)
+        },
+        Option.None => return Option.None,
+    }
+}
+
+fn _shutdown_all_ts!(env: _DewMcpEnv) -> void {
+    let all = Sync.with_lock!(env.ts_clients, |m| {
+        let empty: Map<str, ts_client.TsClient> = Map.new()
+        (empty, Map.values(m))
+    })
+    for tc in all {
+        ts_client.shutdown!(Option.Some(tc))
+    }
+}
+
+// ==================== TOOL HANDLERS ====================
+fn _tool_query!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let preset_raw = Json.get_str(args, "preset")?
+    let preset = match apply_parse.parse_preset_keyword(preset_raw) {
+        Option.Some(p) => p,
+        Option.None => return Result.Err("unknown query preset '${preset_raw}' (expected callers, callees, impact, decls, imports, unused, dupes, mutations)"),
+    }
+    let root = _resolve_root!(env, args)?
+    let reindex = Json.bool_or(args, "reindex", false)
+    let _ = _get_ts!(env, root, true, reindex)
+    let sym_arg = Str.trim(Json.str_or(args, "symbol", ""))
+    let depth = Json.i64_or(args, "depth", 4)
+    let limit = Json.i64_or(args, "limit", 100)
+    let cmd = apply_parse.QueryCmd {
+        preset: preset,
+        arg: sym_arg,
+        depth: if depth <= 0 {
+            4
+        } else {
+            depth
+        },
+        json_out: true,
+        reindex: reindex,
+    }
+    let rows = query.run_query!(root, cmd)?
+    let max_n = if limit <= 0 {
+        100
+    } else if limit > 500 {
+        500
+    } else {
+        limit
+    }
+    var items: [str] = []
+    var used_bytes = 256
+    var truncated = false
+    var i = 0
+    for r in rows {
+        if i >= max_n {
+            truncated = true
+            break
+        }
+        let item = Json.object([Json.entry("title", Json.encode_str(r.title)), Json.entry("path", Json.encode_str(r.rel_path)), Json.entry("line", Json.encode_i64(r.line)), Json.entry("col", Json.encode_i64(r.col)), Json.entry("detail", Json.encode_str(r.detail)), Json.entry("extra", Json.encode_str(r.extra))])
+        if len(items) > 0 && used_bytes + len(item) + 2 > Mcp.DEFAULT_MAX_OUTPUT_BYTES {
+            truncated = true
+            break
+        }
+        items = push(items, item)
+        used_bytes += len(item) + 1
+        i += 1
+    }
+    var entries = [Json.entry("preset", Json.encode_str(apply_parse.preset_name(preset))), Json.entry("total", Json.encode_i64(len(rows))), Json.entry("returned", Json.encode_i64(len(items))), Json.entry("rows", Json.array(items))]
+    if truncated {
+        entries = push(entries, Json.entry("truncated", Json.encode_bool(true)))
+    }
+    return Result.Ok(Mcp.json_result(Json.object(entries)))
+}
+
+fn _tool_slice!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let symbol = Str.trim(Json.get_str(args, "symbol")?)
+    if symbol == "" {
+        return Result.Err("slice requires a non-empty 'symbol'")
+    }
+    let root = _resolve_root!(env, args)?
+    let reindex = Json.bool_or(args, "reindex", false)
+    let _ = _get_ts!(env, root, true, reindex)
+    let depth = Json.i64_or(args, "depth", 2)
+    let eff_depth = if depth < 0 {
+        0
+    } else if depth > 8 {
+        8
+    } else {
+        depth
+    }
+    let include_doc = Json.bool_or(args, "include_doc", true)
+    let cmd = ast_diff.SliceCmd {
+        symbol: symbol,
+        depth: eff_depth,
+        include_doc: include_doc,
+        json_out: true,
+        reindex: reindex,
+    }
+    let empty_bufs: Map<str, buffer.Buffer> = Map.new()
+    let chunks = slice.run_slice!(root, cmd, empty_bufs)?
+    let n_chunks = len(chunks)
+    let budget = Mcp.DEFAULT_MAX_OUTPUT_BYTES - 512
+    var used_bytes = 128
+    var truncated = false
+    var items: [str] = []
+    var idx = 0
+    for ch in chunks {
+        let remaining_meta = (n_chunks - idx - 1) * 180
+        let base_meta_len = 160 + len(ch.name) + len(ch.kind) + len(ch.rel_path) + len(ch.called_by)
+        let avail_for_src = budget - used_bytes - remaining_meta - base_meta_len
+        var src_out = ch.source
+        var src_trunc = false
+        let raw_enc_len = len(Json.encode_str(src_out))
+        if raw_enc_len > avail_for_src {
+            src_trunc = true
+            truncated = true
+            // Account for JSON escaping overhead (~1.3x) when fitting source into remaining budget.
+            let char_cap = (avail_for_src * 3) / 4
+            if char_cap >= 256 {
+                src_out = Mcp.truncate_output(ch.source, char_cap)
+            } else {
+                src_out = ""
+            }
+        }
+        var ch_entries = [Json.entry("name", Json.encode_str(ch.name)), Json.entry("kind", Json.encode_str(ch.kind)), Json.entry("path", Json.encode_str(ch.rel_path)), Json.entry("start_line", Json.encode_i64(ch.start_line)), Json.entry("end_line", Json.encode_i64(ch.end_line)), Json.entry("depth", Json.encode_i64(ch.depth)), Json.entry("called_by", Json.encode_str(ch.called_by)), Json.entry("source", Json.encode_str(src_out))]
+        if src_trunc {
+            ch_entries = push(ch_entries, Json.entry("source_truncated", Json.encode_bool(true)))
+        }
+        let item = Json.object(ch_entries)
+        items = push(items, item)
+        used_bytes += len(item) + 1
+        idx += 1
+    }
+    var entries = [Json.entry("symbol", Json.encode_str(symbol)), Json.entry("depth", Json.encode_i64(eff_depth)), Json.entry("chunk_count", Json.encode_i64(n_chunks)), Json.entry("chunks", Json.array(items))]
+    if truncated {
+        entries = push(entries, Json.entry("truncated", Json.encode_bool(true)))
+    }
+    return Result.Ok(Mcp.json_result(Json.object(entries)))
+}
+
+fn _tool_diff!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let root = _resolve_root!(env, args)?
+    let ts_opt = _get_ts!(env, root, true, false)
+    let git_ref = Json.str_or(args, "ref", "HEAD")
+    let staged = Json.bool_or(args, "staged", false)
+    let sig_only = Json.bool_or(args, "sig_only", false)
+    let cmd = ast_diff.DiffCmd {
+        git_ref: if Str.trim(git_ref) == "" {
+            "HEAD"
+        } else {
+            git_ref
+        },
+        staged: staged,
+        sig_only: sig_only,
+        json_out: true,
+    }
+    let empty_bufs: Map<str, buffer.Buffer> = Map.new()
+    let res = diff.run_diff!(root, ts_opt, cmd, empty_bufs)?
+    var items: [str] = []
+    var used_bytes = 256
+    var truncated = false
+    for it in res.items {
+        let item = Json.object([Json.entry("change", Json.encode_str(ast_diff.diff_kind_tag(it.kind))), Json.entry("name", Json.encode_str(it.name)), Json.entry("decl_kind", Json.encode_str(it.decl_kind)), Json.entry("old_path", Json.encode_str(it.old_path)), Json.entry("new_path", Json.encode_str(it.new_path)), Json.entry("old_line", Json.encode_i64(it.old_line)), Json.entry("new_line", Json.encode_i64(it.new_line)), Json.entry("detail", Json.encode_str(it.detail))])
+        if len(items) > 0 && used_bytes + len(item) + 2 > Mcp.DEFAULT_MAX_OUTPUT_BYTES {
+            truncated = true
+            break
+        }
+        items = push(items, item)
+        used_bytes += len(item) + 1
+    }
+    var entries = [Json.entry("ref", Json.encode_str(res.ref_label)), Json.entry("files_checked", Json.encode_i64(res.files_checked)), Json.entry("change_count", Json.encode_i64(len(res.items))), Json.entry("changes", Json.array(items))]
+    if truncated {
+        entries = push(entries, Json.entry("truncated", Json.encode_bool(true)))
+    }
+    return Result.Ok(Mcp.json_result(Json.object(entries)))
+}
+
+fn _tool_apply!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let action = Str.lower(Str.trim(Json.get_str(args, "action")?))
+    let op = if action == "replace" {
+        apply_parse.ApplyOp.Replace
+    } else if action == "delete" {
+        apply_parse.ApplyOp.Delete
+    } else if action == "rename" {
+        apply_parse.ApplyOp.Rename
+    } else if action == "add" {
+        apply_parse.ApplyOp.Add
+    } else if action == "move" {
+        apply_parse.ApplyOp.Move
+    } else {
+        return Result.Err("unknown apply action '${action}' (expected replace, delete, rename, add, move)")
+    }
+    let target_raw = Str.trim(Json.get_str(args, "target")?)
+    if target_raw == "" {
+        return Result.Err("apply requires 'target' (e.g. 'src/foo.py::my_fn' or 'my_fn')")
+    }
+    let root = _resolve_root!(env, args)?
+    let reindex = Json.bool_or(args, "reindex", false)
+    let ts_opt = _get_ts!(env, root, true, reindex)
+    let target = match op {
+        apply_parse.ApplyOp.Add => apply_parse.ApplyTarget {
+            file: target_raw,
+            symbol: "",
+        },
+        _ => apply_parse.parse_target(target_raw),
+    }
+    let payload = Json.str_or(args, "code", Json.str_or(args, "new_name", Json.str_or(args, "dest_file", "")))
+    let after_sym = Json.str_or(args, "after_symbol", "")
+    let keep_doc = Json.bool_or(args, "keep_doc", false)
+    let force = Json.bool_or(args, "force", false)
+    let dry_run = Json.bool_or(args, "dry_run", false)
+    let cmd = apply_parse.ApplyCmd {
+        op: op,
+        target: target,
+        payload: payload,
+        after_sym: after_sym,
+        keep_doc: keep_doc,
+        force: force,
+        dry_run: dry_run,
+        file_only: false,
+    }
+    let empty_bufs: Map<str, buffer.Buffer> = Map.new()
+    let ctx = apply.ApplyContext {
+        root_dir: root,
+        cur_file: "",
+        cur_line1: 1,
+        cur_word: "",
+        open_buffers: empty_bufs,
+        in_editor: false,
+    }
+    let plan = apply.plan_apply!(ctx, ts_opt, cmd)?
+    var written = 0
+    if !dry_run {
+        written = apply.write_plan_to_disk!(root, ts_opt, plan)?
+    }
+    return Result.Ok(Mcp.json_result(Json.object([Json.entry("action", Json.encode_str(action)), Json.entry("dry_run", Json.encode_bool(dry_run)), Json.entry("verified", Json.encode_bool(plan.verified)), Json.entry("files_touched", Json.encode_i64(plan.files_touched)), Json.entry("files_written", Json.encode_i64(written)), Json.entry("summary", Json.encode_str(plan.summary))])))
+}
+
+fn _tool_check!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let root = _resolve_root!(env, args)?
+    let reindex = Json.bool_or(args, "reindex", false)
+    let _ = _get_ts!(env, root, true, reindex)
+    let only_file = Str.trim(Json.str_or(args, "file", ""))
+    let vs = rules.run_rules!(root, only_file)?
+    var items: [str] = []
+    var used_bytes = 256
+    var truncated = false
+    var errors = 0
+    var warnings = 0
+    for v in vs {
+        if v.severity == 1 {
+            errors += 1
+        } else {
+            warnings += 1
+        }
+        let item = Json.object([Json.entry("rule", Json.encode_str(v.rule_name)), Json.entry("path", Json.encode_str(v.path)), Json.entry("line", Json.encode_i64(v.line)), Json.entry("severity", Json.encode_str(if v.severity == 1 {
+            "error"
+        } else {
+            "warning"
+        })), Json.entry("message", Json.encode_str(v.message))])
+        if len(items) > 0 && used_bytes + len(item) + 2 > Mcp.DEFAULT_MAX_OUTPUT_BYTES {
+            truncated = true
+            continue
+        }
+        items = push(items, item)
+        used_bytes += len(item) + 1
+    }
+    var entries = [Json.entry("ok", Json.encode_bool(errors == 0)), Json.entry("errors", Json.encode_i64(errors)), Json.entry("warnings", Json.encode_i64(warnings)), Json.entry("violations", Json.array(items))]
+    if truncated {
+        entries = push(entries, Json.entry("truncated", Json.encode_bool(true)))
+    }
+    return Result.Ok(Mcp.json_result(Json.object(entries)))
+}
+
+fn _tool_hash!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let root = _resolve_root!(env, args)?
+    let symbols = Json.array_strs(Json.get(args, "symbols"))
+    let paths = Json.array_strs(Json.get(args, "paths"))
+    let ignore = Json.array_strs(Json.get(args, "ignore"))
+    let depth = Json.i64_or(args, "depth", 6)
+    let res = if len(symbols) > 0 {
+        sem_hash.hash_symbols!(root, symbols, depth)?
+    } else if len(paths) > 0 {
+        sem_hash.hash_paths_with_ignore!(root, paths, ignore)?
+    } else {
+        return Result.Err("hash requires either 'paths' (file/glob array) or 'symbols' (symbol array)")
+    }
+    return Result.Ok(Mcp.json_result(Json.object([Json.entry("hash", Json.encode_str(res.hash)), Json.entry("decl_count", Json.encode_i64(res.decl_count)), Json.entry("raw_file_count", Json.encode_i64(res.raw_file_count))])))
+}
+
+fn _encode_pbt_report(rep: pbt_runner.TargetReport) -> str {
+    return Json.object([Json.entry("name", Json.encode_str(rep.name)), Json.entry("kind", Json.encode_str(rep.kind)), Json.entry("passed", Json.encode_bool(rep.passed)), Json.entry("cases_run", Json.encode_i64(rep.cases_run)), Json.entry("duration_ms", Json.encode_i64(rep.duration_ms)), Json.entry("seed", Json.encode_i64(rep.seed)), Json.entry("shrinks", Json.encode_i64(rep.shrinks)), Json.entry("failure_id", Json.encode_i64(rep.failure_id)), Json.entry("message", Json.encode_str(rep.message)), Json.entry("counterexample", Json.encode_str(Mcp.truncate_output(rep.counterexample, 8192)))])
+}
+
+fn _tool_verify!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let mode = Str.lower(Str.trim(Json.get_str(args, "mode")?))
+    let root = _resolve_root!(env, args)?
+    if mode == "pbt" || mode == "mbt" {
+        let toml_path = "${root}/dew.toml"
+        if !Fs.is_file!(toml_path) {
+            return Result.Err("no dew.toml found in '${root}'")
+        }
+        let raw = Fs.read_file!(toml_path)?
+        let suite = pbt_spec.parse_dew_test_suite(raw)?
+        let store = pbt_store.open!(root)?
+        let target_name = Str.trim(Json.str_or(args, "target", ""))
+        let cases = Json.i64_or(args, "cases", 0)
+        let seed = Json.i64_or(args, "seed", 0)
+        var reports: [str] = []
+        var failed = 0
+        if mode == "mbt" {
+            for sp in suite.mbts {
+                if target_name != "" && sp.name != target_name {
+                    continue
+                }
+                let rep = pbt_runner.run_mbt_spec!(store, sp, cases, seed)
+                if !rep.passed {
+                    failed += 1
+                }
+                reports = push(reports, _encode_pbt_report(rep))
+            }
+        } else {
+            for sp in suite.pbts {
+                if target_name != "" && sp.name != target_name {
+                    continue
+                }
+                let rep = pbt_runner.run_pbt_spec!(store, sp, cases, seed)
+                if !rep.passed {
+                    failed += 1
+                }
+                reports = push(reports, _encode_pbt_report(rep))
+            }
+        }
+        return Result.Ok(Mcp.json_result(Json.object([Json.entry("mode", Json.encode_str(mode)), Json.entry("ok", Json.encode_bool(failed == 0)), Json.entry("failed", Json.encode_i64(failed)), Json.entry("reports", Json.array(reports))])))
+    }
+    if mode == "mutate" {
+        let toml_path = "${root}/dew.toml"
+        let cfg = if Fs.is_file!(toml_path) {
+            let raw = Fs.read_file!(toml_path)?
+            mutate.parse_mutate_config(raw)?
+        } else {
+            mutate.default_mutate_config()
+        }
+        let targets = Json.array_strs(Json.get(args, "targets"))
+        let base_ref = Json.str_or(args, "ref", "HEAD")
+        let all_files = Json.bool_or(args, "all", false)
+        let max_mutants = Json.i64_or(args, "max_mutants", 40)
+        let cmd_override = Json.str_or(args, "cmd", "")
+        let dry_run = Json.bool_or(args, "dry_run", false)
+        let jobs = Json.i64_or(args, "jobs", if cfg.jobs > 0 {
+            cfg.jobs
+        } else {
+            4
+        })
+        let mutants = mutate_runner.collect_mutants!(root, cfg, targets, base_ref, all_files, max_mutants)?
+        if len(mutants) == 0 {
+            return Result.Ok(Mcp.json_result(mutate.format_results_json([], 100, 0)))
+        }
+        if dry_run {
+            var preview: [str] = []
+            var used_bytes = 256
+            var truncated = false
+            for m in mutants {
+                let item = Json.object([Json.entry("id", Json.encode_i64(m.id)), Json.entry("path", Json.encode_str(m.rel_path)), Json.entry("line", Json.encode_i64(m.line)), Json.entry("kind", Json.encode_str(m.kind)), Json.entry("orig", Json.encode_str(m.orig_line)), Json.entry("mutated", Json.encode_str(m.mutated_line))])
+                if len(preview) > 0 && used_bytes + len(item) + 2 > Mcp.DEFAULT_MAX_OUTPUT_BYTES {
+                    truncated = true
+                    break
+                }
+                preview = push(preview, item)
+                used_bytes += len(item) + 1
+            }
+            var p_entries = [Json.entry("dry_run", Json.encode_bool(true)), Json.entry("mutant_count", Json.encode_i64(len(mutants))), Json.entry("mutants", Json.array(preview))]
+            if truncated {
+                p_entries = push(p_entries, Json.entry("truncated", Json.encode_bool(true)))
+            }
+            return Result.Ok(Mcp.json_result(Json.object(p_entries)))
+        }
+        let test_cmd = mutate_runner.detect_test_cmd!(root, cfg, cmd_override)?
+        let rep = mutate_runner.run_mutation_suite_with!(root, test_cmd, mutants, cfg.timeout_ms, jobs, cfg.sandbox, cfg.allow_net)?
+        return Result.Ok(Mcp.json_result(mutate.format_results_json(rep.results, rep.kill_rate, rep.baseline_ms)))
+    }
+    return Result.Err("unknown verify mode '${mode}' (expected pbt, mbt, or mutate)")
+}
+
+fn _tool_eval_query!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let code = Json.get_str(args, "code")?
+    let root = _resolve_root!(env, args)?
+    let reindex = Json.bool_or(args, "reindex", false)
+    let include_graph = Json.bool_or(args, "include_graph", true)
+    let include_diff = Json.bool_or(args, "include_diff", false)
+    if include_graph {
+        let _ = _get_ts!(env, root, true, reindex)
+    }
+    let dialect = Json.str_or(args, "dialect", "auto")
+    let files = Json.array_strs(Json.get(args, "files"))
+    let max_steps = Json.i64_or(args, "max_steps", 10000000)
+    let out = dew_script.eval_pure_query!(root, code, dialect, files, include_graph, include_diff, max_steps)?
+    let trimmed = Str.trim(out)
+    let clipped = Mcp.truncate_output(out, Mcp.DEFAULT_MAX_OUTPUT_BYTES)
+    if Str.starts_with(trimmed, "{") && Str.ends_with(trimmed, "}") && len(out) <= Mcp.DEFAULT_MAX_OUTPUT_BYTES {
+        match Json.parse(trimmed) {
+            Result.Ok(_) => return Result.Ok(Mcp.json_result(trimmed)),
+            Result.Err(_) => {},
+        }
+    }
+    return Result.Ok(Mcp.text_result(clipped))
+}
+
+// ==================== SERVER CONSTRUCTION & CLI ENTRY ====================
+// Build the dew MCP Server instance (zero heavy I/O until first tool call).
+pub fn build_server!(cli_root: str) -> Mcp.Server {
+    let empty_ts: Map<str, ts_client.TsClient> = Map.new()
+    let env = _DewMcpEnv {
+        cli_root: cli_root,
+        ts_clients: Sync.locked_new!(empty_ts),
+    }
+    let ro = Mcp.annotations() |> Mcp.read_only_hint(true) |> Mcp.idempotent_hint(true)
+    let mut_ann = Mcp.annotations() |> Mcp.destructive_hint(true)
+    let query_schema = Mcp.object_schema([Mcp.prop_str_enum("preset", "AST graph query preset.", ["callers", "callees", "impact", "decls", "imports", "unused", "dupes", "mutations"], true), Mcp.prop_str("symbol", "Symbol name or filter (required for callers, callees, impact; optional substring for decls/imports).", false), Mcp.prop_int("depth", "Max traversal depth for impact (default: 4).", false), Mcp.prop_int("limit", "Max rows returned (default: 100, max: 500).", false), Mcp.prop_bool("reindex", "Force workspace Tree-sitter re-index before querying (default: false).", false), Mcp.prop_str("project_dir", "Project root directory (defaults to --root or workspace cwd).", false)])
+    let slice_schema = Mcp.object_schema([Mcp.prop_str("symbol", "Root function/type symbol name to slice.", true), Mcp.prop_int("depth", "Callee dependency depth (default: 2, max: 8).", false), Mcp.prop_bool("include_doc", "Include leading doc comments (default: true).", false), Mcp.prop_bool("reindex", "Force re-index before slicing (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let diff_schema = Mcp.object_schema([Mcp.prop_str("ref", "Git base ref or range e.g. 'HEAD' or 'main..HEAD' (default: 'HEAD').", false), Mcp.prop_bool("staged", "Diff staged index changes instead of working tree (default: false).", false), Mcp.prop_bool("sig_only", "Only report signature changes, additions, and deletions (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let apply_schema = Mcp.object_schema([Mcp.prop_str_enum("action", "Structural AST edit operation.", ["replace", "delete", "rename", "add", "move"], true), Mcp.prop_str("target", "Target 'path::symbol' or unique 'symbol' (or target file path for add).", true), Mcp.prop_str("code", "Replacement or new declaration source code (for replace/add).", false), Mcp.prop_str("new_name", "New symbol identifier (for rename).", false), Mcp.prop_str("dest_file", "Destination relative file path (for move).", false), Mcp.prop_str("after_symbol", "Optional anchor symbol to insert after (for add/move).", false), Mcp.prop_bool("keep_doc", "Preserve leading doc comment when replacing/deleting (default: false).", false), Mcp.prop_bool("dry_run", "Validate syntax and return plan without writing disk (default: false).", false), Mcp.prop_bool("force", "Override AST symbol locks if needed (default: false).", false), Mcp.prop_bool("reindex", "Force re-index before resolving target (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let check_schema = Mcp.object_schema([Mcp.prop_str("file", "Optional single relative file path to check.", false), Mcp.prop_bool("reindex", "Force re-index before checking (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let hash_schema = Mcp.object_schema([Mcp.prop_str_array("paths", "File paths or glob patterns to semantically hash (ignores comments & formatting).", false), Mcp.prop_str_array("symbols", "Symbol specs ('file::sym' or 'sym') to hash with transitive callees.", false), Mcp.prop_str_array("ignore", "Extra glob patterns to skip.", false), Mcp.prop_int("depth", "Callee depth for symbols mode (default: 6).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let verify_schema = Mcp.object_schema([Mcp.prop_str_enum("mode", "Verification oracle mode.", ["pbt", "mbt", "mutate"], true), Mcp.prop_str("target", "Optional single [[pbt]]/[[mbt]] target name.", false), Mcp.prop_str_array("targets", "Optional file/dir/symbol targets for mutate (default: git diff vs HEAD).", false), Mcp.prop_str("cmd", "Optional test command override for mutate.", false), Mcp.prop_str("ref", "Git ref for mutate diff scope (default: 'HEAD').", false), Mcp.prop_bool("all", "Mutate all source files instead of git diff (default: false).", false), Mcp.prop_bool("dry_run", "List mutants without running tests (default: false).", false), Mcp.prop_int("max_mutants", "Cap mutants evaluated in mutate mode (default: 40).", false), Mcp.prop_int("cases", "Override case count for pbt/mbt.", false), Mcp.prop_int("seed", "Deterministic seed for pbt/mbt.", false), Mcp.prop_int("jobs", "Parallel workers for mutate (default: 4).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let eval_schema = Mcp.object_schema([Mcp.prop_str("code", "Pure query function or body (`def query(ctx: dew_sdk.CheckCtx) -> str:` in Pythonic dialect, or `fn query(ctx: dew_sdk.CheckCtx) -> str` in Taza). Read dew://sdk for API details.", true), Mcp.prop_str_enum("dialect", "Syntax dialect for code (default: auto-detect).", ["auto", "python", "taza"], false), Mcp.prop_str_array("files", "Optional file paths or globs to expose via dew_sdk.file_text(ctx, path).", false), Mcp.prop_bool("include_graph", "Populate ctx.graph from the polyglot AST index (default: true).", false), Mcp.prop_bool("include_diff", "Populate ctx.diff from semantic git diff vs HEAD (default: false).", false), Mcp.prop_int("max_steps", "VM instruction gas budget (default: 10000000, max: 50000000).", false), Mcp.prop_bool("reindex", "Force re-index before snapshotting graph (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    return Mcp.server("dew", "0.0.28")
+        |> Mcp.with_instructions("Polyglot AST graph queries, surgical dependency slicing, semantic git diffs, syntax-gated structural edits, architecture rules, PBT/MBT/mutation testing, and zero-Docker pure-VM Code Mode (`eval_query` in Pythonic or Taza dialect). Read `dew://sdk` before using `eval_query`.")
+        |> Mcp.with_on_shutdown(|| => {
+            _shutdown_all_ts!(env)
+        })
+        |> Mcp.tool_annotated("query", "Query polyglot AST call graphs, declarations, imports, unused symbols, clones, impact, and variable mutations.", query_schema, ro, |a| => {
+            _tool_query!(env, a)
+        })
+        |> Mcp.tool_annotated("slice", "Extract a surgical N-hop dependency slice of a symbol and its callees with source code.", slice_schema, ro, |a| => {
+            _tool_slice!(env, a)
+        })
+        |> Mcp.tool_annotated("diff", "Compute a semantic AST diff against git HEAD/branch/staged ignoring whitespace and comments.", diff_schema, ro, |a| => {
+            _tool_diff!(env, a)
+        })
+        |> Mcp.tool_annotated("apply", "Perform syntax-gated structural AST edits (replace, delete, rename, add, move) with zero disk writes on syntax errors.", apply_schema, mut_ann, |a| => {
+            _tool_apply!(env, a)
+        })
+        |> Mcp.tool_annotated("check", "Run dew.toml architecture rules, dew.taza pure-VM checks, and AST symbol lock verification.", check_schema, ro, |a| => {
+            _tool_check!(env, a)
+        })
+        |> Mcp.tool_annotated("hash", "Compute a formatting- and comment-insensitive semantic AST SHA-256 hash over globs or symbol closures.", hash_schema, ro, |a| => {
+            _tool_hash!(env, a)
+        })
+        |> Mcp.tool_annotated("verify", "Run shrinking PBT/MBT suites or kernel-sandboxed polyglot mutation testing.", verify_schema, ro, |a| => {
+            _tool_verify!(env, a)
+        })
+        |> Mcp.tool_annotated("eval_query", "Run a gas-metered pure Pythonic or Taza query script over the AST graph, semantic diff, and files in a zero-Docker --pure-only VM + kernel sandbox.", eval_schema, ro, |a| => {
+            _tool_eval_query!(env, a)
+        })
+        |> Mcp.resource("dew://status", "Dew Index & Sidecar Status", "Tree-sitter sidecar status and workspace configuration summary", "text/plain", || => {
+            let root = Mcp.resolve_workspace_root!("", env.cli_root)?
+            let ts_opt = _get_ts!(env, root, false, false)
+            Result.Ok(ts_client.status_summary!(ts_opt, root))
+        })
+        |> Mcp.resource("dew://sdk", "dew_sdk API Reference", "Quick reference for writing pure Pythonic or Taza eval_query scripts", "text/markdown", || => {
+            Result.Ok(dew_script.sdk_quick_ref())
+        })
+}
+
+// Parse `dew mcp [--root <dir>]` arguments and run the stdio MCP server loop.
+pub fn run_mcp_cli!(args: [str]) -> Result<i64, str> {
+    var cli_root = ""
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("usage: dew mcp [--root <dir>]")
+            Io.println!("")
+            Io.println!("Start the dew Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.")
+            Io.println!("Exposes polyglot AST query/slice/diff/apply, rules check, semantic hash, PBT/MBT/mutation testing, and pure-VM eval_query Code Mode.")
+            return Result.Ok(0)
+        }
+        if (a == "--root" || a == "-C") && i + 1 < len(args) {
+            cli_root = args[i + 1]
+            i += 2
+            continue
+        }
+        if Str.starts_with(a, "--root=") {
+            cli_root = Str.substr(a, 7, len(a) - 7)
+            i += 1
+            continue
+        }
+        return Result.Err("unknown `dew mcp` flag '${a}'")
+    }
+    let srv = build_server!(cli_root)
+    return Mcp.serve_stdio!(srv)
+}
+
+// ==================== END-TO-END MCP & CODE-MODE TESTS ====================
+fn test_dew_mcp_e2e_and_python_code_mode!() -> void {
+    let dew_bin = "./dew"
+    if !Fs.is_file!(dew_bin) {
+        return
+    }
+    let tmp = match Fs.temp_dir!("dew-mcp-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    // Create a small git-tracked C repo for AST query/slice/apply/diff/hash/check/eval_query
+    let _ = Os.exec!("git", ["-C", tmp, "init", "-q"])
+    let _ = Os.exec!("git", ["-C", tmp, "config", "user.email", "test@dew.local"])
+    let _ = Os.exec!("git", ["-C", tmp, "config", "user.name", "Dew Test"])
+    let _ = Fs.write_file!("${tmp}/math.c", "// adds two numbers\nint add(int a, int b) {\n    return a + b;\n}\n\nint double_sum(int x, int y) {\n    return add(x, y) * 2;\n}\n")
+    let _ = Fs.write_file!("${tmp}/dew.toml", "[[rule]]\nname = \"no-printf\"\nfiles = \"**/*.c\"\nforbid_call = \"printf\"\n")
+    let _ = Os.exec!("git", ["-C", tmp, "add", "."])
+    let _ = Os.exec!("git", ["-C", tmp, "commit", "-q", "-m", "init"])
+    let client = match Mcp.connect_stdio!(dew_bin, ["mcp", "--root", tmp]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("connect_stdio dew mcp failed: ${e}")
+            return
+        },
+    }
+    defer Mcp.client_close!(client)
+    // 1. Initialize & tools/list
+    match Mcp.client_initialize!(client, "test-agent", "1.0") {
+        Result.Ok(init) => {
+            Test.assert_eq_str!(Json.path_str_or(init, "serverInfo.name", ""), "dew", "serverInfo name dew")
+        },
+        Result.Err(e) => {
+            Test.fail!("init failed: ${e}")
+            return
+        },
+    }
+    match Mcp.client_list_tools!(client) {
+        Result.Ok(tl) => {
+            let tools = Json.array_items(Json.get(tl, "tools"))
+            Test.assert_eq_i64!(len(tools), 8, "8 dew MCP tools")
+            for t in tools {
+                let sch = Json.get(t, "inputSchema")
+                Test.assert_true!(!Json.bool_or(sch, "additionalProperties", true), "strict additionalProperties: false")
+            }
+        },
+        Result.Err(e) => Test.fail!("list_tools failed: ${e}"),
+    }
+    // 2. Resource dew://sdk
+    match Mcp.client_read_resource!(client, "dew://sdk") {
+        Result.Ok(rr) => {
+            let cs = Json.array_items(Json.get(rr, "contents"))
+            Test.assert_eq_i64!(len(cs), 1, "dew://sdk returned")
+            Test.assert_true!(Str.contains(Json.str_or(cs[0], "text", ""), "ctx.graph.functions"), "sdk doc mentions ctx.graph.functions")
+        },
+        Result.Err(e) => Test.fail!("dew://sdk failed: ${e}"),
+    }
+    // 3. Semantic hash ignores comments & whitespace
+    var hash_before = ""
+    match Mcp.client_call_tool!(client, "hash", "{\"paths\":[\"math.c\"]}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "hash ok")
+            hash_before = Json.path_str_or(res, "structuredContent.hash", "")
+            Test.assert_eq_i64!(len(hash_before), 64, "64-char sha256")
+        },
+        Result.Err(e) => Test.fail!("hash failed: ${e}"),
+    }
+    // 4. AST query & slice (if dew-ts sidecar with C parser is available)
+    let has_ts = match ts_client.start!(tmp) {
+        Option.Some(tc) => {
+            let ok = ts_client.has_parser!(tc, "c")
+            ts_client.shutdown!(Option.Some(tc))
+            ok
+        },
+        Option.None => false,
+    }
+    if has_ts {
+        match Mcp.client_call_tool!(client, "query", "{\"preset\":\"callers\",\"symbol\":\"add\",\"reindex\":true}") {
+            Result.Ok(res) => {
+                Test.assert_true!(!Mcp.result_is_error(res), "query callers ok")
+                Test.assert_true!(Str.contains(Mcp.result_text(res), "double_sum"), "callers finds double_sum")
+            },
+            Result.Err(e) => Test.fail!("query failed: ${e}"),
+        }
+        match Mcp.client_call_tool!(client, "slice", "{\"symbol\":\"double_sum\",\"depth\":2}") {
+            Result.Ok(res) => {
+                Test.assert_true!(!Mcp.result_is_error(res), "slice ok")
+                let txt = Mcp.result_text(res)
+                Test.assert_true!(Str.contains(txt, "double_sum") && Str.contains(txt, "return a + b;"), "slice includes double_sum and add")
+            },
+            Result.Err(e) => Test.fail!("slice failed: ${e}"),
+        }
+        // Syntax gate MUST reject broken C code with zero disk writes
+        match Mcp.client_call_tool!(client, "apply", "{\"action\":\"replace\",\"target\":\"math.c::add\",\"code\":\"int add(int a { return ;\"}") {
+            Result.Ok(res) => {
+                Test.assert_true!(Mcp.result_is_error(res), "broken C syntax rejected as tool error")
+            },
+            Result.Err(e) => Test.fail!("apply bad rpc err: ${e}"),
+        }
+        // Valid structural replace updates math.c, and semantic diff sees BodyChanged on add
+        match Mcp.client_call_tool!(client, "apply", "{\"action\":\"replace\",\"target\":\"math.c::add\",\"code\":\"int add(int a, int b) {\\n    return a + b + 1;\\n}\"}") {
+            Result.Ok(res) => {
+                Test.assert_true!(!Mcp.result_is_error(res), "valid apply ok")
+                Test.assert_eq_i64!(Json.path_i64_or(res, "structuredContent.files_written", 0), 1, "wrote 1 file")
+            },
+            Result.Err(e) => Test.fail!("apply ok failed: ${e}"),
+        }
+        match Mcp.client_call_tool!(client, "diff", "{\"ref\":\"HEAD\"}") {
+            Result.Ok(res) => {
+                Test.assert_true!(!Mcp.result_is_error(res), "diff ok")
+                Test.assert_true!(Str.contains(Mcp.result_text(res), "\"name\":\"add\""), "diff reports add changed")
+            },
+            Result.Err(e) => Test.fail!("diff failed: ${e}"),
+        }
+        // 5. Python-dialect Code Mode (`eval_query`) over the live AST graph inside --pure-only VM!
+        let py_code = "def query(ctx: dew_sdk.CheckCtx) -> str:\n    var names: [str] = []\n    for f in ctx.graph.functions:\n        if len(f.callees) > 0:\n            names = push(names, f.name)\n    return Str.join(names, \",\")\n"
+        let py_args = Json.object([Json.entry("code", Json.encode_str(py_code)), Json.entry("dialect", Json.encode_str("python")), Json.entry("include_graph", Json.encode_bool(true))])
+        match Mcp.client_call_tool!(client, "eval_query", py_args) {
+            Result.Ok(res) => {
+                Test.assert_true!(!Mcp.result_is_error(res), "python eval_query ok: ${Mcp.result_text(res)}")
+                Test.assert_true!(Str.contains(Mcp.result_text(res), "double_sum"), "python eval_query found caller double_sum")
+            },
+            Result.Err(e) => Test.fail!("python eval_query rpc err: ${e}"),
+        }
+    }
+    // 6. Purity firewall MUST reject impure Os.exec! inside eval_query!
+    let evil_args = Json.object([Json.entry("code", Json.encode_str("import std.Os\npub fn query(ctx: dew_sdk.CheckCtx) -> str {\n    let _ = Os.exec!(\"id\", [])\n    return \"pwned\"\n}")), Json.entry("dialect", Json.encode_str("taza")), Json.entry("include_graph", Json.encode_bool(false))])
+    match Mcp.client_call_tool!(client, "eval_query", evil_args) {
+        Result.Ok(res) => {
+            Test.assert_true!(Mcp.result_is_error(res), "impure eval_query rejected at compile time")
+        },
+        Result.Err(e) => Test.fail!("evil eval_query rpc err: ${e}"),
+    }
+}
+
+fn test_dew_mcp_taza_graph_and_large_slice!() -> void {
+    let dew_bin = "./dew"
+    if !Fs.is_file!(dew_bin) || !Fs.is_file!(".taza/taza.db") {
+        return
+    }
+    let cwd = Os.cwd!()
+    let client = match Mcp.connect_stdio!(dew_bin, ["mcp", "--root", cwd]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("connect_stdio dew mcp on self failed: ${e}")
+            return
+        },
+    }
+    defer Mcp.client_close!(client)
+    match Mcp.client_initialize!(client, "test-agent", "1.0") {
+        Result.Ok(_) => {},
+        Result.Err(e) => {
+            Test.fail!("init failed: ${e}")
+            return
+        },
+    }
+    // 1. eval_query in Python dialect MUST populate ctx.graph.functions from .taza/taza.db
+    let py_code = "def query(ctx: dew_sdk.CheckCtx) -> str:\n    return Conv.i64_to_str(len(ctx.graph.functions))\n"
+    let py_args = Json.object([Json.entry("code", Json.encode_str(py_code)), Json.entry("dialect", Json.encode_str("python")), Json.entry("include_graph", Json.encode_bool(true))])
+    match Mcp.client_call_tool!(client, "eval_query", py_args) {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "taza graph eval_query ok: ${Mcp.result_text(res)}")
+            let n = match Conv.parse_i64(Str.trim(Mcp.result_text(res))) {
+                Result.Ok(v) => v,
+                Result.Err(_) => 0,
+            }
+            Test.assert_true!(n > 100, "taza graph loaded >100 functions (got ${n})")
+        },
+        Result.Err(e) => Test.fail!("taza graph eval_query rpc err: ${e}"),
+    }
+    // 2. Large multi-hop slice MUST stay valid single-line JSON with structuredContent and depth:0 respected
+    match Mcp.client_call_tool!(client, "slice", "{\"symbol\":\"build_server!\",\"depth\":0}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "slice depth 0 ok")
+            Test.assert_eq_i64!(Json.path_i64_or(res, "structuredContent.depth", -1), 0, "depth 0 preserved")
+            Test.assert_eq_i64!(Json.path_i64_or(res, "structuredContent.chunk_count", 0), 1, "depth 0 returns 1 chunk")
+        },
+        Result.Err(e) => Test.fail!("slice depth 0 failed: ${e}"),
+    }
+    match Mcp.client_call_tool!(client, "slice", "{\"symbol\":\"run_mcp_cli!\",\"depth\":2}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "large slice valid json ok")
+            Test.assert_true!(Json.path_i64_or(res, "structuredContent.chunk_count", 0) >= 2, "large slice has >=2 chunks")
+        },
+        Result.Err(e) => Test.fail!("large slice failed: ${e}"),
+    }
+}
