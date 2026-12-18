@@ -47,7 +47,7 @@ import taza_db
 import trust_store
 import ts_client
 
-const DEW_VERSION = "0.0.28"
+const DEW_VERSION = "0.0.29"
 
 fn _normalize_dir!(raw: str) -> str {
     let abs = if raw == "." || raw == "./" || raw == "" {
