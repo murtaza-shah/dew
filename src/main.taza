@@ -2,6 +2,7 @@ import apply
 import ast_db
 import async_jobs
 import clipboard
+import concept
 import core.apply_parse
 import core.ast_diff
 import core.ast_textobj
@@ -2782,7 +2783,13 @@ fn run!() -> Result<i64, str> {
     if len(raw_args) >= 2 && raw_args[1] == "example" && !Fs.is_file!("example") {
         return _run_dew_example_cli!(raw_args)
     }
-    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: mcp, check, run, trust, hash, ts, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, --taza-init)")
+    if len(raw_args) >= 2 && raw_args[1] == "brief" && !Fs.is_file!("brief") {
+        return concept.run_brief_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "surprise" && !Fs.is_file!("surprise") {
+        return concept.run_surprise_cli!(raw_args)
+    }
+    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Taza (subcommands: mcp, check, run, trust, hash, ts, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, brief, surprise, --taza-init)")
         |> Cli.version(DEW_VERSION)
         |> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
         |> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")

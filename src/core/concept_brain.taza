@@ -1,0 +1,1171 @@
+import std.Buf
+import std.Map
+import std.Math
+import std.Simd
+import std.Str
+
+// 100% Pure F32x4 SIMD Concept Brain for Agent Turn-1 Briefing (`dew_brief`) and Concept Diff Review (`dew_review_surprise`).
+// Strictly pure: zero file I/O, zero SQL, zero spawn (satisfies taza.toml `core-is-pure`).
+
+pub const DIM: i64 = 256
+pub const RANK: i64 = 8
+pub const MAX_FILES: i64 = 512
+
+pub struct FileHit {
+    line: i64,
+    symbol: str,
+    snippet: str,
+    score: f64,
+}
+
+pub struct BriefEntry {
+    path: str,
+    score: f64,
+    confidence_pct: i64,
+    reason: str,
+}
+
+pub struct CompanionHint {
+    path: str,
+    coupled_with: str,
+    strength_pct: i64,
+    reason: str,
+}
+
+pub struct SurpriseItem {
+    path: str,
+    surprise_pct: i64,
+    bucket: str,       // "SURPRISING" | "NOTABLE" | "EXPECTED"
+    goal_fit_pct: i64,
+    cluster_fit_pct: i64,
+    reason: str,
+}
+
+pub struct ConceptBrain {
+    n_files: i64,
+    step: f64,
+    file_to_id: Map<str, i64>,
+    id_to_file: [str],
+    id_to_stem: [str],
+    id_to_dir: [str],
+    id_to_head: [str],
+    // Packed F32Buf tensors (4-wide F32x4 SIMD)
+    path_emb: F32Buf,   // MAX_FILES * DIM
+    code_emb: F32Buf,   // MAX_FILES * DIM
+    file_res: F32Buf,   // MAX_FILES * DIM
+    raw_tf: F32Buf,     // MAX_FILES * DIM
+    doc_df: F32Buf,     // DIM
+    idf_w: F32Buf,      // DIM
+    adap_u: F32Buf,     // RANK * DIM
+    adap_v: F32Buf,     // RANK * DIM
+    hidden: F32Buf,     // RANK
+    coedit: F32Buf,     // MAX_FILES * MAX_FILES
+    ast_g: F32Buf,      // MAX_FILES * MAX_FILES
+    struct_g: F32Buf,   // MAX_FILES * MAX_FILES
+    freq: F32Buf,       // MAX_FILES
+    last_seen: F32Buf,  // MAX_FILES
+    goal_vec: F32Buf,   // DIM
+    query_vec: F32Buf,  // DIM
+    pred_vec: F32Buf,   // DIM
+    grad_out: F32Buf,   // DIM
+    scores: F32Buf,     // MAX_FILES
+}
+
+// ---------- 4-Wide F32x4 SIMD Kernels ----------
+
+@no_alloc
+@unchecked
+@fast_math
+fn _simd_dot(a: F32Buf, a_off: i64, b: F32Buf, b_off: i64) -> f64 {
+    var acc0 = Simd.zero()
+    var acc1 = Simd.zero()
+    var i = 0
+    while i < DIM {
+        acc0 = Simd.fma(Simd.load4(a, a_off + i), Simd.load4(b, b_off + i), acc0)
+        acc1 = Simd.fma(Simd.load4(a, a_off + i + 4), Simd.load4(b, b_off + i + 4), acc1)
+        i += 8
+    }
+    return Simd.hsum(Simd.add(acc0, acc1))
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _simd_norm_inplace(buf: F32Buf, off: i64) {
+    let n2 = _simd_dot(buf, off, buf, off)
+    if n2 <= 0.0000000001 {
+        return
+    }
+    let inv = Simd.splat(1.0 / Math.sqrt(n2))
+    var i = 0
+    while i < DIM {
+        Simd.store4(buf, off + i, Simd.mul(Simd.load4(buf, off + i), inv))
+        i += 4
+    }
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _simd_zero_slice(buf: F32Buf, off: i64) {
+    let z = Simd.zero()
+    var i = 0
+    while i < DIM {
+        Simd.store4(buf, off + i, z)
+        i += 4
+    }
+}
+
+pub fn brain_new() -> ConceptBrain {
+    let adap_v = Buf.f32_new(RANK * DIM)
+    for r in RANK {
+        for d in DIM {
+            let h = Math.bit_xor((r * 7919 + d * 104729), 31337)
+            adap_v[r * DIM + d] = if Math.bit_and(h, 1) == 0 { 0.02 } else { -0.02 }
+        }
+    }
+    return ConceptBrain {
+        n_files: 0,
+        step: 1.0,
+        file_to_id: Map.new(),
+        id_to_file: [],
+        id_to_stem: [],
+        id_to_dir: [],
+        id_to_head: [],
+        path_emb: Buf.f32_new(MAX_FILES * DIM),
+        code_emb: Buf.f32_new(MAX_FILES * DIM),
+        file_res: Buf.f32_new(MAX_FILES * DIM),
+        raw_tf: Buf.f32_new(MAX_FILES * DIM),
+        doc_df: Buf.f32_new(DIM),
+        idf_w: Buf.f32_new(DIM),
+        adap_u: Buf.f32_new(RANK * DIM),
+        adap_v: adap_v,
+        hidden: Buf.f32_new(RANK),
+        coedit: Buf.f32_new(MAX_FILES * MAX_FILES),
+        ast_g: Buf.f32_new(MAX_FILES * MAX_FILES),
+        struct_g: Buf.f32_new(MAX_FILES * MAX_FILES),
+        freq: Buf.f32_new(MAX_FILES),
+        last_seen: Buf.f32_new(MAX_FILES),
+        goal_vec: Buf.f32_new(DIM),
+        query_vec: Buf.f32_new(DIM),
+        pred_vec: Buf.f32_new(DIM),
+        grad_out: Buf.f32_new(DIM),
+        scores: Buf.f32_new(MAX_FILES),
+    }
+}
+
+// ---------- Polyglot Tokenization & Feature Hashing ----------
+
+fn _is_stopword(t: str) -> bool {
+    if len(t) <= 2 { return true }
+    if t == "the" || t == "and" || t == "for" || t == "with" || t == "from" || t == "into" { return true }
+    if t == "let" || t == "var" || t == "const" || t == "pub" || t == "return" || t == "else" { return true }
+    if t == "true" || t == "false" || t == "nil" || t == "null" || t == "void" || t == "str" { return true }
+    if t == "i64" || t == "f64" || t == "bool" || t == "int" || t == "func" || t == "import" { return true }
+    if t == "struct" || t == "enum" || t == "match" || t == "case" || t == "while" || t == "break" { return true }
+    if t == "add" || t == "fix" || t == "src" || t == "lib" || t == "taza" || t == "odin" { return true }
+    return false
+}
+
+fn _fnv1a(s: str, seed: i64) -> i64 {
+    var h = Math.bit_xor(2166136261, seed)
+    let n = len(s)
+    for i in n {
+        h = Math.bit_xor(h, Str.byte_at(s, i))
+        h = Math.bit_and(h * 16777619, 2147483647)
+    }
+    return h
+}
+
+fn _add_tok(buf: F32Buf, off: i64, tok: str, w: f64, with_ngrams: bool) {
+    if _is_stopword(tok) { return }
+    let h1 = _fnv1a(tok, 17)
+    let i1 = Math.bit_and(h1, DIM - 1)
+    let s1 = if Math.bit_and(Math.ushr(h1, 8), 1) == 0 { 1.0 } else { -1.0 }
+    buf[off + i1] = buf[off + i1] + w * s1
+
+    let h2 = _fnv1a(tok, 9137)
+    let i2 = Math.bit_and(h2, DIM - 1)
+    let s2 = if Math.bit_and(Math.ushr(h2, 9), 1) == 0 { 1.0 } else { -1.0 }
+    buf[off + i2] = buf[off + i2] + (w * 0.65) * s2
+
+    if with_ngrams && len(tok) >= 4 && len(tok) <= 20 {
+        var i = 0
+        while i + 4 <= len(tok) {
+            let g = Str.substr(tok, i, 4)
+            let hg = _fnv1a(g, 4241)
+            let ig = Math.bit_and(hg, DIM - 1)
+            let sg = if Math.bit_and(Math.ushr(hg, 10), 1) == 0 { 1.0 } else { -1.0 }
+            buf[off + ig] = buf[off + ig] + (w * 0.30) * sg
+            i += 2
+        }
+    }
+}
+
+fn _is_alnum(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+}
+
+fn _embed_tokens(buf: F32Buf, off: i64, text: str, w: f64, max_chars: i64, with_ngrams: bool) {
+    let n = Math.min_i64(len(text), max_chars)
+    var start = -1
+    var i = 0
+    while i <= n {
+        let b = if i < n { Str.byte_at(text, i) } else { 0 }
+        let is_upper = b >= 65 && b <= 90
+        let prev_lower = i > 0 && start >= 0 && Str.byte_at(text, i - 1) >= 97 && Str.byte_at(text, i - 1) <= 122
+        if _is_alnum(b) {
+            if start >= 0 && is_upper && prev_lower {
+                _add_tok(buf, off, Str.lower(Str.substr(text, start, i - start)), w, with_ngrams)
+                start = i
+            } else if start < 0 {
+                start = i
+            }
+        } else {
+            if start >= 0 {
+                let tlen = i - start
+                if tlen >= 2 && tlen <= 32 {
+                    _add_tok(buf, off, Str.lower(Str.substr(text, start, tlen)), w, with_ngrams)
+                }
+                start = -1
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn file_stem(p: str) -> str {
+    let parts = Str.split(p, "/")
+    let base = parts[len(parts) - 1]
+    let dot = Str.find(base, ".")
+    return Str.lower(if dot > 0 { Str.substr(base, 0, dot) } else { base })
+}
+
+pub fn file_dir(p: str) -> str {
+    let parts = Str.split(p, "/")
+    if len(parts) <= 1 { return "" }
+    var out = parts[0]
+    var i = 1
+    while i < len(parts) - 1 {
+        out = "${out}/${parts[i]}"
+        i += 1
+    }
+    return out
+}
+
+pub fn register_file(b: ConceptBrain, rel_path: str, content: str) -> (ConceptBrain, i64) {
+    match Map.get(b.file_to_id, rel_path) {
+        Option.Some(id) => return (b, id),
+        Option.None => {},
+    }
+    if b.n_files >= MAX_FILES {
+        return (b, -1)
+    }
+    let fid = b.n_files
+    let off = fid * DIM
+    _simd_zero_slice(b.path_emb, off)
+    _simd_zero_slice(b.raw_tf, off)
+
+    let stem = file_stem(rel_path)
+    let dir = file_dir(rel_path)
+    _embed_tokens(b.path_emb, off, rel_path, 1.8, 512, true)
+    _embed_tokens(b.path_emb, off, stem, 2.5, 128, true)
+    _simd_norm_inplace(b.path_emb, off)
+
+    let n = Math.min_i64(len(content), 4096)
+    let head = Str.lower(Str.substr(content, 0, n))
+    if n > 0 {
+        _embed_tokens(b.raw_tf, off, content, 1.0, 4096, false)
+    }
+    for d in DIM {
+        if Math.abs_f64(b.raw_tf[off + d]) > 0.001 {
+            b.doc_df[d] = b.doc_df[d] + 1.0
+        }
+    }
+
+    for other in fid {
+        var link = 0.0
+        if len(dir) > 0 && dir == b.id_to_dir[other] { link += 0.35 }
+        let o_stem = b.id_to_stem[other]
+        if len(stem) >= 4 && len(o_stem) >= 4 {
+            if Str.contains(stem, o_stem) || Str.contains(o_stem, stem) { link += 0.65 }
+        }
+        if len(o_stem) >= 4 && Str.contains(head, o_stem) { link += 0.55 }
+        if len(stem) >= 4 && Str.contains(b.id_to_head[other], stem) { link += 0.55 }
+        if link > 0.0 {
+            let cap = Math.min_f64(link, 1.4)
+            b.struct_g[fid * MAX_FILES + other] = cap
+            b.struct_g[other * MAX_FILES + fid] = cap
+        }
+    }
+
+    let nb = ConceptBrain {
+        ..b,
+        n_files: fid + 1,
+        file_to_id: Map.set(b.file_to_id, rel_path, fid),
+        id_to_file: push(b.id_to_file, rel_path),
+        id_to_stem: push(b.id_to_stem, stem),
+        id_to_dir: push(b.id_to_dir, dir),
+        id_to_head: push(b.id_to_head, head),
+    }
+    return (nb, fid)
+}
+
+@no_alloc
+@unchecked
+@fast_math
+pub fn refresh_idf(b: ConceptBrain) {
+    let nf = Math.i64_to_f64(b.n_files) + 1.0
+    for d in DIM {
+        b.idf_w[d] = Math.log(nf / (b.doc_df[d] + 1.0)) + 0.35
+    }
+    for fid in b.n_files {
+        let off = fid * DIM
+        var i = 0
+        while i < DIM {
+            Simd.store4(b.code_emb, off + i, Simd.mul(Simd.load4(b.raw_tf, off + i), Simd.load4(b.idf_w, i)))
+            i += 4
+        }
+        _simd_norm_inplace(b.code_emb, off)
+    }
+}
+
+pub fn add_ast_link(b: ConceptBrain, src_rel: str, dst_rel: str, weight: f64) {
+    match Map.get(b.file_to_id, src_rel) {
+        Option.Some(a) => match Map.get(b.file_to_id, dst_rel) {
+            Option.Some(c) => {
+                if a != c {
+                    let i1 = a * MAX_FILES + c
+                    let i2 = c * MAX_FILES + a
+                    if weight > b.ast_g[i1] { b.ast_g[i1] = weight }
+                    if weight * 0.85 > b.ast_g[i2] { b.ast_g[i2] = weight * 0.85 }
+                }
+            },
+            Option.None => {},
+        },
+        Option.None => {},
+    }
+}
+
+fn _contains_i64(arr: [i64], v: i64) -> bool {
+    for x in arr { if x == v { return true } }
+    return false
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _next_concept_forward(b: ConceptBrain) {
+    for r in RANK {
+        b.hidden[r] = _simd_dot(b.adap_v, r * DIM, b.query_vec, 0)
+    }
+    var i = 0
+    while i < DIM {
+        var acc = Simd.load4(b.query_vec, i)
+        for r in RANK {
+            acc = Simd.fma(Simd.load4(b.adap_u, r * DIM + i), Simd.splat(b.hidden[r]), acc)
+        }
+        Simd.store4(b.pred_vec, i, acc)
+        i += 4
+    }
+    _simd_norm_inplace(b.pred_vec, 0)
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _train_concept_pair(b: ConceptBrain, pos_id: i64, neg_id: i64, lr: f64) {
+    let poff = pos_id * DIM
+    let noff = neg_id * DIM
+    let v_lr = Simd.splat(lr * 0.6)
+    let v_nlr = Simd.splat(-lr * 0.6)
+    let v_dec = Simd.splat(0.992)
+    let v_055 = Simd.splat(0.55)
+    let v_045 = Simd.splat(0.45)
+
+    var i = 0
+    while i < DIM {
+        let ep = Simd.add(Simd.fma(Simd.load4(b.path_emb, poff + i), v_055, Simd.mul(Simd.load4(b.code_emb, poff + i), v_045)), Simd.load4(b.file_res, poff + i))
+        let en = Simd.add(Simd.fma(Simd.load4(b.path_emb, noff + i), v_055, Simd.mul(Simd.load4(b.code_emb, noff + i), v_045)), Simd.load4(b.file_res, noff + i))
+        Simd.store4(b.grad_out, i, Simd.sub(ep, en))
+        let pv = Simd.load4(b.pred_vec, i)
+        Simd.store4(b.file_res, poff + i, Simd.mul(Simd.fma(pv, v_lr, Simd.load4(b.file_res, poff + i)), v_dec))
+        Simd.store4(b.file_res, noff + i, Simd.mul(Simd.fma(pv, v_nlr, Simd.load4(b.file_res, noff + i)), v_dec))
+        i += 4
+    }
+
+    for r in RANK {
+        let roff = r * DIM
+        let ut_g = _simd_dot(b.adap_u, roff, b.grad_out, 0)
+        let vh = Simd.splat(lr * b.hidden[r])
+        let vu = Simd.splat(lr * ut_g)
+        var d = 0
+        while d < DIM {
+            Simd.store4(b.adap_u, roff + d, Simd.mul(Simd.fma(Simd.load4(b.grad_out, d), vh, Simd.load4(b.adap_u, roff + d)), v_dec))
+            Simd.store4(b.adap_v, roff + d, Simd.mul(Simd.fma(Simd.load4(b.query_vec, d), vu, Simd.load4(b.adap_v, roff + d)), v_dec))
+            d += 4
+        }
+    }
+}
+
+// Online post-training from chronological git commits (trains low-rank Next-Concept adapter + co-edit graph).
+pub fn observe_commit(b: ConceptBrain, msg: str, rel_files: [str]) -> ConceptBrain {
+    var c_ids: [i64] = []
+    for f in rel_files {
+        match Map.get(b.file_to_id, f) {
+            Option.Some(id) => {
+                if !_contains_i64(c_ids, id) { c_ids = push(c_ids, id) }
+            },
+            Option.None => {},
+        }
+    }
+    if len(c_ids) == 0 { return b }
+
+    _simd_zero_slice(b.goal_vec, 0)
+    _embed_tokens(b.goal_vec, 0, msg, 1.0, 512, true)
+    _simd_norm_inplace(b.goal_vec, 0)
+
+    // Train Goal -> Files low-rank adapter against hardest non-commit negative file!
+    if b.n_files >= 4 {
+        var i = 0
+        while i < DIM {
+            Simd.store4(b.query_vec, i, Simd.load4(b.goal_vec, i))
+            i += 4
+        }
+        _next_concept_forward(b)
+        var hard_neg = -1
+        var hard_s = -999999.0
+        for cid in b.n_files {
+            if !_contains_i64(c_ids, cid) {
+                let coff = cid * DIM
+                let sc = _simd_dot(b.pred_vec, 0, b.path_emb, coff) * 0.55 + _simd_dot(b.pred_vec, 0, b.code_emb, coff) * 0.45 + _simd_dot(b.pred_vec, 0, b.file_res, coff)
+                if sc > hard_s {
+                    hard_s = sc
+                    hard_neg = cid
+                }
+            }
+        }
+        if hard_neg >= 0 {
+            for pos_id in c_ids {
+                let poff = pos_id * DIM
+                let ps = _simd_dot(b.pred_vec, 0, b.path_emb, poff) * 0.55 + _simd_dot(b.pred_vec, 0, b.code_emb, poff) * 0.45 + _simd_dot(b.pred_vec, 0, b.file_res, poff)
+                if ps < hard_s + 0.35 {
+                    _train_concept_pair(b, pos_id, hard_neg, 0.04)
+                }
+            }
+        }
+    }
+
+    for a in c_ids {
+        b.freq[a] = b.freq[a] * 0.985 + 1.0
+        b.last_seen[a] = b.step
+        for c in c_ids {
+            if a != c {
+                let idx = a * MAX_FILES + c
+                b.coedit[idx] = b.coedit[idx] * 0.985 + 1.0
+            }
+        }
+    }
+    return ConceptBrain { ..b, step: b.step + 1.0 }
+}
+
+// ---------- #1: Turn-1 Agent Brief (`brief_rank`) ----------
+
+// Rank top `top_k` entry points for a Goal + compute high-confidence `watch_companions` (co-edit + AST partners).
+pub fn brief_rank(b: ConceptBrain, goal: str, top_k: i64) -> ([BriefEntry], [CompanionHint]) {
+    if b.n_files == 0 || Str.trim(goal) == "" {
+        return ([], [])
+    }
+
+    _simd_zero_slice(b.goal_vec, 0)
+    _embed_tokens(b.goal_vec, 0, goal, 1.0, 512, true)
+    _simd_norm_inplace(b.goal_vec, 0)
+
+    var i = 0
+    while i < DIM {
+        Simd.store4(b.query_vec, i, Simd.load4(b.goal_vec, i))
+        i += 4
+    }
+    _next_concept_forward(b)
+
+    var max_f = 1.0
+    for cid in b.n_files {
+        if b.freq[cid] > max_f { max_f = b.freq[cid] }
+    }
+    let goal_low = Str.lower(goal)
+    let wants_tests = Str.contains(goal_low, "test") || Str.contains(goal_low, "spec") || Str.contains(goal_low, "bench")
+    let wants_docs = Str.contains(goal_low, "doc") || Str.contains(goal_low, "readme") || Str.contains(goal_low, "guide")
+    let wants_examples = Str.contains(goal_low, "example") || Str.contains(goal_low, "demo") || Str.contains(goal_low, "ocean") || Str.contains(goal_low, "campfire") || Str.contains(goal_low, "flyover")
+
+    for cid in b.n_files {
+        let coff = cid * DIM
+        let s_path = Math.max_f64(_simd_dot(b.goal_vec, 0, b.path_emb, coff), 0.0)
+        let s_code = Math.max_f64(_simd_dot(b.goal_vec, 0, b.code_emb, coff), 0.0)
+        let s_pred = Math.max_f64(_simd_dot(b.pred_vec, 0, b.path_emb, coff) * 0.55 + _simd_dot(b.pred_vec, 0, b.code_emb, coff) * 0.45 + _simd_dot(b.pred_vec, 0, b.file_res, coff), 0.0)
+        let age = b.step - b.last_seen[cid]
+        let s_rec = if b.last_seen[cid] > 0.0 { 1.0 / (1.0 + age * 0.25) } else { 0.0 }
+        let s_freq = b.freq[cid] / max_f
+        let p_low = Str.lower(b.id_to_file[cid])
+        let is_test = Str.starts_with(p_low, "tests/") || Str.starts_with(p_low, "test/") || Str.contains(p_low, ".test.") || Str.contains(p_low, "_test.") || Str.contains(p_low, "test_")
+        let is_doc = Str.ends_with(p_low, ".md") || Str.starts_with(p_low, "docs/")
+        let is_example = Str.starts_with(p_low, "examples/") || Str.starts_with(p_low, "demos/")
+        let is_css = Str.ends_with(p_low, ".css")
+        let test_adj = if is_test && !wants_tests { -0.65 } else { 0.0 }
+        let doc_adj = if is_doc && !wants_docs { -0.60 } else { 0.0 }
+        let ex_adj = if is_example && !wants_examples { -0.70 } else { 0.0 }
+        let css_adj = if is_css && !Str.contains(goal_low, "css") && !Str.contains(goal_low, "style") { -0.45 } else { 0.0 }
+        b.scores[cid] = s_path * 1.9 + s_code * 1.35 + s_pred * 0.90 + s_rec * 0.20 + s_freq * 0.20 + test_adj + doc_adj + ex_adj + css_adj
+    }
+
+    // Pick top_k entry points
+    var entry_ids: [i64] = []
+    let k = Math.min_i64(top_k, b.n_files)
+    for _slot in k {
+        var best_id = -1
+        var best_s = -999999.0
+        for cid in b.n_files {
+            if b.scores[cid] > best_s && !_contains_i64(entry_ids, cid) {
+                best_s = b.scores[cid]
+                best_id = cid
+            }
+        }
+        if best_id >= 0 {
+            entry_ids = push(entry_ids, best_id)
+        }
+    }
+
+    var entries: [BriefEntry] = []
+    for cid in entry_ids {
+        let coff = cid * DIM
+        let s_path = Math.max_f64(_simd_dot(b.goal_vec, 0, b.path_emb, coff), 0.0)
+        let s_code = Math.max_f64(_simd_dot(b.goal_vec, 0, b.code_emb, coff), 0.0)
+        let s_res = _simd_dot(b.pred_vec, 0, b.file_res, coff)
+        let reason = if s_path >= s_code && s_path > 0.12 {
+            "path & concept match"
+        } else if s_res > 0.08 {
+            "learned repo history match"
+        } else if s_code > 0.10 {
+            "code symbols match goal"
+        } else {
+            "active hub file"
+        }
+        let conf = Math.f64_to_i64(Math.clamp(42.0 + b.scores[cid] * 28.0, 15.0, 99.0))
+        entries = push(entries, BriefEntry {
+            path: b.id_to_file[cid],
+            score: b.scores[cid],
+            confidence_pct: conf,
+            reason: reason,
+        })
+    }
+
+    // High-precision watch_companions ONLY: require strong AST + co-edit coupling (max 2, zero noisy distractions!)
+    var comp_scores = Buf.f32_new(MAX_FILES)
+    var comp_src: Map<i64, i64> = Map.new()
+    var comp_reason: Map<i64, str> = Map.new()
+
+    for eid in entry_ids {
+        let row = eid * MAX_FILES
+        let ef = b.freq[eid] + 1.5
+        for cid in b.n_files {
+            if _contains_i64(entry_ids, cid) { continue }
+            let p_low = Str.lower(b.id_to_file[cid])
+            if (Str.starts_with(p_low, "examples/") && !wants_examples) || Str.ends_with(p_low, ".css") || Str.ends_with(p_low, ".md") {
+                continue
+            }
+            let co = b.coedit[row + cid]
+            let p_co = if co > 0.0 { co / ef } else { 0.0 }
+            let ast = b.ast_g[row + cid]
+            // Strict gate: must be BOTH AST-linked & co-edited, OR very strong co-edit (>0.70)
+            let strong = (p_co >= 0.45 && ast >= 0.35) || (p_co >= 0.72 && co >= 2.0)
+            if strong {
+                let gsim = Math.max_f64(_simd_dot(b.goal_vec, 0, b.code_emb, cid * DIM), 0.0)
+                let link = p_co * 1.4 + ast * 0.9 + gsim * 0.8
+                let prev = comp_scores[cid]
+                comp_scores[cid] = prev + link
+                if link > prev {
+                    comp_src = Map.set(comp_src, cid, eid)
+                    let rsn = if ast >= 0.35 && p_co >= 0.45 {
+                        "AST + co-edited together"
+                    } else {
+                        "tightly co-edited together"
+                    }
+                    comp_reason = Map.set(comp_reason, cid, rsn)
+                }
+            }
+        }
+    }
+
+    var comp_ids: [i64] = []
+    for _slot in 2 {
+        var best_id = -1
+        var best_s = 0.85
+        for cid in b.n_files {
+            if comp_scores[cid] > best_s && !_contains_i64(comp_ids, cid) {
+                best_s = comp_scores[cid]
+                best_id = cid
+            }
+        }
+        if best_id >= 0 {
+            comp_ids = push(comp_ids, best_id)
+        }
+    }
+
+    var companions: [CompanionHint] = []
+    for cid in comp_ids {
+        let src_id = Map.get_or(comp_src, cid, entry_ids[0])
+        let pct = Math.f64_to_i64(Math.clamp(comp_scores[cid] * 42.0, 25.0, 98.0))
+        companions = push(companions, CompanionHint {
+            path: b.id_to_file[cid],
+            coupled_with: b.id_to_file[src_id],
+            strength_pct: pct,
+            reason: Map.get_or(comp_reason, cid, "coupled companion"),
+        })
+    }
+    return (entries, companions)
+}
+
+// ---------- #5: Concept Diff Review (`surprise_rank` & `find_forgotten`) ----------
+
+// Rank changed files in a diff by Concept Surprise (highest surprise FIRST so humans review off-goal/anomalous edits in 30s!).
+pub fn surprise_rank(b: ConceptBrain, goal: str, edited_rels: [str]) -> [SurpriseItem] {
+    if len(edited_rels) == 0 {
+        return []
+    }
+    let has_goal = Str.trim(goal) != ""
+    if has_goal {
+        _simd_zero_slice(b.goal_vec, 0)
+        _embed_tokens(b.goal_vec, 0, goal, 1.0, 512, true)
+        _simd_norm_inplace(b.goal_vec, 0)
+        var i = 0
+        while i < DIM {
+            Simd.store4(b.query_vec, i, Simd.load4(b.goal_vec, i))
+            i += 4
+        }
+        _next_concept_forward(b)
+    }
+
+    var edited_ids: [i64] = []
+    for rel in edited_rels {
+        match Map.get(b.file_to_id, rel) {
+            Option.Some(id) => { edited_ids = push(edited_ids, id) },
+            Option.None => { edited_ids = push(edited_ids, -1) },
+        }
+    }
+
+    var items: [SurpriseItem] = []
+    for idx in len(edited_rels) {
+        let rel = edited_rels[idx]
+        let fid = edited_ids[idx]
+
+        // Unseen / brand-new file: score goal fit directly via path/stem!
+        if fid < 0 {
+            var gfit = 0.5
+            if has_goal {
+                let tmp = Buf.f32_new(DIM)
+                _embed_tokens(tmp, 0, rel, 2.0, 256, true)
+                _simd_norm_inplace(tmp, 0)
+                gfit = Math.clamp(_simd_dot(b.goal_vec, 0, tmp, 0) * 2.2, 0.0, 1.0)
+            }
+            let surp = Math.f64_to_i64(Math.clamp((1.0 - gfit) * 75.0 + 18.0, 5.0, 99.0))
+            let bkt = if surp >= 65 { "SURPRISING" } else if surp >= 40 { "NOTABLE" } else { "EXPECTED" }
+            items = push(items, SurpriseItem {
+                path: rel,
+                surprise_pct: surp,
+                bucket: bkt,
+                goal_fit_pct: Math.f64_to_i64(gfit * 100.0),
+                cluster_fit_pct: 50,
+                reason: if surp >= 65 { "brand-new file with weak goal match" } else { "brand-new file matching goal" },
+            })
+            continue
+        }
+
+        // 1. Goal fit (0..1): how strongly does this file match the stated goal + learned concept?
+        let foff = fid * DIM
+        var gfit = 0.55
+        if has_goal {
+            let gp = Math.max_f64(_simd_dot(b.goal_vec, 0, b.path_emb, foff), 0.0)
+            let gc = Math.max_f64(_simd_dot(b.goal_vec, 0, b.code_emb, foff), 0.0)
+            let gr = Math.max_f64(_simd_dot(b.pred_vec, 0, b.file_res, foff), 0.0)
+            gfit = Math.clamp(gp * 1.9 + gc * 1.3 + gr * 1.2, 0.0, 1.0)
+        }
+
+        // 2. Cluster cohesion (0..1): how strongly does this file connect to OTHER files in the diff via AST, co-edit, or concept similarity?
+        var cfit = 0.60
+        var peer_count = 0
+        var max_ast = 0.0
+        var max_co = 0.0
+        var max_sem = 0.0
+        for j in len(edited_ids) {
+            let oid = edited_ids[j]
+            if j != idx && oid >= 0 && oid != fid {
+                peer_count += 1
+                let a = b.ast_g[fid * MAX_FILES + oid]
+                if a > max_ast { max_ast = a }
+                let co = b.coedit[fid * MAX_FILES + oid]
+                let p_co = if co > 0.0 { co / (b.freq[oid] + 1.0) } else { 0.0 }
+                if p_co > max_co { max_co = p_co }
+                let st = b.struct_g[fid * MAX_FILES + oid]
+                let sem = Math.max_f64(_simd_dot(b.path_emb, foff, b.path_emb, oid * DIM) * 0.5 + _simd_dot(b.code_emb, foff, b.code_emb, oid * DIM) * 0.5, 0.0) + st * 0.35
+                if sem > max_sem { max_sem = sem }
+            }
+        }
+        if peer_count > 0 {
+            cfit = Math.clamp(max_ast * 0.65 + max_co * 0.85 + max_sem * 0.55, 0.0, 1.0)
+        }
+
+        // 3. Surprise = lack of goal fit AND lack of cluster cohesion (tightly coupled companions are EXPECTED even if unnamed in goal!)
+        let expected = if has_goal {
+            Math.max_f64(gfit * 0.62 + cfit * 0.38, cfit * 0.82)
+        } else {
+            cfit
+        }
+        let surp_f = Math.clamp((1.0 - expected) * 100.0, 1.0, 99.0)
+        let surp = Math.f64_to_i64(surp_f)
+        let gpct = Math.f64_to_i64(gfit * 100.0)
+        let cpct = Math.f64_to_i64(cfit * 100.0)
+        let bkt = if surp >= 65 {
+            "SURPRISING"
+        } else if surp >= 42 {
+            "NOTABLE"
+        } else {
+            "EXPECTED"
+        }
+
+        let rsn = if surp >= 65 {
+            if has_goal && gpct < 25 && cpct < 25 {
+                "off-goal (${gpct}%) & isolated from rest of diff (0 AST/co-edit links)"
+            } else if has_goal && gpct < 25 {
+                "weak match to goal (${gpct}%) — check for scope creep"
+            } else {
+                "disconnected from other changed files (cluster fit ${cpct}%)"
+            }
+        } else if surp >= 42 {
+            "partial fit (goal ${gpct}%, cluster ${cpct}%)"
+        } else {
+            if max_ast > 0.25 && max_co > 0.20 {
+                "matches goal & AST/co-edit cluster"
+            } else if has_goal && gpct >= 55 {
+                "strong match to goal (${gpct}%)"
+            } else {
+                "expected companion in this diff cluster"
+            }
+        }
+
+        items = push(items, SurpriseItem {
+            path: rel,
+            surprise_pct: surp,
+            bucket: bkt,
+            goal_fit_pct: gpct,
+            cluster_fit_pct: cpct,
+            reason: rsn,
+        })
+    }
+
+    // Sort descending by surprise_pct (most surprising at the very top!)
+    var sorted: [SurpriseItem] = []
+    var used: [i64] = []
+    for _slot in len(items) {
+        var best_i = -1
+        var best_s = -1
+        for i in len(items) {
+            if !_contains_i64(used, i) && items[i].surprise_pct > best_s {
+                best_s = items[i].surprise_pct
+                best_i = i
+            }
+        }
+        if best_i >= 0 {
+            used = push(used, best_i)
+            sorted = push(sorted, items[best_i])
+        }
+    }
+    return sorted
+}
+
+// Flag high-confidence companion files strongly coupled to `edited_rels` that were NOT touched in the diff!
+pub fn find_forgotten(b: ConceptBrain, goal: str, edited_rels: [str], top_k: i64) -> [CompanionHint] {
+    var edited_ids: [i64] = []
+    for rel in edited_rels {
+        match Map.get(b.file_to_id, rel) {
+            Option.Some(id) => {
+                if !_contains_i64(edited_ids, id) { edited_ids = push(edited_ids, id) }
+            },
+            Option.None => {},
+        }
+    }
+    if len(edited_ids) == 0 || b.n_files < 2 {
+        return []
+    }
+
+    let has_goal = Str.trim(goal) != ""
+    if has_goal {
+        _simd_zero_slice(b.goal_vec, 0)
+        _embed_tokens(b.goal_vec, 0, goal, 1.0, 512, true)
+        _simd_norm_inplace(b.goal_vec, 0)
+    }
+
+    var scores = Buf.f32_new(MAX_FILES)
+    var best_src: Map<i64, i64> = Map.new()
+    var best_rsn: Map<i64, str> = Map.new()
+
+    for cid in b.n_files {
+        if _contains_i64(edited_ids, cid) { continue }
+        var total = 0.0
+        var top_edge = 0.0
+        var top_from = edited_ids[0]
+        var top_r = "coupled companion"
+        for eid in edited_ids {
+            let row = eid * MAX_FILES
+            let co = b.coedit[row + cid]
+            let p_co = if co > 0.0 { co / (b.freq[eid] + 1.2) } else { 0.0 }
+            let ast = b.ast_g[row + cid]
+            let edge = p_co * 1.8 + ast * 0.85
+            if edge > 0.25 {
+                total += edge
+                if edge > top_edge {
+                    top_edge = edge
+                    top_from = eid
+                    top_r = if p_co >= 0.40 && ast > 0.25 {
+                        "AST-linked & co-edited with ${b.id_to_file[eid]}"
+                    } else if p_co >= 0.40 {
+                        "usually co-edited with ${b.id_to_file[eid]}"
+                    } else {
+                        "AST call/type link to ${b.id_to_file[eid]}"
+                    }
+                }
+            }
+        }
+        if total > 0.45 {
+            if has_goal {
+                let gsim = Math.max_f64(_simd_dot(b.goal_vec, 0, b.path_emb, cid * DIM), 0.0)
+                total += gsim * 0.65
+            }
+            scores[cid] = total
+            best_src = Map.set(best_src, cid, top_from)
+            best_rsn = Map.set(best_rsn, cid, top_r)
+        }
+    }
+
+    var picked: [i64] = []
+    for _slot in top_k {
+        var best_id = -1
+        var best_s = 0.55
+        for cid in b.n_files {
+            if scores[cid] > best_s && !_contains_i64(picked, cid) {
+                best_s = scores[cid]
+                best_id = cid
+            }
+        }
+        if best_id >= 0 {
+            picked = push(picked, best_id)
+        }
+    }
+
+    var out: [CompanionHint] = []
+    for cid in picked {
+        let src_id = Map.get_or(best_src, cid, edited_ids[0])
+        let pct = Math.f64_to_i64(Math.clamp(scores[cid] * 38.0, 35.0, 97.0))
+        out = push(out, CompanionHint {
+            path: b.id_to_file[cid],
+            coupled_with: b.id_to_file[src_id],
+            strength_pct: pct,
+            reason: Map.get_or(best_rsn, cid, "coupled companion"),
+        })
+    }
+    return out
+}
+
+// ---------- Polyglot Symbol-Line Anchor (Never Line 1 in Huge Files!) ----------
+
+fn _extract_decl_name(line: str) -> str {
+    let t = Str.trim(line)
+    if t == "" || Str.starts_with(t, "//") || Str.starts_with(t, "#") || Str.starts_with(t, "*") {
+        return ""
+    }
+    var rest = ""
+    if Str.starts_with(t, "pub fn ") {
+        rest = Str.substr(t, 7, len(t) - 7)
+    } else if Str.starts_with(t, "fn ") {
+        rest = Str.substr(t, 3, len(t) - 3)
+    } else if Str.starts_with(t, "pub strict machine ") {
+        rest = Str.substr(t, 19, len(t) - 19)
+    } else if Str.starts_with(t, "pub struct ") {
+        rest = Str.substr(t, 11, len(t) - 11)
+    } else if Str.starts_with(t, "pub enum ") {
+        rest = Str.substr(t, 9, len(t) - 9)
+    } else if Str.starts_with(t, "struct ") {
+        rest = Str.substr(t, 7, len(t) - 7)
+    } else if Str.starts_with(t, "enum ") {
+        rest = Str.substr(t, 5, len(t) - 5)
+    } else if Str.starts_with(t, "async def ") {
+        rest = Str.substr(t, 10, len(t) - 10)
+    } else if Str.starts_with(t, "def ") {
+        rest = Str.substr(t, 4, len(t) - 4)
+    } else if Str.starts_with(t, "class ") {
+        rest = Str.substr(t, 6, len(t) - 6)
+    } else if Str.starts_with(t, "export async function ") {
+        rest = Str.substr(t, 22, len(t) - 22)
+    } else if Str.starts_with(t, "export function ") {
+        rest = Str.substr(t, 16, len(t) - 16)
+    } else if Str.starts_with(t, "async function ") {
+        rest = Str.substr(t, 15, len(t) - 15)
+    } else if Str.starts_with(t, "function ") {
+        rest = Str.substr(t, 9, len(t) - 9)
+    } else if Str.starts_with(t, "export type ") {
+        rest = Str.substr(t, 12, len(t) - 12)
+    } else if Str.starts_with(t, "export interface ") {
+        rest = Str.substr(t, 17, len(t) - 17)
+    } else if Str.starts_with(t, "func ") {
+        rest = Str.substr(t, 5, len(t) - 5)
+    } else {
+        let col2 = Str.find(t, " :: ")
+        if col2 >= 3 && col2 <= 48 && !Str.contains(Str.substr(t, 0, col2), " ") {
+            return Str.substr(t, 0, col2)
+        }
+        return ""
+    }
+    var end = 0
+    while end < len(rest) {
+        let ch = Str.byte_at(rest, end)
+        if _is_alnum(ch) || ch == 95 || ch == 33 {
+            end += 1
+        } else {
+            break
+        }
+    }
+    return if end >= 2 { Str.substr(rest, 0, end) } else { "" }
+}
+
+fn _query_tokens(text: str) -> [str] {
+    var out: [str] = []
+    var seen: Map<str, bool> = Map.new()
+    let n = Math.min_i64(len(text), 1500)
+    var start = -1
+    var i = 0
+    while i <= n {
+        let b = if i < n { Str.byte_at(text, i) } else { 0 }
+        let is_upper = b >= 65 && b <= 90
+        let prev_lower = i > 0 && start >= 0 && Str.byte_at(text, i - 1) >= 97 && Str.byte_at(text, i - 1) <= 122
+        if _is_alnum(b) {
+            if start >= 0 && is_upper && prev_lower {
+                let sub = Str.lower(Str.substr(text, start, i - start))
+                if !_is_stopword(sub) && !Map.has(seen, sub) {
+                    seen = Map.set(seen, sub, true)
+                    out = push(out, sub)
+                }
+                start = i
+            } else if start < 0 {
+                start = i
+            }
+        } else {
+            if start >= 0 {
+                let tlen = i - start
+                if tlen >= 3 && tlen <= 32 {
+                    let sub = Str.lower(Str.substr(text, start, tlen))
+                    if !_is_stopword(sub) && !Map.has(seen, sub) {
+                        seen = Map.set(seen, sub, true)
+                        out = push(out, sub)
+                    }
+                }
+                start = -1
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+// Lightweight English/code stemmer so "retryable" matches "retry", "stopped" matches "stop", "identifiers" matches "ident"!
+fn _stem_token(t: str) -> str {
+    let n = len(t)
+    if n >= 7 && Str.ends_with(t, "able") { return Str.substr(t, 0, n - 4) }
+    if n >= 7 && Str.ends_with(t, "ing") { return Str.substr(t, 0, n - 3) }
+    if n >= 6 && Str.ends_with(t, "ped") { return Str.substr(t, 0, n - 3) }
+    if n >= 6 && Str.ends_with(t, "ed") { return Str.substr(t, 0, n - 2) }
+    if n >= 6 && Str.ends_with(t, "ers") { return Str.substr(t, 0, n - 3) }
+    if n >= 5 && Str.ends_with(t, "ies") { return Str.substr(t, 0, n - 3) + "y" }
+    if n >= 5 && Str.ends_with(t, "s") && !Str.ends_with(t, "ss") { return Str.substr(t, 0, n - 1) }
+    return t
+}
+
+// Return top `max_hits` exact non-overlapping (line, enclosing_symbol, trimmed_line) locations inside `content`!
+// Gives agents exact line numbers & symbols inside huge 1,000+ line files so they skip grep/read loops.
+pub fn find_top_hits(content: str, goal: str, hint: str, max_hits: i64) -> [FileHit] {
+    let lines = Str.lines(content)
+    let n = len(lines)
+    if n == 0 || max_hits <= 0 {
+        return []
+    }
+    let raw_goal = _query_tokens(goal)
+    let raw_hint = _query_tokens(hint)
+    var q_stems: [str] = []
+    var seen_q: Map<str, bool> = Map.new()
+    for t in raw_goal {
+        if !Map.has(seen_q, t) {
+            seen_q = Map.set(seen_q, t, true)
+            q_stems = push(q_stems, t)
+        }
+        let st = _stem_token(t)
+        if len(st) >= 4 && !Map.has(seen_q, st) {
+            seen_q = Map.set(seen_q, st, true)
+            q_stems = push(q_stems, st)
+        }
+        // Common coding prefix (e.g. "identifiers" -> "ident")
+        if len(t) >= 8 {
+            let p5 = Str.substr(t, 0, 5)
+            if !Map.has(seen_q, p5) {
+                seen_q = Map.set(seen_q, p5, true)
+                q_stems = push(q_stems, p5)
+            }
+        }
+    }
+    for t in raw_hint {
+        if !Map.has(seen_q, t) {
+            seen_q = Map.set(seen_q, t, true)
+            q_stems = push(q_stems, t)
+        }
+    }
+    if len(q_stems) == 0 {
+        return []
+    }
+
+    // Score every line (ignoring pure imports/comments unless nothing else matches)
+    var cand_lines: [i64] = []
+    var cand_syms: [str] = []
+    var cand_scores: [f64] = []
+    var cur_sym = ""
+
+    for i in n {
+        let raw_ln = lines[i]
+        let tln = Str.trim(raw_ln)
+        if tln == "" { continue }
+        let decl = _extract_decl_name(raw_ln)
+        if decl != "" { cur_sym = decl }
+        let is_comment = Str.starts_with(tln, "//") || Str.starts_with(tln, "#") || Str.starts_with(tln, "/*") || Str.starts_with(tln, "*")
+        let is_import = Str.starts_with(tln, "import ") || Str.starts_with(tln, "from ")
+        if is_import { continue }
+
+        let llow = Str.lower(tln)
+        let sym_low = Str.lower(cur_sym)
+        var sc = 0.0
+        var matched_terms = 0
+        for q in q_stems {
+            if Str.contains(llow, q) {
+                sc += if len(q) >= 6 { 2.4 } else { 1.6 }
+                matched_terms += 1
+            } else if decl != "" && Str.contains(sym_low, q) {
+                sc += 2.0
+                matched_terms += 1
+            }
+        }
+        if matched_terms >= 2 {
+            // Bonus when multiple goal concepts co-occur on the exact same line (e.g. `status === 'stopped'` + `retry`)!
+            sc += Math.i64_to_f64(matched_terms) * 1.4
+        }
+        if is_comment {
+            sc *= 0.35
+        }
+        if sc >= 1.6 {
+            cand_lines = push(cand_lines, i + 1)
+            cand_syms = push(cand_syms, cur_sym)
+            cand_scores = push(cand_scores, sc)
+        }
+    }
+
+    // Greedily pick top `max_hits` hits separated by at least 4 lines so we cover distinct spots in the file!
+    var out: [FileHit] = []
+    var used: [i64] = []
+    for _slot in max_hits {
+        var best_i = -1
+        var best_s = 0.0
+        for ci in len(cand_lines) {
+            if _contains_i64(used, ci) { continue }
+            let ln = cand_lines[ci]
+            var too_close = false
+            for prev in out {
+                if Math.abs(prev.line - ln) < 4 { too_close = true }
+            }
+            if !too_close && cand_scores[ci] > best_s {
+                best_s = cand_scores[ci]
+                best_i = ci
+            }
+        }
+        if best_i >= 0 {
+            used = push(used, best_i)
+            let ln1 = cand_lines[best_i]
+            let raw = Str.trim(lines[ln1 - 1])
+            let clip = if len(raw) > 100 { Str.substr(raw, 0, 97) + "..." } else { raw }
+            out = push(out, FileHit {
+                line: ln1,
+                symbol: cand_syms[best_i],
+                snippet: clip,
+                score: cand_scores[best_i],
+            })
+        }
+    }
+    return out
+}
+
+pub fn find_best_anchor(content: str, goal: str, hint: str) -> (i64, str) {
+    let hits = find_top_hits(content, goal, hint, 1)
+    if len(hits) > 0 {
+        return (hits[0].line, hits[0].symbol)
+    }
+    let lines = Str.lines(content)
+    for i in len(lines) {
+        let decl = _extract_decl_name(lines[i])
+        if decl != "" { return (i + 1, decl) }
+    }
+    return (1, "")
+}
+
+// ==================== PURE UNIT TESTS ====================
+
+expect {
+    // 1) brief_rank picks exact entry points on turn 1
+    var b = brain_new()
+    let (b1, _) = register_file(b, "src/auth.ts", "export function verifyJwtToken(tok) { return parseAuthHeader(tok); }")
+    let (b2, _) = register_file(b1, "src/middleware.ts", "import { verifyJwtToken } from './auth'; export function authMiddleware(req) { return verifyJwtToken(req); }")
+    let (b3, _) = register_file(b2, "tests/auth.test.ts", "import { authMiddleware } from '../src/middleware'; test('jwt auth middleware');")
+    let (b4, _) = register_file(b3, "src/billing.ts", "export function computeInvoiceTax(cents) { return cents * 1.08; }")
+    let (b5, _) = register_file(b4, "src/ocean_shader.wgsl", "fn raymarch_waves(uv: vec2f) -> vec4f { return vec4f(0.0); }")
+    refresh_idf(b5)
+    add_ast_link(b5, "src/auth.ts", "src/middleware.ts", 1.4)
+    add_ast_link(b5, "src/middleware.ts", "tests/auth.test.ts", 1.3)
+    let b6 = observe_commit(b5, "add jwt verification to auth middleware", ["src/auth.ts", "src/middleware.ts", "tests/auth.test.ts"])
+    let b7 = observe_commit(b6, "fix jwt expiry check in auth", ["src/auth.ts", "src/middleware.ts", "tests/auth.test.ts"])
+    let (entries, _) = brief_rank(b7, "enforce jwt expiry in auth middleware", 2)
+    len(entries) == 2 && (entries[0].path == "src/auth.ts" || entries[0].path == "src/middleware.ts")
+}
+
+expect {
+    // 2) surprise_rank surfaces an off-goal stray edit at #1 SURPRISING while expected edits stay EXPECTED
+    var b = brain_new()
+    let (b1, _) = register_file(b, "src/auth.ts", "export function verifyJwtToken(tok) { return parseAuthHeader(tok); }")
+    let (b2, _) = register_file(b1, "src/middleware.ts", "import { verifyJwtToken } from './auth'; export function authMiddleware(req) { return verifyJwtToken(req); }")
+    let (b3, _) = register_file(b2, "tests/auth.test.ts", "import { authMiddleware } from '../src/middleware'; test('jwt auth middleware');")
+    let (b4, _) = register_file(b3, "src/billing.ts", "export function computeInvoiceTax(cents) { return cents * 1.08; }")
+    let (b5, _) = register_file(b4, "src/ocean_shader.wgsl", "fn raymarch_waves(uv: vec2f) -> vec4f { return vec4f(0.0); }")
+    refresh_idf(b5)
+    add_ast_link(b5, "src/auth.ts", "src/middleware.ts", 1.4)
+    add_ast_link(b5, "src/middleware.ts", "tests/auth.test.ts", 1.3)
+    let b6 = observe_commit(b5, "add jwt verification to auth middleware", ["src/auth.ts", "src/middleware.ts", "tests/auth.test.ts"])
+    let b7 = observe_commit(b6, "fix jwt expiry check in auth", ["src/auth.ts", "src/middleware.ts", "tests/auth.test.ts"])
+    let surp = surprise_rank(b7, "enforce jwt expiry in auth middleware", ["src/auth.ts", "src/middleware.ts", "src/ocean_shader.wgsl"])
+    len(surp) == 3 && surp[0].path == "src/ocean_shader.wgsl" && surp[0].bucket == "SURPRISING" && surp[2].bucket == "EXPECTED"
+}
+
+expect {
+    // 3) find_forgotten flags the missing companion test file
+    var b = brain_new()
+    let (b1, _) = register_file(b, "src/auth.ts", "export function verifyJwtToken(tok) { return parseAuthHeader(tok); }")
+    let (b2, _) = register_file(b1, "src/middleware.ts", "import { verifyJwtToken } from './auth'; export function authMiddleware(req) { return verifyJwtToken(req); }")
+    let (b3, _) = register_file(b2, "tests/auth.test.ts", "import { authMiddleware } from '../src/middleware'; test('jwt auth middleware');")
+    let (b4, _) = register_file(b3, "src/billing.ts", "export function computeInvoiceTax(cents) { return cents * 1.08; }")
+    refresh_idf(b4)
+    add_ast_link(b4, "src/auth.ts", "src/middleware.ts", 1.4)
+    add_ast_link(b4, "src/middleware.ts", "tests/auth.test.ts", 1.3)
+    let b5 = observe_commit(b4, "add jwt verification to auth middleware", ["src/auth.ts", "src/middleware.ts", "tests/auth.test.ts"])
+    let b6 = observe_commit(b5, "fix jwt expiry check in auth", ["src/auth.ts", "src/middleware.ts", "tests/auth.test.ts"])
+    let forgot = find_forgotten(b6, "enforce jwt expiry in auth middleware", ["src/auth.ts", "src/middleware.ts"], 3)
+    len(forgot) >= 1 && forgot[0].path == "tests/auth.test.ts"
+}
