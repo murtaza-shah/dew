@@ -499,11 +499,23 @@ fn _tool_brief!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str
     let top_k = Json.i64_or(args, "top_k", 5)
     let include_excerpts = Json.bool_or(args, "include_excerpts", false)
     let reindex = Json.bool_or(args, "reindex", false)
+    var touched: [str] = []
+    if Json.has(args, "touched") {
+        let tv = Json.get(args, "touched")
+        if Json.kind(tv) == "array" {
+            for ti in Json.len(tv) {
+                let s = Str.trim(Json.as_str(Json.index(tv, ti)))
+                if s != "" {
+                    touched = push(touched, s)
+                }
+            }
+        }
+    }
     if reindex {
         let _ = _get_ts!(env, root, true, true)
     }
     let cb = _get_brain!(env, root, reindex)
-    let (j, _) = concept.run_brief_json!(cb, root, goal, top_k, include_excerpts)
+    let (j, _) = concept.run_brief_json_with_touched!(cb, root, goal, touched, top_k, include_excerpts)
     return Result.Ok(Mcp.json_result(j))
 }
 
@@ -543,7 +555,7 @@ pub fn build_server_with_opts!(cli_root: str, opts: McpFeatureOpts) -> Mcp.Serve
     let hash_schema = Mcp.object_schema([Mcp.prop_str_array("paths", "File paths or glob patterns to semantically hash (ignores comments & formatting).", false), Mcp.prop_str_array("symbols", "Symbol specs ('file::sym' or 'sym') to hash with transitive callees.", false), Mcp.prop_str_array("ignore", "Extra glob patterns to skip.", false), Mcp.prop_int("depth", "Callee depth for symbols mode (default: 6).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let verify_schema = Mcp.object_schema([Mcp.prop_str_enum("mode", "Verification oracle mode.", ["pbt", "mbt", "mutate"], true), Mcp.prop_str("target", "Optional single [[pbt]]/[[mbt]] target name.", false), Mcp.prop_str_array("targets", "Optional file/dir/symbol targets for mutate (default: git diff vs HEAD).", false), Mcp.prop_str("cmd", "Optional test command override for mutate.", false), Mcp.prop_str("ref", "Git ref for mutate diff scope (default: 'HEAD').", false), Mcp.prop_bool("all", "Mutate all source files instead of git diff (default: false).", false), Mcp.prop_bool("dry_run", "List mutants without running tests (default: false).", false), Mcp.prop_int("max_mutants", "Cap mutants evaluated in mutate mode (default: 40).", false), Mcp.prop_int("cases", "Override case count for pbt/mbt.", false), Mcp.prop_int("seed", "Deterministic seed for pbt/mbt.", false), Mcp.prop_int("jobs", "Parallel workers for mutate (default: 4).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let eval_schema = Mcp.object_schema([Mcp.prop_str("code", "Pure query function or body (`def query(ctx: dew_sdk.CheckCtx) -> str:` in Pythonic dialect, or `fn query(ctx: dew_sdk.CheckCtx) -> str` in Taza). Read dew://sdk for API details.", true), Mcp.prop_str_enum("dialect", "Syntax dialect for code (default: auto-detect).", ["auto", "python", "taza"], false), Mcp.prop_str_array("files", "Optional file paths or globs to expose via dew_sdk.file_text(ctx, path).", false), Mcp.prop_bool("include_graph", "Populate ctx.graph from the polyglot AST index (default: true).", false), Mcp.prop_bool("include_diff", "Populate ctx.diff from semantic git diff vs HEAD (default: false).", false), Mcp.prop_int("max_steps", "VM instruction gas budget (default: 10000000, max: 50000000).", false), Mcp.prop_bool("reindex", "Force re-index before snapshotting graph (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
-    let brief_schema = Mcp.object_schema([Mcp.prop_str("goal", "Task or feature goal to orient on (e.g. 'add rate-limiting auth middleware').", true), Mcp.prop_int("top_k", "Number of anchored entry points to return (default: 5).", false), Mcp.prop_bool("include_excerpts", "Include surgical code excerpts around each symbol anchor (default: false; multi-hit line snippets are always included).", false), Mcp.prop_bool("reindex", "Force rebuild of AST & concept index before briefing (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let brief_schema = Mcp.object_schema([Mcp.prop_str("goal", "Task or feature goal to orient on (e.g. 'add rate-limiting auth middleware').", true), Mcp.prop_str_array("touched", "Optional relative file paths already edited/read for multi-anchor companion boosting.", false), Mcp.prop_int("top_k", "Number of anchored entry points to return (default: 5).", false), Mcp.prop_bool("include_excerpts", "Include surgical code excerpts around each symbol anchor (default: false; multi-hit line snippets are always included).", false), Mcp.prop_bool("reindex", "Force rebuild of AST & concept index before briefing (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let surprise_schema = Mcp.object_schema([Mcp.prop_str("goal", "Intended goal of the changes (auto-inferred from commit message if reviewing a commit range).", false), Mcp.prop_str("ref", "Git ref or range to review e.g. 'HEAD' or 'HEAD~1..HEAD' (default: 'HEAD').", false), Mcp.prop_bool("staged", "Review staged index changes instead of working tree (default: false).", false), Mcp.prop_bool("reindex", "Force rebuild of concept index (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     var srv = Mcp.server("dew", "0.0.29")
         |> Mcp.with_instructions("Polyglot AST graph queries, turn-1 SIMD agent briefing (`brief`), concept-surprise diff review (`review_surprise`), surgical dependency slicing, semantic git diffs, syntax-gated structural edits, architecture rules, PBT/MBT/mutation testing, and zero-Docker pure-VM Code Mode (`eval_query`). Read `dew://sdk` before using `eval_query`.")
@@ -651,12 +663,18 @@ pub fn run_mcp_cli!(args: [str]) -> Result<i64, str> {
             continue
         }
         if a == "--no-brief" {
-            opts = McpFeatureOpts { ..opts, enable_brief: false }
+            opts = McpFeatureOpts {
+                ..opts,
+                enable_brief: false,
+            }
             i += 1
             continue
         }
         if a == "--no-surprise" || a == "--no-review-surprise" {
-            opts = McpFeatureOpts { ..opts, enable_surprise: false }
+            opts = McpFeatureOpts {
+                ..opts,
+                enable_surprise: false,
+            }
             i += 1
             continue
         }
