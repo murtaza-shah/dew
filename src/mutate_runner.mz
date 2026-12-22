@@ -1,0 +1,798 @@
+import ast_db
+import core.apply_parse
+import core.mutate
+import core.oil
+import std.Array
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Set
+import std.Str
+import std.Sync
+import std.Test
+import std.Time
+import ts_client
+
+extern fn maza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn maza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn maza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn maza_db_step!(stmt: Db.Stmt) -> i64
+extern fn maza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn maza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+pub struct MutateReport {
+    cmd: str,
+    baseline_ms: i64,
+    total_ms: i64,
+    killed: i64,
+    survived: i64,
+    timeouts: i64,
+    errors: i64,
+    kill_rate: i64,
+    results: [mutate.MutantResult],
+}
+
+// ==================== TEST COMMAND AUTO-DETECTION ====================
+pub fn detect_test_cmd!(root_dir: str, cfg: mutate.MutateConfig, cmd_override: str) -> Result<str, str> {
+    if Str.trim(cmd_override) != "" {
+        return Result.Ok(Str.trim(cmd_override))
+    }
+    if Str.trim(cfg.cmd) != "" {
+        return Result.Ok(Str.trim(cfg.cmd))
+    }
+    let clean = oil.strip_trailing_slash(root_dir)
+    if Fs.is_file!("${clean}/maza.toml") {
+        return Result.Ok("maza test")
+    }
+    if Fs.is_file!("${clean}/pyproject.toml") || Fs.is_file!("${clean}/pytest.ini") || Fs.is_file!("${clean}/setup.py") {
+        return Result.Ok("pytest -q")
+    }
+    if Fs.is_file!("${clean}/package.json") {
+        return Result.Ok("npm test")
+    }
+    if Fs.is_file!("${clean}/go.mod") {
+        return Result.Ok("go test ./...")
+    }
+    if Fs.is_file!("${clean}/Cargo.toml") {
+        return Result.Ok("cargo test")
+    }
+    if Fs.is_file!("${clean}/Makefile") {
+        return Result.Ok("make test")
+    }
+    return Result.Err("could not auto-detect test command; pass --cmd \"...\" or set [mutate].cmd in dew.toml")
+}
+
+// ==================== ISOLATED SYMLINK-OVERLAY WORKSPACE ====================
+fn _overlay_dir!(src_dir: str, dst_dir: str, segs: [str], depth: i64, mutated_src: str) -> Result<bool, str> {
+    let target_seg = segs[depth]
+    let entries = Fs.read_dir!(src_dir)?
+    for ent in entries {
+        if ent == target_seg {
+            continue
+        }
+        let s_path = "${src_dir}/${ent}"
+        let d_path = "${dst_dir}/${ent}"
+        let _ = Fs.symlink!(s_path, d_path)?
+    }
+    let next_src = "${src_dir}/${target_seg}"
+    let next_dst = "${dst_dir}/${target_seg}"
+    if depth == len(segs) - 1 {
+        let _ = Fs.write_file!(next_dst, mutated_src)?
+        return Result.Ok(true)
+    }
+    let _ = Fs.mkdir!(next_dst)?
+    return _overlay_dir!(next_src, next_dst, segs, depth + 1, mutated_src)
+}
+
+fn _prepare_overlay_workspace!(root_dir: str, rel_path: str, mutated_src: str) -> Result<str, str> {
+    let tmp = Fs.temp_dir!("dew-mut-")?
+    let clean_root = oil.strip_trailing_slash(root_dir)
+    var clean_rel = rel_path
+    if Str.starts_with(clean_rel, "./") {
+        clean_rel = Str.substr(clean_rel, 2, len(clean_rel) - 2)
+    }
+    var segs: [str] = []
+    for p in Str.split(clean_rel, "/") {
+        if p != "" {
+            segs = push(segs, p)
+        }
+    }
+    if len(segs) == 0 {
+        let _ = Fs.remove_tree_force!(tmp)
+        return Result.Err("empty relative path for overlay workspace")
+    }
+    match _overlay_dir!(clean_root, tmp, segs, 0, mutated_src) {
+        Result.Ok(_) => return Result.Ok(tmp),
+        Result.Err(e) => {
+            let _ = Fs.remove_tree_force!(tmp)
+            return Result.Err(e)
+        },
+    }
+}
+
+// ==================== WATCHDOG-PROTECTED (AND KERNEL-SANDBOXED) SHELL EXECUTION ====================
+// Returns (exit_code, timed_out, captured_output)
+fn _run_shell_cmd!(workdir: str, cmd: str, timeout_ms: i64, capture: bool, sandbox: bool, allow_net: bool) -> Result<(i64, bool, str), str> {
+    let full_cmd = if capture {
+        "( ${cmd} ) 2>&1"
+    } else {
+        "( ${cmd} ) >/dev/null 2>&1"
+    }
+    var spec = Os.cmd("sh", ["-c", full_cmd]) |> Os.with_cwd(workdir)
+    if sandbox {
+        var writable = [workdir, "/tmp"]
+        let env_tmp = Str.trim(Os.env!("TMPDIR"))
+        if env_tmp != "" && env_tmp != "/tmp" && Fs.is_dir!(env_tmp) {
+            writable = push(writable, env_tmp)
+        }
+        spec = spec |> Os.with_read_only_fs(writable)
+        if !allow_net {
+            spec = spec |> Os.with_no_net
+        }
+    }
+    let p = Os.spawn_proc_with!(spec)?
+    let done_cell = cell_new!(false)
+    let to_cell = cell_new!(false)
+    if timeout_ms > 0 {
+        let _wt = spawn || {
+            var elapsed = 0
+            let step = 25
+            while elapsed < timeout_ms {
+                if cell_get!(done_cell) {
+                    return
+                }
+                let rem = timeout_ms - elapsed
+                Time.sleep_ms!(if rem < step {
+                    rem
+                } else {
+                    step
+                })
+                elapsed += step
+            }
+            if !cell_get!(done_cell) {
+                cell_set!(to_cell, true)
+                Os.proc_kill!(p)
+            }
+        }
+    }
+    var chunks: [str] = []
+    while true {
+        match Os.proc_read!(p, 4096) {
+            Result.Ok(opt_c) => match opt_c {
+                Option.Some(c) => {
+                    if c == "" {
+                        break
+                    }
+                    if capture {
+                        chunks = push(chunks, c)
+                    }
+                },
+                Option.None => break,
+            },
+            Result.Err(_) => break,
+        }
+    }
+    let status = match Os.proc_wait!(p) {
+        Result.Ok(code) => code,
+        Result.Err(_) => -1,
+    }
+    cell_set!(done_cell, true)
+    let timed_out = cell_get!(to_cell)
+    return Result.Ok((status, timed_out, if capture {
+        Str.join(chunks, "")
+    } else {
+        ""
+    }))
+}
+
+// ==================== DIFF & AST TARGET COLLECTION ====================
+fn _enclosing_decls_for_file!(root_dir: str, rel_path: str) -> [mutate.LineRange] {
+    let db_path = ast_db.index_db_path(root_dir)
+    if !Fs.is_file!(db_path) {
+        return []
+    }
+    var out: [mutate.LineRange] = []
+    match Db.open!(db_path) {
+        Result.Ok(db) => {
+            let stmt = maza_db_prepare!(db, "SELECT name, start_line, end_line FROM v_decls WHERE path = ?1 AND (kind LIKE '%function%' OR kind LIKE '%method%') ORDER BY start_line")
+            maza_db_bind_str!(stmt, 1, rel_path)
+            while maza_db_step!(stmt) == 1 {
+                out = push(out, mutate.LineRange {
+                    start_line: maza_db_col_i64(stmt, 1),
+                    end_line: maza_db_col_i64(stmt, 2),
+                    symbol: maza_db_col_str(stmt, 0),
+                })
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+fn _annotate_ranges_with_symbols(ranges: [mutate.LineRange], decls: [mutate.LineRange]) -> [mutate.LineRange] {
+    if len(decls) == 0 {
+        return ranges
+    }
+    if len(ranges) == 0 {
+        return decls
+    }
+    var out: [mutate.LineRange] = []
+    for r in ranges {
+        var sym = r.symbol
+        if sym == "" {
+            for d in decls {
+                if r.start_line <= d.end_line && r.end_line >= d.start_line {
+                    sym = d.symbol
+                    break
+                }
+            }
+        }
+        out = push(out, mutate.LineRange {
+            start_line: r.start_line,
+            end_line: r.end_line,
+            symbol: sym,
+        })
+    }
+    return out
+}
+
+fn _collect_git_changed_ranges!(root_dir: str, base_ref: str, cfg: mutate.MutateConfig) -> Map<str, [mutate.LineRange]> {
+    var file_ranges: Map<str, [mutate.LineRange]> = Map.new()
+    var touched: Set<str> = Set.new()
+    // 1. Tracked modified files from `git diff --name-only <base_ref>`
+    match Os.exec!("git", ["-C", root_dir, "diff", "--name-only", base_ref]) {
+        Result.Ok(res) if res.status == 0 => {
+            for raw_l in Str.lines(res.stdout) {
+                let rel = Str.trim(raw_l)
+                if rel == "" || !mutate.file_allowed(cfg, rel) {
+                    continue
+                }
+                let full = ast_db.full_path(rel, root_dir)
+                if !Fs.is_file!(full) {
+                    continue
+                }
+                match Os.exec!("git", ["-C", root_dir, "diff", "-U0", base_ref, "--", rel]) {
+                    Result.Ok(dres) if dres.status == 0 => {
+                        let rs = mutate.parse_diff_line_ranges(dres.stdout)
+                        if len(rs) > 0 {
+                            touched = Set.add(touched, rel)
+                            file_ranges = Map.set(file_ranges, rel, rs)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    // 2. Untracked new files from `git status --porcelain` (mutate entire new file)
+    match Os.exec!("git", ["-C", root_dir, "status", "--porcelain"]) {
+        Result.Ok(res) if res.status == 0 => {
+            for line in Str.lines(res.stdout) {
+                if Str.starts_with(line, "?? ") && len(line) > 3 {
+                    let rel = Str.trim(Str.substr(line, 3, len(line) - 3))
+                    if rel != "" && !Set.has(touched, rel) && mutate.file_allowed(cfg, rel) {
+                        let full = ast_db.full_path(rel, root_dir)
+                        if Fs.is_file!(full) {
+                            touched = Set.add(touched, rel)
+                            file_ranges = Map.set(file_ranges, rel, [])
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return file_ranges
+}
+
+fn _walk_allowed_files!(root_dir: str, rel_prefix: str, cfg: mutate.MutateConfig, acc: [str], limit: i64) -> [str] {
+    if len(acc) >= limit {
+        return acc
+    }
+    let full = if rel_prefix == "" {
+        root_dir
+    } else {
+        "${root_dir}/${rel_prefix}"
+    }
+    let entries = match Fs.read_dir!(full) {
+        Result.Ok(es) => es,
+        Result.Err(_) => return acc,
+    }
+    var out = acc
+    for name in Array.sort_str(entries) {
+        if len(out) >= limit {
+            break
+        }
+        if name == ".git" || name == ".dew" || name == ".mz" || name == "node_modules" || name == "target" || name == "__pycache__" || name == ".venv" || name == "dist" || name == "build" {
+            continue
+        }
+        let rel = if rel_prefix == "" {
+            name
+        } else {
+            "${rel_prefix}/${name}"
+        }
+        let child = "${root_dir}/${rel}"
+        if Fs.is_dir!(child) {
+            out = _walk_allowed_files!(root_dir, rel, cfg, out, limit)
+        } else if Fs.is_file!(child) && mutate.file_allowed(cfg, rel) && ts_client.detect_ts_language(rel) != "" {
+            out = push(out, rel)
+        }
+    }
+    return out
+}
+
+fn _cap_reached(cap: i64, cur_len: i64) -> bool {
+    return cap > 0 && cur_len >= cap
+}
+
+fn _rem_budget(cap: i64, cur_len: i64) -> i64 {
+    if cap <= 0 {
+        return 0
+    }
+    let rem = cap - cur_len
+    return if rem > 0 {
+        rem
+    } else {
+        0
+    }
+}
+
+fn _append_file_mutants!(root_dir: str, rel: str, out_in: [mutate.Mutant], next_id_in: i64, cap: i64) -> Result<([mutate.Mutant], i64), str> {
+    var out = out_in
+    var next_id = next_id_in
+    if _cap_reached(cap, len(out)) {
+        return Result.Ok((out, next_id))
+    }
+    let full = ast_db.full_path(rel, root_dir)
+    let src = Fs.read_file!(full)?
+    let lang = ts_client.detect_ts_language(rel)
+    let decls = _enclosing_decls_for_file!(root_dir, rel)
+    let rem = _rem_budget(cap, len(out))
+    let ms = mutate.generate_mutants(rel, lang, src, decls, next_id, rem)
+    let final_ms = if len(ms) == 0 && len(decls) > 0 {
+        mutate.generate_mutants(rel, lang, src, [], next_id, rem)
+    } else {
+        ms
+    }
+    for m in final_ms {
+        out = push(out, m)
+        next_id = m.id + 1
+    }
+    return Result.Ok((out, next_id))
+}
+
+// Collect mutants for explicit targets (dir, file, or file::symbol), --all, or git diff (--changed).
+// max_override: -1 = use config (0 = unlimited), 0 = explicit unlimited, >0 = explicit cap.
+pub fn collect_mutants!(root_dir: str, cfg: mutate.MutateConfig, targets: [str], base_ref: str, all_files: bool, max_override: i64) -> Result<[mutate.Mutant], str> {
+    let cap = if max_override == 0 {
+        0
+    } else if max_override > 0 {
+        max_override
+    } else if cfg.max_mutants > 0 {
+        cfg.max_mutants
+    } else {
+        0
+    }
+    let clean_root = oil.strip_trailing_slash(root_dir)
+    var out: [mutate.Mutant] = []
+    var next_id = 1
+    if len(targets) > 0 {
+        for raw_t in targets {
+            if _cap_reached(cap, len(out)) {
+                break
+            }
+            let rel_cand = oil.strip_trailing_slash(ast_db.rel_to_root(raw_t, root_dir))
+            let full_cand = ast_db.full_path(rel_cand, root_dir)
+            if !Str.contains(raw_t, "::") && Fs.is_dir!(full_cand) {
+                let rel_pfx = if rel_cand == "." || rel_cand == "" || full_cand == clean_root {
+                    ""
+                } else {
+                    rel_cand
+                }
+                let dir_files = _walk_allowed_files!(clean_root, rel_pfx, cfg, [], 2000)
+                for frel in dir_files {
+                    if _cap_reached(cap, len(out)) {
+                        break
+                    }
+                    match _append_file_mutants!(root_dir, frel, out, next_id, cap) {
+                        Result.Ok(p) => {
+                            out = p.0
+                            next_id = p.1
+                        },
+                        Result.Err(_) => {},
+                    }
+                }
+            } else if !Str.contains(raw_t, "::") && Fs.is_file!(full_cand) {
+                let (o2, nid2) = _append_file_mutants!(root_dir, rel_cand, out, next_id, cap)?
+                out = o2
+                next_id = nid2
+            } else {
+                // Resolve `file::symbol` or bare `symbol` via .dew/index.db
+                let tgt = apply_parse.parse_target(raw_t)
+                let spans = ast_db.find_symbol_decl_spans!(root_dir, tgt.file, tgt.symbol)
+                if len(spans) == 0 {
+                    return Result.Err("target '${raw_t}' is neither an existing file/dir nor an indexed symbol in .dew/index.db")
+                }
+                for sp in spans {
+                    if _cap_reached(cap, len(out)) {
+                        break
+                    }
+                    let full = ast_db.full_path(sp.path, root_dir)
+                    let src = Fs.read_file!(full)?
+                    let lang = ts_client.detect_ts_language(sp.path)
+                    let rs = [mutate.LineRange {
+                        start_line: sp.start_line,
+                        end_line: sp.end_line,
+                        symbol: sp.name,
+                    }]
+                    let ms = mutate.generate_mutants(sp.path, lang, src, rs, next_id, _rem_budget(cap, len(out)))
+                    for m in ms {
+                        out = push(out, m)
+                        next_id = m.id + 1
+                    }
+                }
+            }
+        }
+        return Result.Ok(out)
+    }
+    if all_files {
+        let files = _walk_allowed_files!(clean_root, "", cfg, [], 2000)
+        for rel in files {
+            if _cap_reached(cap, len(out)) {
+                break
+            }
+            match _append_file_mutants!(root_dir, rel, out, next_id, cap) {
+                Result.Ok(p) => {
+                    out = p.0
+                    next_id = p.1
+                },
+                Result.Err(_) => {},
+            }
+        }
+        return Result.Ok(out)
+    }
+    // Default: diff-scoped (`git diff <base_ref>` + untracked files)
+    let changed_map = _collect_git_changed_ranges!(root_dir, if base_ref != "" {
+        base_ref
+    } else {
+        "HEAD"
+    }, cfg)
+    for rel in Array.sort_str(Map.keys(changed_map)) {
+        if _cap_reached(cap, len(out)) {
+            break
+        }
+        let full = ast_db.full_path(rel, root_dir)
+        let raw_ranges = Map.get_or(changed_map, rel, [])
+        match Fs.read_file!(full) {
+            Result.Ok(src) => {
+                let lang = ts_client.detect_ts_language(rel)
+                let decls = _enclosing_decls_for_file!(root_dir, rel)
+                let ann_ranges = _annotate_ranges_with_symbols(raw_ranges, decls)
+                let ms = mutate.generate_mutants(rel, lang, src, ann_ranges, next_id, _rem_budget(cap, len(out)))
+                for m in ms {
+                    out = push(out, m)
+                    next_id = m.id + 1
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return Result.Ok(out)
+}
+
+// ==================== PARALLEL MUTATION EXECUTION ENGINE ====================
+fn _eval_single_mutant!(root_dir: str, test_cmd: str, timeout_ms: i64, m: mutate.Mutant, sandbox: bool, allow_net: bool) -> mutate.MutantResult {
+    let t0 = Time.now_ms!()
+    let full = ast_db.full_path(m.rel_path, root_dir)
+    let orig_src = match Fs.read_file!(full) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return mutate.MutantResult {
+            mutant: m,
+            outcome: mutate.MutantOutcome.Error,
+            duration_ms: Time.now_ms!() - t0,
+            exit_code: -1,
+        },
+    }
+    let mutated_src = mutate.apply_mutant(orig_src, m)
+    let ws = match _prepare_overlay_workspace!(root_dir, m.rel_path, mutated_src) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return mutate.MutantResult {
+            mutant: m,
+            outcome: mutate.MutantOutcome.Error,
+            duration_ms: Time.now_ms!() - t0,
+            exit_code: -1,
+        },
+    }
+    defer {
+        let _ = Fs.remove_tree_force!(ws)
+    }
+    return match _run_shell_cmd!(ws, test_cmd, timeout_ms, false, sandbox, allow_net) {
+        Result.Err(_) => mutate.MutantResult {
+            mutant: m,
+            outcome: mutate.MutantOutcome.Error,
+            duration_ms: Time.now_ms!() - t0,
+            exit_code: -1,
+        },
+        Result.Ok(res) => {
+            let dur = Time.now_ms!() - t0
+            let outcome = if res.1 {
+                mutate.MutantOutcome.Timeout
+            } else if res.0 == 0 {
+                mutate.MutantOutcome.Survived
+            } else {
+                mutate.MutantOutcome.Killed
+            }
+            mutate.MutantResult {
+                mutant: m,
+                outcome: outcome,
+                duration_ms: dur,
+                exit_code: res.0,
+            }
+        },
+    }
+}
+
+pub fn run_mutation_suite!(root_dir: str, test_cmd: str, mutants: [mutate.Mutant], timeout_ms: i64, jobs: i64) -> Result<MutateReport, str> {
+    return run_mutation_suite_with!(root_dir, test_cmd, mutants, timeout_ms, jobs, true, false)
+}
+
+pub fn run_mutation_suite_with!(root_dir: str, test_cmd: str, mutants: [mutate.Mutant], timeout_ms: i64, jobs: i64, sandbox: bool, allow_net: bool) -> Result<MutateReport, str> {
+    let suite_t0 = Time.now_ms!()
+    // 1. Run baseline test suite on clean workspace first!
+    let base_t0 = Time.now_ms!()
+    let base_timeout = if timeout_ms > 0 {
+        timeout_ms * 4
+    } else {
+        30000
+    }
+    let (base_code, base_to, base_out) = _run_shell_cmd!(root_dir, test_cmd, base_timeout, true, false, true)?
+    let baseline_ms = Time.now_ms!() - base_t0
+    if base_to {
+        return Result.Err("baseline test command timed out after ${base_timeout}ms: ${test_cmd}")
+    }
+    if base_code != 0 {
+        let snip = if len(base_out) > 400 {
+            Str.substr(base_out, 0, 400) + "..."
+        } else {
+            base_out
+        }
+        return Result.Err("baseline tests failed (exit ${base_code}) before mutating:\n${snip}")
+    }
+    let n = len(mutants)
+    if n == 0 {
+        return Result.Ok(MutateReport {
+            cmd: test_cmd,
+            baseline_ms: baseline_ms,
+            total_ms: Time.now_ms!() - suite_t0,
+            killed: 0,
+            survived: 0,
+            timeouts: 0,
+            errors: 0,
+            kill_rate: 100,
+            results: [],
+        })
+    }
+    // Adaptive timeout: at least configured timeout_ms AND at least 4x baseline + 1s so slow suites don't false-timeout.
+    let adaptive = baseline_ms * 4 + 1000
+    let eff_timeout = if timeout_ms > adaptive {
+        timeout_ms
+    } else {
+        adaptive
+    }
+    let n_workers = if jobs <= 1 {
+        1
+    } else if jobs > n {
+        n
+    } else {
+        jobs
+    }
+    // 2. Execute mutants in parallel across isolated symlink-overlay workspaces (race-free Sync.Locked<T>)
+    let next_idx = Sync.locked_new!(0)
+    let empty_res: Map<i64, mutate.MutantResult> = Map.new()
+    let res_map = Sync.locked_new!(empty_res)
+    var tasks: [Task<i64>] = []
+    for _ in n_workers {
+        let t = spawn || {
+            while true {
+                let my_i = Sync.with_lock!(next_idx, |cur| {
+                    if cur >= n {
+                        (cur, -1)
+                    } else {
+                        (cur + 1, cur)
+                    }
+                })
+                if my_i < 0 {
+                    break
+                }
+                let m = mutants[my_i]
+                let r = _eval_single_mutant!(root_dir, test_cmd, eff_timeout, m, sandbox, allow_net)
+                let _ = Sync.update_lock!(res_map, |cur_m| Map.set(cur_m, my_i, r))
+            }
+            0
+        }
+        tasks = push(tasks, t)
+    }
+    for t in tasks {
+        let _ = task_join!(t)
+    }
+    // Reassemble results in deterministic mutant order
+    let final_map = Sync.get_lock!(res_map)
+    var ordered: [mutate.MutantResult] = []
+    var killed = 0
+    var survived = 0
+    var timeouts = 0
+    var errors = 0
+    var idx = 0
+    while idx < n {
+        match Map.get(final_map, idx) {
+            Option.Some(r) => {
+                ordered = push(ordered, r)
+                match r.outcome {
+                    mutate.MutantOutcome.Killed => {
+                        killed += 1
+                    },
+                    mutate.MutantOutcome.Survived => {
+                        survived += 1
+                    },
+                    mutate.MutantOutcome.Timeout => {
+                        timeouts += 1
+                    },
+                    mutate.MutantOutcome.Error => {
+                        errors += 1
+                    },
+                }
+            },
+            Option.None => {},
+        }
+        idx += 1
+    }
+    let kr = mutate.compute_kill_rate(ordered)
+    return Result.Ok(MutateReport {
+        cmd: test_cmd,
+        baseline_ms: baseline_ms,
+        total_ms: Time.now_ms!() - suite_t0,
+        killed: killed,
+        survived: survived,
+        timeouts: timeouts,
+        errors: errors,
+        kill_rate: kr,
+        results: ordered,
+    })
+}
+
+// ==================== `dew mutate init` ONBOARDING ====================
+pub fn run_mutate_init!(root_dir: str, cmd_override: str, to_stdout: bool, force: bool) -> Result<str, str> {
+    let clean = oil.strip_trailing_slash(root_dir)
+    let defs = mutate.default_mutate_config()
+    let cmd = match detect_test_cmd!(root_dir, defs, cmd_override) {
+        Result.Ok(c) => c,
+        Result.Err(_) => "pytest -q",
+    }
+    // Detect primary source directory layout
+    let files_glob = if Fs.is_dir!("${clean}/src") {
+        "src/**"
+    } else if Fs.is_dir!("${clean}/lib") {
+        "lib/**"
+    } else if Fs.is_dir!("${clean}/pkg") {
+        "pkg/**"
+    } else if Fs.is_dir!("${clean}/app") {
+        "app/**"
+    } else {
+        "**"
+    }
+    // Compiled runners sharing a single build cache (cargo/maza) default to jobs=1 to avoid lock contention
+    let low_cmd = Str.lower(cmd)
+    let jobs = if Str.contains(low_cmd, "cargo") || Str.contains(low_cmd, "maza") {
+        1
+    } else {
+        4
+    }
+    // Quick baseline timing check to suggest a realistic timeout_ms
+    var timeout_ms = 5000
+    var timing_note = ""
+    let t0 = Time.now_ms!()
+    match _run_shell_cmd!(root_dir, cmd, 15000, false, false, true) {
+        Result.Ok(res) => {
+            let bms = Time.now_ms!() - t0
+            if !res.1 && res.0 == 0 {
+                let sug = bms * 4 + 1000
+                if sug > timeout_ms {
+                    timeout_ms = sug
+                }
+                timing_note = " (baseline passed in ${bms}ms)"
+            }
+        },
+        Result.Err(_) => {},
+    }
+    let block = mutate.render_mutate_init_toml(cmd, files_glob, defs.except, jobs, timeout_ms)
+    if to_stdout {
+        return Result.Ok(block)
+    }
+    let toml_path = if clean == "" || clean == "/" {
+        "/dew.toml"
+    } else {
+        "${clean}/dew.toml"
+    }
+    let existing = if Fs.is_file!(toml_path) {
+        Fs.read_file!(toml_path)?
+    } else {
+        ""
+    }
+    if Str.contains(existing, "[mutate]") && !force {
+        return Result.Err("dew.toml already has a [mutate] section (pass --stdout to preview or --force to append anyway)")
+    }
+    let next_content = if existing == "" {
+        block
+    } else {
+        existing + "\n" + block
+    }
+    let _ = Fs.write_file!(toml_path, next_content)?
+    return Result.Ok("dew mutate init: added [mutate] to dew.toml (cmd='${cmd}', files='${files_glob}', jobs=${jobs})${timing_note}")
+}
+
+// ==================== END-TO-END TEST ====================
+fn test_mutate_runner_e2e_python!() -> void {
+    match Os.which!("python3") {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-mut-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let _ = Fs.mkdir_all!("${tmp}/src")
+    let _ = Fs.mkdir_all!("${tmp}/tests")
+    // src/strong.py: boundary `>=` is tested at 18 -> 100% killed
+    // src/weak.py: `x + 1` only checked for `> 0` -> 0% killed (weakest first!)
+    let strong_py = "def is_adult(age: int) -> bool:\n    return age >= 18\n"
+    let weak_py = "def weak_bonus(x: int) -> int:\n    return x + 1\n"
+    let test_py = "import sys\nsys.path.insert(0, '.')\nfrom src.strong import is_adult\nfrom src.weak import weak_bonus\nassert is_adult(18) is True\nassert is_adult(17) is False\nassert weak_bonus(10) > 0\n"
+    let _ = Fs.write_file!("${tmp}/src/strong.py", strong_py)
+    let _ = Fs.write_file!("${tmp}/src/weak.py", weak_py)
+    let _ = Fs.write_file!("${tmp}/tests/run_tests.py", test_py)
+    let cfg = mutate.default_mutate_config()
+    // Test directory target expansion (`src/`) with unlimited cap (-1)
+    let mutants = match collect_mutants!(tmp, cfg, ["src/"], "HEAD", false, -1) {
+        Result.Ok(ms) => ms,
+        Result.Err(e) => {
+            Test.fail!("collect_mutants! on dir failed: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(len(mutants), 2, "expected 2 surgical mutants across src/ directory")
+    let rep = match run_mutation_suite!(tmp, "python3 tests/run_tests.py", mutants, 3000, 2) {
+        Result.Ok(r) => r,
+        Result.Err(e) => {
+            Test.fail!("run_mutation_suite! failed: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(rep.killed, 1, "boundary mutant >= -> > must be killed")
+    Test.assert_eq_i64!(rep.survived, 1, "weakly-tested mutant + -> - must survive")
+    Test.assert_eq_i64!(rep.kill_rate, 50, "kill rate must be 50%")
+    // Verify per-file breakdown ranks weakest file (src/weak.py 0%) ahead of src/strong.py (100%)
+    let sums = mutate.summarize_by_file(rep.results)
+    Test.assert_eq_i64!(len(sums), 2, "expected 2 per-file summaries")
+    Test.assert_eq_str!(sums[0].path, "src/weak.py", "weakest file ranked first")
+    Test.assert_eq_i64!(sums[0].kill_rate, 0, "weak.py kill rate 0%")
+    Test.assert_eq_str!(sums[1].path, "src/strong.py", "strongest file ranked second")
+    Test.assert_eq_i64!(sums[1].kill_rate, 100, "strong.py kill rate 100%")
+    // Verify `dew mutate init` appends valid [mutate] config to dew.toml
+    match run_mutate_init!(tmp, "python3 tests/run_tests.py", false, false) {
+        Result.Ok(msg) => Test.assert_contains!(msg, "src/**", "mutate init detected src/** layout"),
+        Result.Err(e) => Test.fail!("run_mutate_init! failed: ${e}"),
+    }
+    // Verify original working tree file was NEVER modified!
+    match Fs.read_file!("${tmp}/src/strong.py") {
+        Result.Ok(after) => Test.assert_eq_str!(after, strong_py, "working tree file untouched after parallel mutation"),
+        Result.Err(e) => Test.fail!("read_file failed: ${e}"),
+    }
+}

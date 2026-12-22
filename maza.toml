@@ -1,0 +1,24 @@
+name = "dew"
+version = "0.0.29"
+entry = "src/main.mz"
+target = "host"
+
+[[rule]]
+name = "core-is-pure"
+files = "src/core/**"
+forbid_impure = true
+forbid_sql = true
+forbid_spawn = true
+message = "Editor core modules under src/core/ must remain 100% pure (no I/O, SQL, or spawn)"
+
+[[rule]]
+name = "core-no-fs"
+files = "src/core/**"
+forbid_import = "std.Fs"
+message = "Editor core must not import std.Fs; perform file I/O in src/main.mz"
+
+[ffi]
+strict = true
+allow_raw = false
+allow_extern = ["maza_db_*"]
+allow_files = ["src/ast_db.mz", "src/dew_script.mz", "src/mutate_runner.mz", "src/pbt_runner.mz", "src/pbt_store.mz", "src/query.mz", "src/rules.mz", "src/slice.mz", "src/maza_db.mz"]

@@ -1,0 +1,881 @@
+import core.buffer
+import core.history
+import std.Array
+import std.Str
+
+// Diagnostic severity: 1 = error, 2 = warning, 3 = info
+pub struct DiagItem {
+    line: i64,
+    col: i64,
+    severity: i64,
+    message: str,
+}
+
+// Sticky enclosing declaration header pinned at the top of the viewport (nvim-treesitter-context style).
+pub struct StickyLine {
+    line1: i64,
+    text: str,
+}
+
+// Single variable lifecycle event (from .maza/maza.db v_var_lifecycle).
+pub struct VarEventInfo {
+    line: i64,
+    version: i64,
+    kind: str,
+    symbol: str,
+}
+
+// Unified item for interactive fuzzy picker (files, grep, callers, LSP references, diagnostics, buffers).
+pub struct PickerItem {
+    title: str,
+    subtitle: str,
+    path: str,
+    line: i64,
+    col: i64,
+}
+
+pub enum PickerMode {
+    Files,
+    Grep,
+    Callers,
+    References,
+    Diagnostics,
+    Buffers,
+    Marks,
+    Symbols,
+    Query,
+}
+
+// How long picker rows (paths, titles, subtitles) are truncated; toggled with Tab inside any picker.
+pub enum PickerTruncMode {
+    End,
+    Middle,
+    Start,
+}
+
+pub fn next_trunc_mode(m: PickerTruncMode) -> PickerTruncMode {
+    return match m {
+        PickerTruncMode.End => PickerTruncMode.Middle,
+        PickerTruncMode.Middle => PickerTruncMode.Start,
+        PickerTruncMode.Start => PickerTruncMode.End,
+    }
+}
+
+pub fn trunc_mode_label(m: PickerTruncMode) -> str {
+    return match m {
+        PickerTruncMode.End => "end",
+        PickerTruncMode.Middle => "mid",
+        PickerTruncMode.Start => "start",
+    }
+}
+
+// Context slice loaded by the shell for the currently hovered picker item (pure data for render.mz).
+pub struct PickerPreview {
+    path: str,
+    display_path: str,
+    target_line: i64,
+    start_line: i64,
+    lines: [str],
+}
+
+// Syntax error span reported by dew-ts `verify` op (1-based lines, 0-based cols).
+pub struct SyntaxErr {
+    start_line: i64,
+    start_col: i64,
+    end_line: i64,
+    end_col: i64,
+    kind: str,
+    missing: bool,
+}
+
+// Split a UTF-8 string into individual scalar codepoint strings without ever splitting a multibyte sequence.
+fn _utf8_chars(s: str) -> [str] {
+    var out: [str] = []
+    let n = len(s)
+    var i = 0
+    while i < n {
+        var j = i + 1
+        while j < n {
+            let b = Str.byte_at(s, j)
+            if b >= 128 && b < 192 {
+                j += 1
+            } else {
+                break
+            }
+        }
+        out = push(out, Str.substr(s, i, j - i))
+        i = j
+    }
+    return out
+}
+
+pub fn utf8_char_count(s: str) -> i64 {
+    return len(_utf8_chars(s))
+}
+
+pub fn utf8_prefix(s: str, max_chars: i64) -> str {
+    if max_chars <= 0 || s == "" {
+        return ""
+    }
+    let chars = _utf8_chars(s)
+    let n = len(chars)
+    if n <= max_chars {
+        return s
+    }
+    var parts: [str] = []
+    var i = 0
+    while i < max_chars {
+        parts = push(parts, chars[i])
+        i += 1
+    }
+    return Str.join(parts, "")
+}
+
+// Pure UTF-8-safe truncation for picker rows supporting End (abc…), Middle (ab…yz), and Start (…xyz).
+pub fn truncate_for_picker(s: str, max_w: i64, mode: PickerTruncMode) -> str {
+    if max_w <= 0 {
+        return ""
+    }
+    let chars = _utf8_chars(s)
+    let n = len(chars)
+    if n <= max_w {
+        return s
+    }
+    if max_w == 1 {
+        return "…"
+    }
+    return match mode {
+        PickerTruncMode.End => {
+            var parts: [str] = []
+            var i = 0
+            while i < max_w - 1 {
+                parts = push(parts, chars[i])
+                i += 1
+            }
+            Str.join(parts, "") + "…"
+        },
+        PickerTruncMode.Start => {
+            let keep = max_w - 1
+            let start_i = n - keep
+            var parts: [str] = []
+            var i = start_i
+            while i < n {
+                parts = push(parts, chars[i])
+                i += 1
+            }
+            "…" + Str.join(parts, "")
+        },
+        PickerTruncMode.Middle => {
+            let avail = max_w - 1
+            let left_n = (avail + 1) / 2
+            let right_n = avail - left_n
+            var left_p: [str] = []
+            var i = 0
+            while i < left_n {
+                left_p = push(left_p, chars[i])
+                i += 1
+            }
+            var right_p: [str] = []
+            var j = n - right_n
+            while j < n {
+                right_p = push(right_p, chars[j])
+                j += 1
+            }
+            Str.join(left_p, "") + "…" + Str.join(right_p, "")
+        },
+    }
+}
+
+// Single AST node range returned by dew-ts node_at (1-based lines, 0-based cols).
+pub struct AstRange {
+    kind: str,
+    name: str,
+    start_line: i64,
+    start_col: i64,
+    end_line: i64,
+    end_col: i64,
+}
+
+// 2-pane split view orientation & secondary tab index (active pane is always ctx.active_tab / ctx.buf).
+pub enum SplitDir {
+    Vertical,
+    Horizontal,
+}
+
+pub struct SplitPane {
+    dir: SplitDir,
+    other_tab: i64,
+}
+
+// Single autocomplete candidate (from LSP textDocument/completion or SQLite AST fallback).
+pub struct CompletionItem {
+    label: str,
+    insert_text: str,
+    detail: str,
+    kind: str,
+}
+
+// Single cross-file text replacement (0-based rows & cols, from LSP textDocument/rename or AST rename).
+pub struct FileTextEdit {
+    path: str,
+    start_row: i64,
+    start_col: i64,
+    end_row: i64,
+    end_col: i64,
+    new_text: str,
+}
+
+// Pure RFC 4648 Base64 encoder for OSC-52 system clipboard sequences.
+pub fn base64_encode(raw: str) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = len(raw)
+    if n == 0 {
+        return ""
+    }
+    var out: [str] = []
+    var i = 0
+    while i < n {
+        let b0 = Str.byte_at(raw, i)
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 {
+            Str.byte_at(raw, i + 1)
+        } else {
+            0
+        }
+        let b2 = if has2 {
+            Str.byte_at(raw, i + 2)
+        } else {
+            0
+        }
+        let c0 = b0 / 4
+        let c1 = ((b0 % 4) * 16) + (b1 / 16)
+        let c2 = ((b1 % 16) * 4) + (b2 / 64)
+        let c3 = b2 % 64
+        out = push(out, Str.substr(alphabet, c0, 1))
+        out = push(out, Str.substr(alphabet, c1, 1))
+        out = push(out, if has1 {
+            Str.substr(alphabet, c2, 1)
+        } else {
+            "="
+        })
+        out = push(out, if has2 {
+            Str.substr(alphabet, c3, 1)
+        } else {
+            "="
+        })
+        i += 3
+    }
+    return Str.join(out, "")
+}
+
+// One open buffer tab inside the multi-buffer workspace (each keeps its own COW branching undo tree!).
+pub struct BufferTab {
+    buf: buffer.Buffer,
+    hist: history.History,
+    scroll_row: i64,
+    scroll_col: i64,
+}
+
+// Total visual column width of a single buffer line with tab expansion.
+pub fn line_visual_len(line: str, tabstop: i64) -> i64 {
+    return buffer.byte_to_visual_col(line, len(line), tabstop)
+}
+
+// Compute effective wrap layout parameters for a pane of width `content_w` and wrap prefix `showbreak`.
+// Returns (first_row_w, continuation_row_w, effective_showbreak, effective_showbreak_width).
+// Guarantees first_row_w >= 1 and continuation_row_w >= 1 so wrapping always terminates.
+pub fn wrap_metrics(content_w: i64, showbreak: str) -> (i64, i64, str, i64) {
+    let first_w = if content_w < 1 {
+        1
+    } else {
+        content_w
+    }
+    let raw_sb_w = utf8_char_count(showbreak)
+    let max_sb_w = if first_w > 1 {
+        first_w - 1
+    } else {
+        0
+    }
+    let eff_sb_w = if raw_sb_w > max_sb_w {
+        max_sb_w
+    } else {
+        raw_sb_w
+    }
+    let eff_sb = if eff_sb_w == 0 {
+        ""
+    } else if eff_sb_w == raw_sb_w {
+        showbreak
+    } else {
+        utf8_prefix(showbreak, eff_sb_w)
+    }
+    let cont_w = first_w - eff_sb_w
+    return (first_w, cont_w, eff_sb, eff_sb_w)
+}
+
+// Map a logical visual column inside a wrapped line to (sub_row, col_offset_from_gutter).
+pub fn wrap_vis_col_pos(vis_col: i64, first_w: i64, cont_w: i64, sb_w: i64) -> (i64, i64) {
+    let vc = if vis_col < 0 {
+        0
+    } else {
+        vis_col
+    }
+    let fw = if first_w < 1 {
+        1
+    } else {
+        first_w
+    }
+    let cw = if cont_w < 1 {
+        1
+    } else {
+        cont_w
+    }
+    if vc < fw {
+        return (0, vc)
+    }
+    let rem = vc - fw
+    let sub_row = 1 + (rem / cw)
+    let col_in_row = sb_w + (rem % cw)
+    return (sub_row, col_in_row)
+}
+
+// Return (start_visual_col, max_visual_width) for a given wrapped sub_row of a line.
+pub fn wrap_sub_row_range(sub_row: i64, first_w: i64, cont_w: i64) -> (i64, i64) {
+    let fw = if first_w < 1 {
+        1
+    } else {
+        first_w
+    }
+    let cw = if cont_w < 1 {
+        1
+    } else {
+        cont_w
+    }
+    if sub_row <= 0 {
+        return (0, fw)
+    }
+    return (fw + (sub_row - 1) * cw, cw)
+}
+
+// Number of visual screen rows occupied by a wrapped line of visual length `line_vis_len`.
+pub fn wrapped_line_rows(line_vis_len: i64, first_w: i64, cont_w: i64, min_rows: i64) -> i64 {
+    let fw = if first_w < 1 {
+        1
+    } else {
+        first_w
+    }
+    let cw = if cont_w < 1 {
+        1
+    } else {
+        cont_w
+    }
+    let base = if line_vis_len <= fw {
+        1
+    } else {
+        1 + ((line_vis_len - fw + cw - 1) / cw)
+    }
+    return if base < min_rows {
+        min_rows
+    } else {
+        base
+    }
+}
+
+// When a single wrapped line is taller than the viewport and sits at scroll_row,
+// return the starting sub_row so the cursor's sub_row remains visible.
+pub fn wrap_start_sub_row(cur_r: i64, view_scroll: i64, cur_sub: i64, active_rows: i64) -> i64 {
+    let vh = if active_rows < 1 {
+        1
+    } else {
+        active_rows
+    }
+    if cur_r == view_scroll && cur_sub >= vh {
+        return cur_sub - vh + 1
+    }
+    return 0
+}
+
+// Clamp horizontal scroll_col for unwrapped mode so cur_vis_col is always inside [sc, sc + cw - 1].
+pub fn clamp_scroll_col(scroll_col: i64, cur_vis_col: i64, line_vis_len: i64, content_w: i64, sidescrolloff: i64) -> i64 {
+    let cw = if content_w < 1 {
+        1
+    } else {
+        content_w
+    }
+    let vc = if cur_vis_col < 0 {
+        0
+    } else {
+        cur_vis_col
+    }
+    let sso = if sidescrolloff < 0 {
+        0
+    } else if sidescrolloff * 2 >= cw {
+        (cw - 1) / 2
+    } else {
+        sidescrolloff
+    }
+    var sc = if scroll_col < 0 {
+        0
+    } else {
+        scroll_col
+    }
+    if vc < sc + sso {
+        // When scrolling left onto a line that fits completely on screen, snap cleanly to col 0.
+        if line_vis_len < cw && vc + sso < cw {
+            sc = 0
+        } else {
+            sc = vc - sso
+        }
+    }
+    if vc >= sc + cw - sso {
+        sc = vc - cw + sso + 1
+    }
+    if sc < 0 {
+        sc = 0
+    }
+    return sc
+}
+
+// Clamp vertical scroll_row in wrap mode (O(active_rows)) so the cursor's wrapped visual sub-row stays visible.
+pub fn clamp_scroll_wrapped(buf: buffer.Buffer, scroll_row: i64, active_rows: i64, scrolloff: i64, tabstop: i64, content_w: i64, showbreak: str) -> i64 {
+    let total = buffer.line_count(buf)
+    let vh = if active_rows < 1 {
+        1
+    } else {
+        active_rows
+    }
+    let off = if scrolloff < 0 {
+        0
+    } else if scrolloff * 2 >= vh {
+        0
+    } else {
+        scrolloff
+    }
+    let (first_w, cont_w, _, sb_w) = wrap_metrics(content_w, showbreak)
+    let cur_r = buf.cursor.row
+    let cur_line = buffer.line_at(buf, cur_r)
+    let cur_vc = buffer.byte_to_visual_col(cur_line, buf.cursor.col, tabstop)
+    let (cur_sub, _) = wrap_vis_col_pos(cur_vc, first_w, cont_w, sb_w)
+    var sr = if scroll_row < 0 {
+        0
+    } else if total > 0 && scroll_row >= total {
+        total - 1
+    } else {
+        scroll_row
+    }
+    if cur_r < sr {
+        sr = cur_r
+    }
+    // Since each logical line uses >= 1 visual row, sr cannot be more than vh - 1 lines above cur_r.
+    if cur_r - sr >= vh {
+        sr = cur_r - vh + 1
+    }
+    var rows_above = cur_sub
+    var r = sr
+    while r < cur_r {
+        let lv = line_visual_len(buffer.line_at(buf, r), tabstop)
+        rows_above += wrapped_line_rows(lv, first_w, cont_w, 1)
+        r += 1
+    }
+    while rows_above < off && sr > 0 {
+        let prev_lv = line_visual_len(buffer.line_at(buf, sr - 1), tabstop)
+        let prev_h = wrapped_line_rows(prev_lv, first_w, cont_w, 1)
+        if rows_above + prev_h >= vh {
+            break
+        }
+        sr -= 1
+        rows_above += prev_h
+    }
+    while sr < cur_r && rows_above >= vh - off {
+        let top_lv = line_visual_len(buffer.line_at(buf, sr), tabstop)
+        let top_h = wrapped_line_rows(top_lv, first_w, cont_w, 1)
+        if rows_above < vh && rows_above - top_h < off {
+            break
+        }
+        rows_above -= top_h
+        sr += 1
+    }
+    while sr < cur_r && rows_above >= vh {
+        let top_lv = line_visual_len(buffer.line_at(buf, sr), tabstop)
+        let top_h = wrapped_line_rows(top_lv, first_w, cont_w, 1)
+        rows_above -= top_h
+        sr += 1
+    }
+    // Pull scroll_row up if EOF leaves unnecessary empty space and earlier lines fit cleanly.
+    var vis_from_sr = 0
+    var rr = sr
+    while rr < total && vis_from_sr < vh {
+        let lv = line_visual_len(buffer.line_at(buf, rr), tabstop)
+        let min_r = if rr == cur_r {
+            cur_sub + 1
+        } else {
+            1
+        }
+        vis_from_sr += wrapped_line_rows(lv, first_w, cont_w, min_r)
+        rr += 1
+    }
+    while sr > 0 && vis_from_sr < vh {
+        let prev_lv = line_visual_len(buffer.line_at(buf, sr - 1), tabstop)
+        let prev_h = wrapped_line_rows(prev_lv, first_w, cont_w, 1)
+        if vis_from_sr + prev_h > vh {
+            break
+        }
+        sr -= 1
+        vis_from_sr += prev_h
+    }
+    if sr < 0 {
+        sr = 0
+    }
+    return sr
+}
+
+// Map a mouse click at pane-relative screen row `click_rel_r` and terminal column `click_col` to (doc_row, byte_col).
+pub fn screen_click_to_doc_pos(buf: buffer.Buffer, scroll_row: i64, scroll_col: i64, active_rows: i64, content_w: i64, gutter_w: i64, click_rel_r: i64, click_col: i64, wrap: bool, showbreak: str, tabstop: i64) -> (i64, i64) {
+    let total = buffer.line_count(buf)
+    let text_x = if click_col >= gutter_w {
+        click_col - gutter_w
+    } else {
+        0
+    }
+    if !wrap {
+        let raw_r = scroll_row + click_rel_r
+        let target_row = if raw_r < 0 {
+            0
+        } else if raw_r >= total {
+            total - 1
+        } else {
+            raw_r
+        }
+        let vis_col = scroll_col + text_x
+        let target_col = buffer.visual_to_byte_col(buffer.line_at(buf, target_row), vis_col, tabstop)
+        return (target_row, target_col)
+    }
+    let (first_w, cont_w, _, sb_w) = wrap_metrics(content_w, showbreak)
+    let cur_line = buffer.line_at(buf, buf.cursor.row)
+    let cur_vc = buffer.byte_to_visual_col(cur_line, buf.cursor.col, tabstop)
+    let (cur_sub, _) = wrap_vis_col_pos(cur_vc, first_w, cont_w, sb_w)
+    let start_sub = wrap_start_sub_row(buf.cursor.row, scroll_row, cur_sub, active_rows)
+    var doc_r = if scroll_row < 0 {
+        0
+    } else {
+        scroll_row
+    }
+    var sub_r = start_sub
+    var screen_i = 0
+    while doc_r < total && screen_i < click_rel_r {
+        let lv = line_visual_len(buffer.line_at(buf, doc_r), tabstop)
+        let min_r = if doc_r == buf.cursor.row {
+            cur_sub + 1
+        } else {
+            1
+        }
+        let n_subs = wrapped_line_rows(lv, first_w, cont_w, min_r)
+        if sub_r + 1 < n_subs {
+            sub_r += 1
+        } else {
+            doc_r += 1
+            sub_r = 0
+        }
+        screen_i += 1
+    }
+    if doc_r >= total {
+        let last_r = total - 1
+        let last_line = buffer.line_at(buf, last_r)
+        return (last_r, len(last_line))
+    }
+    let (s_start, s_w) = wrap_sub_row_range(sub_r, first_w, cont_w)
+    let off = if sub_r == 0 {
+        if text_x >= s_w {
+            s_w - 1
+        } else {
+            text_x
+        }
+    } else {
+        let raw_off = if text_x > sb_w {
+            text_x - sb_w
+        } else {
+            0
+        }
+        if raw_off >= s_w {
+            s_w - 1
+        } else {
+            raw_off
+        }
+    }
+    let vis_col = s_start + off
+    let target_col = buffer.visual_to_byte_col(buffer.line_at(buf, doc_r), vis_col, tabstop)
+    return (doc_r, target_col)
+}
+
+// Display-line vertical motion (gj / gk): moves by visual wrapped rows when `wrap` is enabled.
+pub fn move_visual_row(buf: buffer.Buffer, delta: i64, content_w: i64, wrap: bool, showbreak: str, tabstop: i64) -> buffer.Buffer {
+    if delta == 0 {
+        return buf
+    }
+    if !wrap {
+        return if delta > 0 {
+            buffer.move_down(buf, delta, false)
+        } else {
+            buffer.move_up(buf, -delta, false)
+        }
+    }
+    let (first_w, cont_w, _, sb_w) = wrap_metrics(content_w, showbreak)
+    let total = buffer.line_count(buf)
+    let steps = if delta > 0 {
+        delta
+    } else {
+        -delta
+    }
+    let forward = delta > 0
+    var b = buf
+    var step = 0
+    while step < steps {
+        let line = buffer.line_at(b, b.cursor.row)
+        let lv = line_visual_len(line, tabstop)
+        let cur_vc = buffer.byte_to_visual_col(line, b.cursor.col, tabstop)
+        let (cur_sub, col_in_row) = wrap_vis_col_pos(cur_vc, first_w, cont_w, sb_w)
+        let total_subs = wrapped_line_rows(lv, first_w, cont_w, 1)
+        if forward {
+            if cur_sub + 1 < total_subs {
+                let (s_start, s_w) = wrap_sub_row_range(cur_sub + 1, first_w, cont_w)
+                let off0 = if col_in_row > sb_w {
+                    col_in_row - sb_w
+                } else {
+                    0
+                }
+                let off = if off0 >= s_w {
+                    s_w - 1
+                } else {
+                    off0
+                }
+                let target_bc = buffer.visual_to_byte_col(line, s_start + off, tabstop)
+                b = buffer.move_to(b, b.cursor.row, target_bc, false)
+            } else if b.cursor.row + 1 < total {
+                let next_line = buffer.line_at(b, b.cursor.row + 1)
+                let target_vc = if col_in_row >= first_w {
+                    first_w - 1
+                } else {
+                    col_in_row
+                }
+                let target_bc = buffer.visual_to_byte_col(next_line, target_vc, tabstop)
+                b = buffer.move_to(b, b.cursor.row + 1, target_bc, false)
+            } else {
+                break
+            }
+        } else {
+            if cur_sub > 0 {
+                let target_sub = cur_sub - 1
+                let (s_start, s_w) = wrap_sub_row_range(target_sub, first_w, cont_w)
+                let off0 = if target_sub == 0 {
+                    col_in_row
+                } else if col_in_row > sb_w {
+                    col_in_row - sb_w
+                } else {
+                    0
+                }
+                let off = if off0 >= s_w {
+                    s_w - 1
+                } else {
+                    off0
+                }
+                let target_bc = buffer.visual_to_byte_col(line, s_start + off, tabstop)
+                b = buffer.move_to(b, b.cursor.row, target_bc, false)
+            } else if b.cursor.row > 0 {
+                let prev_line = buffer.line_at(b, b.cursor.row - 1)
+                let prev_lv = line_visual_len(prev_line, tabstop)
+                let prev_subs = wrapped_line_rows(prev_lv, first_w, cont_w, 1)
+                let target_sub = prev_subs - 1
+                let (s_start, s_w) = wrap_sub_row_range(target_sub, first_w, cont_w)
+                let off0 = if target_sub == 0 {
+                    col_in_row
+                } else if col_in_row > sb_w {
+                    col_in_row - sb_w
+                } else {
+                    0
+                }
+                let off = if off0 >= s_w {
+                    s_w - 1
+                } else {
+                    off0
+                }
+                let target_bc = buffer.visual_to_byte_col(prev_line, s_start + off, tabstop)
+                b = buffer.move_to(b, b.cursor.row - 1, target_bc, false)
+            } else {
+                break
+            }
+        }
+        step += 1
+    }
+    return b
+}
+
+// Display-line start/end motion (g0 / g$): jumps to first or last visual column of current wrapped row.
+pub fn move_visual_line_edge(buf: buffer.Buffer, to_end: bool, content_w: i64, wrap: bool, showbreak: str, tabstop: i64) -> buffer.Buffer {
+    if !wrap {
+        return if to_end {
+            buffer.move_line_end(buf, false)
+        } else {
+            buffer.move_line_start(buf)
+        }
+    }
+    let (first_w, cont_w, _, sb_w) = wrap_metrics(content_w, showbreak)
+    let line = buffer.line_at(buf, buf.cursor.row)
+    let lv = line_visual_len(line, tabstop)
+    let cur_vc = buffer.byte_to_visual_col(line, buf.cursor.col, tabstop)
+    let (cur_sub, _) = wrap_vis_col_pos(cur_vc, first_w, cont_w, sb_w)
+    let (s_start, s_w) = wrap_sub_row_range(cur_sub, first_w, cont_w)
+    let target_vc = if to_end {
+        let max_row_vc = s_start + s_w - 1
+        let max_line_vc = if lv > 0 {
+            lv - 1
+        } else {
+            0
+        }
+        if max_row_vc < max_line_vc {
+            max_row_vc
+        } else {
+            max_line_vc
+        }
+    } else {
+        s_start
+    }
+    let target_bc = buffer.visual_to_byte_col(line, target_vc, tabstop)
+    return buffer.move_to(buf, buf.cursor.row, target_bc, false)
+}
+
+// Pure case-insensitive subsequence fuzzy scorer (higher is better; -1 means no match).
+pub fn fuzzy_score(query_raw: str, candidate_raw: str) -> i64 {
+    let q = Str.lower(Str.trim(query_raw))
+    if q == "" {
+        return 1
+    }
+    let c = Str.lower(candidate_raw)
+    let qn = len(q)
+    let cn = len(c)
+    if qn > cn {
+        return -1
+    }
+    var qi = 0
+    var ci = 0
+    var score = 0
+    var consecutive = 0
+    while qi < qn && ci < cn {
+        let qb = Str.byte_at(q, qi)
+        let cb = Str.byte_at(c, ci)
+        if qb == cb {
+            score += 10
+            if consecutive > 0 {
+                score += consecutive * 6
+            }
+            // Bonus for matching at start or after path/word boundary ('/', '_', '-', '.', ' ')
+            if ci == 0 {
+                score += 18
+            } else {
+                let prev = Str.byte_at(c, ci - 1)
+                if prev == 47 || prev == 95 || prev == 45 || prev == 46 || prev == 32 {
+                    score += 15
+                }
+            }
+            consecutive += 1
+            qi += 1
+        } else {
+            consecutive = 0
+        }
+        ci += 1
+    }
+    if qi < qn {
+        return -1
+    }
+    // Mild preference for shorter exact paths
+    let penalty = cn / 4
+    return if score - penalty > 1 {
+        score - penalty
+    } else {
+        1
+    }
+}
+
+pub fn filter_picker_items(items: [PickerItem], query: str, max_items: i64) -> [PickerItem] {
+    let trimmed = Str.trim(query)
+    if trimmed == "" {
+        return Array.take(items, max_items)
+    }
+    var scored: [(i64, PickerItem)] = []
+    for item in items {
+        let s1 = fuzzy_score(trimmed, item.title)
+        let s2 = fuzzy_score(trimmed, item.subtitle)
+        let best = if s1 >= s2 {
+            s1
+        } else {
+            s2
+        }
+        if best > 0 {
+            scored = push(scored, (best, item))
+        }
+    }
+    let sorted = Array.sort_by(scored, |a, b| if a.0 > b.0 {
+        -1
+    } else if a.0 < b.0 {
+        1
+    } else {
+        0
+    })
+    var out: [PickerItem] = []
+    var i = 0
+    while i < len(sorted) && i < max_items {
+        out = push(out, sorted[i].1)
+        i += 1
+    }
+    return out
+}
+
+expect {
+    fuzzy_score("mod", "src/core/modal.mz") > fuzzy_score("mod", "src/main_old_data.mz")
+}
+
+expect {
+    fuzzy_score("xyz", "src/core/modal.mz") == -1
+}
+
+expect {
+    let items = [PickerItem {
+        title: "src/main.mz",
+        subtitle: "",
+        path: "src/main.mz",
+        line: 1,
+        col: 0,
+    }, PickerItem {
+        title: "src/core/modal.mz",
+        subtitle: "",
+        path: "src/core/modal.mz",
+        line: 1,
+        col: 0,
+    }, PickerItem {
+        title: "src/core/buffer.mz",
+        subtitle: "",
+        path: "src/core/buffer.mz",
+        line: 1,
+        col: 0,
+    }]
+    let res = filter_picker_items(items, "mdl", 10)
+    len(res) == 1 && res[0].title == "src/core/modal.mz"
+}
+
+expect {
+    // Wrap metrics and sub-row coordinate round-trip with showbreak="~" and multi-char UTF-8 showbreak="↪ "
+    let (fw1, cw1, sb1, sbw1) = wrap_metrics(10, "~")
+    let (sr1, col1) = wrap_vis_col_pos(10, fw1, cw1, sbw1)
+    let (sr2, col2) = wrap_vis_col_pos(19, fw1, cw1, sbw1)
+    let rows_19 = wrapped_line_rows(19, fw1, cw1, 1)
+    let rows_20 = wrapped_line_rows(20, fw1, cw1, 1)
+    let (fw2, cw2, sb2, sbw2) = wrap_metrics(10, "↪ ")
+    fw1 == 10 && cw1 == 9 && sb1 == "~" && sbw1 == 1 && sr1 == 1 && col1 == 1 && sr2 == 2 && col2 == 1 && rows_19 == 2 && rows_20 == 3 && fw2 == 10 && cw2 == 8 && sb2 == "↪ " && sbw2 == 2
+}
+
+expect {
+    // Horizontal scroll clamping keeps cursor in [sc, sc + cw - 1] and snaps back to 0 on short lines
+    let sc1 = clamp_scroll_col(0, 35, 80, 20, 0)
+    let sc2 = clamp_scroll_col(sc1, 34, 80, 20, 0)
+    let sc3 = clamp_scroll_col(sc1, 5, 10, 20, 0)
+    sc1 == 16 && sc2 == 16 && sc3 == 0
+}

@@ -1,0 +1,864 @@
+import ast_db
+import core.ast_diff
+import core.concept_brain
+import std.Fs
+import std.Io
+import std.Json
+import std.Map
+import std.Math
+import std.Os
+import std.Str
+import std.Time
+
+pub struct CachedBrain {
+    head_key: str,
+    brain: concept_brain.ConceptBrain,
+    boot_ms: i64,
+}
+
+fn _is_source_file(p: str) -> bool {
+    if len(p) == 0 {
+        return false
+    }
+    if Str.ends_with(p, ".wasm") || Str.ends_with(p, ".png") || Str.ends_with(p, ".jpg") || Str.ends_with(p, ".lock") || Str.ends_with(p, ".db") || Str.ends_with(p, ".o") || Str.ends_with(p, ".a") || Str.ends_with(p, ".so") || Str.ends_with(p, ".pyc") {
+        return false
+    }
+    if Str.contains(p, "package-lock") || Str.contains(p, ".DS_Store") || Str.starts_with(p, ".dew/") || Str.starts_with(p, ".maza/") || Str.starts_with(p, ".git/") {
+        return false
+    }
+    return true
+}
+
+fn _rel_from_abs(root_dir: str, p: str) -> str {
+    let pref = "${root_dir}/"
+    if Str.starts_with(p, pref) {
+        return Str.substr(p, len(pref), len(p) - len(pref))
+    }
+    return p
+}
+
+pub fn workspace_head_key!(root_dir: str) -> str {
+    var head = "nogit"
+    match Os.exec!("git", ["-C", root_dir, "rev-parse", "HEAD"]) {
+        Result.Ok(r) => {
+            if r.status == 0 {
+                head = Str.trim(r.stdout)
+            }
+        },
+        Result.Err(_) => {},
+    }
+    // Include untracked/status file list so brand-new files created mid-session invalidate the cache cleanly
+    match Os.exec!("git", ["-C", root_dir, "ls-files", "--others", "--exclude-standard"]) {
+        Result.Ok(r) => {
+            if r.status == 0 {
+                let extra = Str.trim(r.stdout)
+                if extra != "" {
+                    return "${head}|${len(extra)}|${Str.substr(extra, 0, Math.min_i64(len(extra), 120))}"
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return head
+}
+
+fn _list_project_files!(root_dir: str) -> [str] {
+    var out: [str] = []
+    var seen: Map<str, bool> = Map.new()
+    // 1. Prioritize recently-active files from git history first (so 5,000-file monorepos never drop active code at MAX_FILES=512!)
+    match Os.exec!("git", ["-C", root_dir, "log", "-n", "200", "--no-merges", "--format=", "--name-only"]) {
+        Result.Ok(r) => {
+            if r.status == 0 {
+                for ln in Str.lines(r.stdout) {
+                    let rel = Str.trim(ln)
+                    if _is_source_file(rel) && !Map.has(seen, rel) && len(out) < concept_brain.MAX_FILES {
+                        if Fs.is_file!("${root_dir}/${rel}") {
+                            seen = Map.set(seen, rel, true)
+                            out = push(out, rel)
+                        }
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    // 2. Include brand-new untracked source files in working tree
+    match Os.exec!("git", ["-C", root_dir, "ls-files", "--others", "--exclude-standard"]) {
+        Result.Ok(r) => {
+            if r.status == 0 {
+                for ln in Str.lines(r.stdout) {
+                    let rel = Str.trim(ln)
+                    if _is_source_file(rel) && !Map.has(seen, rel) && len(out) < concept_brain.MAX_FILES {
+                        seen = Map.set(seen, rel, true)
+                        out = push(out, rel)
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    // 3. Fill remaining slots from tracked git ls-files
+    match Os.exec!("git", ["-C", root_dir, "ls-files"]) {
+        Result.Ok(r) => {
+            if r.status == 0 {
+                for ln in Str.lines(r.stdout) {
+                    let rel = Str.trim(ln)
+                    if _is_source_file(rel) && !Map.has(seen, rel) && len(out) < concept_brain.MAX_FILES {
+                        seen = Map.set(seen, rel, true)
+                        out = push(out, rel)
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    if len(out) > 0 {
+        return out
+    }
+    let opts = Fs.walk_options()
+        |> Fs.walk_respect_gitignore(true)
+        |> Fs.walk_ignore_dirs([".git", ".maza", ".dew", "node_modules", "target", ".cache", "__pycache__", ".venv", "venv", "dist", "build"])
+        |> Fs.walk_max_entries(concept_brain.MAX_FILES * 2)
+        |> Fs.walk_skip_errors(true)
+    match Fs.walk_with!(root_dir, opts) {
+        Result.Ok(entries) => {
+            for e in entries {
+                if len(out) >= concept_brain.MAX_FILES {
+                    break
+                }
+                if e.kind == Fs.EntryKind.File && _is_source_file(e.rel_path) {
+                    out = push(out, e.rel_path)
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+// Build a warmed F32x4 SIMD ConceptBrain from git/filesystem + dew AST (.dew/index.db & .maza/maza.db) + commit history.
+pub fn build_brain!(root_dir: str) -> CachedBrain {
+    let t0 = Time.monotonic_ns!()
+    var b = concept_brain.brain_new()
+    // 1. Register files (works with OR without git!)
+    let rels = _list_project_files!(root_dir)
+    for rel in rels {
+        if b.n_files < concept_brain.MAX_FILES {
+            let body = match Fs.read_file!("${root_dir}/${rel}") {
+                Result.Ok(s) => s,
+                Result.Err(_) => "",
+            }
+            let (nb, _) = concept_brain.register_file(b, rel, body)
+            b = nb
+        }
+    }
+    concept_brain.refresh_idf(b)
+    // 2. Wire real dew AST edges (.dew/index.db + .maza/maza.db + Odin decl-ref fallback)
+    let dew_db = "${root_dir}/.dew/index.db"
+    if Fs.is_file!(dew_db) {
+        let sql_dew = "SELECT f1.path, f2.path, COUNT(DISTINCT e.dst_name) FROM ts_edges e JOIN ts_files f1 ON f1.id = e.file_id JOIN ts_nodes d ON d.name = e.dst_name AND d.is_decl = 1 JOIN ts_files f2 ON f2.id = d.file_id WHERE f1.id != f2.id AND e.kind = 'calls' GROUP BY f1.path, f2.path UNION ALL SELECT f1.path, f2.path, COUNT(DISTINCT r.name) FROM ts_nodes r JOIN ts_files f1 ON f1.id = r.file_id JOIN ts_nodes d ON d.name = r.name AND d.is_decl = 1 JOIN ts_files f2 ON f2.id = d.file_id WHERE f1.id != f2.id AND r.is_ref = 1 AND LENGTH(r.name) >= 4 GROUP BY f1.path, f2.path;"
+        match Os.exec!("sqlite3", [dew_db, sql_dew]) {
+            Result.Ok(r) => {
+                for ln in Str.lines(r.stdout) {
+                    let parts = Str.split(Str.trim(ln), "|")
+                    if len(parts) == 3 {
+                        let a = _rel_from_abs(root_dir, parts[0])
+                        let c = _rel_from_abs(root_dir, parts[1])
+                        let cnt = Str.parse_f64(parts[2])
+                        if cnt > 0.0 && a != c {
+                            b = concept_brain.add_ast_link(b, a, c, Math.min_f64(Math.log(1.0 + cnt) * 0.42, 1.6))
+                        }
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    let maza_db = "${root_dir}/.maza/maza.db"
+    if Fs.is_file!(maza_db) {
+        let sql_maza = "SELECT m1.path, m2.path, COUNT(*) FROM edges e JOIN nodes n1 ON n1.id = e.src_node_id JOIN nodes n2 ON n2.id = e.dst_node_id JOIN modules m1 ON m1.id = n1.module_id JOIN modules m2 ON m2.id = n2.module_id WHERE m1.id != m2.id AND m1.origin = 'project' AND m2.origin = 'project' GROUP BY m1.path, m2.path;"
+        match Os.exec!("sqlite3", [maza_db, sql_maza]) {
+            Result.Ok(r) => {
+                for ln in Str.lines(r.stdout) {
+                    let parts = Str.split(Str.trim(ln), "|")
+                    if len(parts) == 3 {
+                        let a = _rel_from_abs(root_dir, parts[0])
+                        let c = _rel_from_abs(root_dir, parts[1])
+                        let cnt = Str.parse_f64(parts[2])
+                        if cnt > 0.0 && a != c {
+                            b = concept_brain.add_ast_link(b, a, c, Math.min_f64(Math.log(1.0 + cnt) * 0.30, 1.6))
+                        }
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    // 3. Replay recent chronological commits (last 150 non-merge commits, skip >25-file bulk imports)
+    match Os.exec!("git", ["-C", root_dir, "log", "-n", "150", "--reverse", "--no-merges", "--format=COMMIT:%s", "--name-only"]) {
+        Result.Ok(r) => {
+            if r.status == 0 {
+                var cur_msg = ""
+                var cur_files: [str] = []
+                var has_cur = false
+                for ln in Str.lines(r.stdout) {
+                    let t = Str.trim(ln)
+                    if Str.starts_with(t, "COMMIT:") {
+                        if has_cur && len(cur_files) >= 1 && len(cur_files) <= 25 {
+                            b = concept_brain.observe_commit(b, cur_msg, cur_files)
+                        }
+                        cur_msg = Str.substr(t, 7, len(t) - 7)
+                        cur_files = []
+                        has_cur = true
+                    } else if len(t) > 0 && has_cur && _is_source_file(t) {
+                        cur_files = push(cur_files, t)
+                    }
+                }
+                if has_cur && len(cur_files) >= 1 && len(cur_files) <= 25 {
+                    b = concept_brain.observe_commit(b, cur_msg, cur_files)
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    let boot_ms = (Time.monotonic_ns!() - t0) / 1000000
+    return CachedBrain {
+        head_key: workspace_head_key!(root_dir),
+        brain: b,
+        boot_ms: boot_ms,
+    }
+}
+
+// Query ~/.local/share/sh2/sh2.db for recent passing build/test/check commands run in this repo!
+fn _load_sh2_verify_cmds!(root_dir: str) -> [str] {
+    var out: [str] = []
+    if !Os.has_env!("HOME") {
+        return out
+    }
+    let sh2_db = "${Os.env!("HOME")}/.local/share/sh2/sh2.db"
+    if !Fs.is_file!(sh2_db) {
+        return out
+    }
+    let escaped_root = Str.replace(root_dir, "'", "''")
+    let sql_cmd = "SELECT cmd FROM CommandRun WHERE cwd = '${escaped_root}' AND exit_code = 0 AND LENGTH(cmd) <= 120 AND cmd NOT LIKE '%/tmp/%' AND cmd NOT LIKE '%cat %' AND (cmd LIKE '%test%' OR cmd LIKE '%check%' OR cmd LIKE '%build%' OR cmd LIKE '%pytest%' OR cmd LIKE '%cargo %' OR cmd LIKE '%npm %' OR cmd LIKE '%tsc%' OR cmd LIKE '%odin check%') GROUP BY cmd ORDER BY MAX(created_at) DESC LIMIT 3;"
+    match Os.exec!("sqlite3", [sh2_db, sql_cmd]) {
+        Result.Ok(r) => {
+            if r.status == 0 {
+                for ln in Str.lines(r.stdout) {
+                    let t = Str.trim(ln)
+                    if t != "" {
+                        out = push(out, t)
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+fn _excerpt_around(content: str, line1: i64, max_lines: i64) -> str {
+    let lines = Str.lines(content)
+    let n = len(lines)
+    if n == 0 {
+        return ""
+    }
+    let start0 = Math.max_i64(0, line1 - 3)
+    let end0 = Math.min_i64(n, start0 + max_lines)
+    var out: [str] = []
+    var i = start0
+    while i < end0 {
+        out = push(out, "${i + 1}: ${lines[i]}")
+        i += 1
+    }
+    return Str.join(out, "\n")
+}
+
+struct _YaadMem {
+    id: str,
+    trust: str,
+    note: str,
+    anchors: [str],
+}
+
+// Zero-config bridge: if .yaad/yaad.db exists in root_dir, load fresh (SHA-256 verified) pinned/verified memories matching top files or goal!
+fn _load_yaad_memories!(root_dir: str, top_paths: [str], goal: str) -> [_YaadMem] {
+    var out: [_YaadMem] = []
+    let yaad_db = "${root_dir}/.yaad/yaad.db"
+    if !Fs.is_file!(yaad_db) {
+        return out
+    }
+    let sql_m = "SELECT id, trust, REPLACE(REPLACE(note, CHAR(10), ' '), '|', ' ') FROM Memory WHERE trust IN ('pinned','verified') ORDER BY id DESC LIMIT 40;"
+    let m_rows = match Os.exec!("sqlite3", [yaad_db, sql_m]) {
+        Result.Ok(r) => if r.status == 0 {
+            Str.lines(r.stdout)
+        } else {
+            []
+        },
+        Result.Err(_) => [],
+    }
+    if len(m_rows) == 0 {
+        return out
+    }
+    let sql_a = "SELECT mem_id, path, sha256 FROM MemoryAnchor;"
+    let a_rows = match Os.exec!("sqlite3", [yaad_db, sql_a]) {
+        Result.Ok(r) => if r.status == 0 {
+            Str.lines(r.stdout)
+        } else {
+            []
+        },
+        Result.Err(_) => [],
+    }
+    var hash_cache: Map<str, str> = Map.new()
+    let goal_low = Str.lower(goal)
+    for raw in m_rows {
+        let parts = Str.split(Str.trim(raw), "|")
+        if len(parts) < 3 {
+            continue
+        }
+        let mid = parts[0]
+        let trust = parts[1]
+        let note = parts[2]
+        var anchors: [str] = []
+        var stale = false
+        var path_hit = false
+        for ar in a_rows {
+            let ap = Str.split(Str.trim(ar), "|")
+            if len(ap) == 3 && ap[0] == mid {
+                let apath = ap[1]
+                let asha = ap[2]
+                anchors = push(anchors, apath)
+                for tp in top_paths {
+                    if tp == apath {
+                        path_hit = true
+                    }
+                }
+                var cur_h = ""
+                if Map.has(hash_cache, apath) {
+                    cur_h = Map.get_or(hash_cache, apath, "")
+                } else {
+                    cur_h = match Fs.hash_file!("${root_dir}/${apath}") {
+                        Result.Ok(h) => h,
+                        Result.Err(_) => "MISSING",
+                    }
+                    hash_cache = Map.set(hash_cache, apath, cur_h)
+                }
+                if cur_h != asha {
+                    stale = true
+                }
+            }
+        }
+        if stale {
+            continue
+        }
+        var word_hit = false
+        let note_low = Str.lower(note)
+        for w in Str.split(goal_low, " ") {
+            let tw = Str.trim(w)
+            if len(tw) >= 4 && Str.contains(note_low, tw) {
+                word_hit = true
+            }
+        }
+        if path_hit || word_hit || trust == "pinned" {
+            out = push(out, _YaadMem {
+                id: mid,
+                trust: trust,
+                note: note,
+                anchors: anchors,
+            })
+            if len(out) >= 4 {
+                break
+            }
+        }
+    }
+    return out
+}
+
+// ---------- #1: `dew_brief` (Turn-1 & Multi-Anchor Agent Context Pack) ----------
+pub fn run_brief_json!(cb: CachedBrain, root_dir: str, goal: str, top_k: i64, include_excerpts: bool) -> (str, str) {
+    return run_brief_json_with_touched!(cb, root_dir, goal, [], top_k, include_excerpts)
+}
+
+pub fn run_brief_json_with_touched!(cb: CachedBrain, root_dir: str, goal: str, touched: [str], top_k: i64, include_excerpts: bool) -> (str, str) {
+    let t0 = Time.monotonic_ns!()
+    let (entries, comps) = concept_brain.brief_rank_with_touched(cb.brain, goal, touched, top_k)
+    let query_us = (Time.monotonic_ns!() - t0) / 1000
+    let verify_cmds = _load_sh2_verify_cmds!(root_dir)
+    var top_paths: [str] = []
+    for e in entries {
+        top_paths = push(top_paths, e.path)
+    }
+    for t in touched {
+        top_paths = push(top_paths, t)
+    }
+    let yaad_mems = _load_yaad_memories!(root_dir, top_paths, goal)
+    var entry_jsons: [str] = []
+    var text_lines: [str] = ["dew brief — goal: \"${goal}\" (${cb.brain.n_files} files, ${query_us}us F32x4 SIMD)", "", "ENTRY POINTS (jump straight here instead of grepping):"]
+    for idx in len(entries) {
+        let e = entries[idx]
+        let full = ast_db.full_path(e.path, root_dir)
+        let content = match Fs.read_file!(full) {
+            Result.Ok(s) => s,
+            Result.Err(_) => "",
+        }
+        let hits = concept_brain.find_top_hits(content, goal, "", 4)
+        let (ln, sym) = if len(hits) > 0 {
+            (hits[0].line, hits[0].symbol)
+        } else {
+            concept_brain.find_best_anchor(content, goal, "")
+        }
+        let sym_s = if sym != "" {
+            " (${sym})"
+        } else {
+            ""
+        }
+        text_lines = push(text_lines, "  ${idx + 1}. ${e.path}:${ln}${sym_s}  [${e.confidence_pct}% · ${e.reason}]")
+        var hit_jsons: [str] = []
+        for h in hits {
+            let hsym = if h.symbol != "" {
+                " (${h.symbol})"
+            } else {
+                ""
+            }
+            text_lines = push(text_lines, "     L${h.line}${hsym}: ${h.snippet}")
+            hit_jsons = push(hit_jsons, Json.object([Json.entry("line", Json.encode_i64(h.line)), Json.entry("symbol", Json.encode_str(h.symbol)), Json.entry("snippet", Json.encode_str(h.snippet))]))
+        }
+        let excerpt = if include_excerpts && content != "" {
+            _excerpt_around(content, ln, 14)
+        } else {
+            ""
+        }
+        if include_excerpts && excerpt != "" && len(hits) == 0 {
+            for el in Str.lines(excerpt) {
+                text_lines = push(text_lines, "     | ${el}")
+            }
+        }
+        var fields: [Json.Entry] = [Json.entry("path", Json.encode_str(e.path)), Json.entry("line", Json.encode_i64(ln)), Json.entry("symbol", Json.encode_str(sym)), Json.entry("confidence_pct", Json.encode_i64(e.confidence_pct)), Json.entry("reason", Json.encode_str(e.reason)), Json.entry("hits", "[${Str.join(hit_jsons, ",")}]")]
+        if include_excerpts {
+            fields = push(fields, Json.entry("excerpt", Json.encode_str(excerpt)))
+        }
+        entry_jsons = push(entry_jsons, Json.object(fields))
+    }
+    var comp_jsons: [str] = []
+    if len(comps) > 0 {
+        text_lines = push(text_lines, "")
+        text_lines = push(text_lines, "WATCH COMPANIONS (files commonly updated alongside the entry points):")
+        for c in comps {
+            let full = ast_db.full_path(c.path, root_dir)
+            let content = match Fs.read_file!(full) {
+                Result.Ok(s) => s,
+                Result.Err(_) => "",
+            }
+            let (ln, sym) = concept_brain.find_best_anchor(content, goal, "")
+            let sym_s = if sym != "" {
+                " (${sym})"
+            } else {
+                ""
+            }
+            text_lines = push(text_lines, "  - ${c.path}:${ln}${sym_s}  [${c.strength_pct}% · ${c.reason} with ${c.coupled_with}]")
+            comp_jsons = push(comp_jsons, Json.object([Json.entry("path", Json.encode_str(c.path)), Json.entry("line", Json.encode_i64(ln)), Json.entry("symbol", Json.encode_str(sym)), Json.entry("coupled_with", Json.encode_str(c.coupled_with)), Json.entry("strength_pct", Json.encode_i64(c.strength_pct)), Json.entry("reason", Json.encode_str(c.reason))]))
+        }
+    }
+    var mem_jsons: [str] = []
+    if len(yaad_mems) > 0 {
+        text_lines = push(text_lines, "")
+        text_lines = push(text_lines, "YAAD MEMORIES (fresh, SHA-256 verified from .yaad/yaad.db):")
+        for ym in yaad_mems {
+            let anch = if len(ym.anchors) > 0 {
+                "  [anchors: ${Str.join(ym.anchors, ", ")}]"
+            } else {
+                ""
+            }
+            text_lines = push(text_lines, "  - [#${ym.id} ${ym.trust}] ${ym.note}${anch}")
+            var a_js: [str] = []
+            for a in ym.anchors {
+                a_js = push(a_js, Json.encode_str(a))
+            }
+            mem_jsons = push(mem_jsons, Json.object([Json.entry("id", Json.encode_str(ym.id)), Json.entry("trust", Json.encode_str(ym.trust)), Json.entry("note", Json.encode_str(ym.note)), Json.entry("anchors", "[${Str.join(a_js, ",")}]")]))
+        }
+    }
+    var cmd_jsons: [str] = []
+    if len(verify_cmds) > 0 {
+        text_lines = push(text_lines, "")
+        text_lines = push(text_lines, "RECENT PASSING VERIFY COMMANDS (from sh2.db):")
+        for cmd in verify_cmds {
+            text_lines = push(text_lines, "  $ ${cmd}")
+            cmd_jsons = push(cmd_jsons, Json.encode_str(cmd))
+        }
+    }
+    let json_str = Json.object([Json.entry("goal", Json.encode_str(goal)), Json.entry("indexed_files", Json.encode_i64(cb.brain.n_files)), Json.entry("query_us", Json.encode_i64(query_us)), Json.entry("entry_points", "[${Str.join(entry_jsons, ",")}]"), Json.entry("watch_companions", "[${Str.join(comp_jsons, ",")}]"), Json.entry("yaad_memories", "[${Str.join(mem_jsons, ",")}]"), Json.entry("verify_cmds", "[${Str.join(cmd_jsons, ",")}]")])
+    return (json_str, Str.join(text_lines, "\n"))
+}
+
+// ---------- #5: `dew_review_surprise` (Concept Diff Review + Forgotten Companions) ----------
+fn _collect_diff_files!(root_dir: str, git_ref: str, staged: bool) -> ([str], Map<str, str>, str) {
+    var argv: [str] = ["-C", root_dir, "diff", "--numstat"]
+    if staged {
+        argv = push(argv, "--cached")
+    } else if git_ref != "" {
+        argv = push(argv, git_ref)
+    } else {
+        argv = push(argv, "HEAD")
+    }
+    var files: [str] = []
+    var stats: Map<str, str> = Map.new()
+    match Os.exec!("git", argv) {
+        Result.Ok(r) => {
+            if r.status == 0 {
+                for ln in Str.lines(r.stdout) {
+                    let t = Str.trim(ln)
+                    if t == "" {
+                        continue
+                    }
+                    let parts = Str.split(t, "\t")
+                    if len(parts) >= 3 {
+                        let p = parts[len(parts) - 1]
+                        if _is_source_file(p) {
+                            files = push(files, p)
+                            stats = Map.set(stats, p, "+${parts[0]}/-${parts[1]}")
+                        }
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    // Also include untracked new source files when inspecting live working tree
+    if !staged && (git_ref == "" || git_ref == "HEAD") {
+        match Os.exec!("git", ["-C", root_dir, "ls-files", "--others", "--exclude-standard"]) {
+            Result.Ok(r) => {
+                if r.status == 0 {
+                    for ln in Str.lines(r.stdout) {
+                        let p = Str.trim(ln)
+                        if _is_source_file(p) && !Map.has(stats, p) {
+                            files = push(files, p)
+                            stats = Map.set(stats, p, "NEW")
+                        }
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    // Auto-infer goal from commit subject if reviewing a commit range like HEAD~1..HEAD and caller didn't pass --goal
+    var auto_goal = ""
+    if git_ref != "" && git_ref != "HEAD" {
+        let rev = if Str.contains(git_ref, "..") {
+            let parts = Str.split(git_ref, "..")
+            let rhs = parts[len(parts) - 1]
+            if rhs == "" {
+                "HEAD"
+            } else {
+                rhs
+            }
+        } else {
+            "HEAD"
+        }
+        match Os.exec!("git", ["-C", root_dir, "log", "-1", "--format=%s", rev]) {
+            Result.Ok(r) => {
+                if r.status == 0 {
+                    auto_goal = Str.trim(r.stdout)
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return (files, stats, auto_goal)
+}
+
+pub fn run_surprise_json!(cb: CachedBrain, root_dir: str, goal_in: str, git_ref: str, staged: bool, extra_files: [str]) -> (str, str) {
+    let (diff_files, stats, auto_goal) = _collect_diff_files!(root_dir, git_ref, staged)
+    var edited: [str] = diff_files
+    for ef in extra_files {
+        let rel = ast_db.rel_to_root(ef, root_dir)
+        var seen = false
+        for cur in edited {
+            if cur == rel {
+                seen = true
+            }
+        }
+        if !seen && rel != "" {
+            edited = push(edited, rel)
+        }
+    }
+    let goal = if Str.trim(goal_in) != "" {
+        goal_in
+    } else {
+        auto_goal
+    }
+    let t0 = Time.monotonic_ns!()
+    let ranked = concept_brain.surprise_rank(cb.brain, goal, edited)
+    let forgotten = concept_brain.find_forgotten(cb.brain, goal, edited, 4)
+    let query_us = (Time.monotonic_ns!() - t0) / 1000
+    var surp_cnt = 0
+    var not_cnt = 0
+    var exp_cnt = 0
+    for it in ranked {
+        if it.bucket == "SURPRISING" {
+            surp_cnt += 1
+        } else if it.bucket == "NOTABLE" {
+            not_cnt += 1
+        } else {
+            exp_cnt += 1
+        }
+    }
+    var text_lines: [str] = ["dew surprise — Concept Review (${len(edited)} changed files, ${query_us}us F32x4 SIMD)", "  Goal: ${if goal != "" {
+        "\"${goal}\""
+    } else {
+        "(none — scoring by diff cluster cohesion)"
+    }}", "  Summary: ${surp_cnt} SURPRISING (review first) · ${not_cnt} notable · ${exp_cnt} expected · ${len(forgotten)} possibly forgotten"]
+    var item_jsons: [str] = []
+    if len(ranked) == 0 {
+        text_lines = push(text_lines, "\n  (no changed files found for ref '${if staged {
+            "--staged"
+        } else if git_ref != "" {
+            git_ref
+        } else {
+            "HEAD"
+        }}')")
+    } else {
+        text_lines = push(text_lines, "")
+        for it in ranked {
+            let st = Map.get_or(stats, it.path, "edit")
+            let icon = if it.bucket == "SURPRISING" {
+                "⚠ SURPRISING"
+            } else if it.bucket == "NOTABLE" {
+                "• notable   "
+            } else {
+                "✓ expected  "
+            }
+            text_lines = push(text_lines, "  ${icon} [${it.surprise_pct}% · ae=${it.ae_anomaly_pct}%] ${it.path} (${st}) — ${it.reason}")
+            item_jsons = push(item_jsons, Json.object([Json.entry("path", Json.encode_str(it.path)), Json.entry("bucket", Json.encode_str(it.bucket)), Json.entry("surprise_pct", Json.encode_i64(it.surprise_pct)), Json.entry("goal_fit_pct", Json.encode_i64(it.goal_fit_pct)), Json.entry("cluster_fit_pct", Json.encode_i64(it.cluster_fit_pct)), Json.entry("ae_anomaly_pct", Json.encode_i64(it.ae_anomaly_pct)), Json.entry("diff_stat", Json.encode_str(st)), Json.entry("reason", Json.encode_str(it.reason))]))
+        }
+    }
+    var forgot_jsons: [str] = []
+    if len(forgotten) > 0 {
+        text_lines = push(text_lines, "")
+        text_lines = push(text_lines, "POSSIBLY FORGOTTEN COMPANIONS (strongly coupled to this diff, untouched):")
+        for f in forgotten {
+            let full = ast_db.full_path(f.path, root_dir)
+            let content = match Fs.read_file!(full) {
+                Result.Ok(s) => s,
+                Result.Err(_) => "",
+            }
+            let (ln, sym) = concept_brain.find_best_anchor(content, goal, "")
+            let sym_s = if sym != "" {
+                " (${sym})"
+            } else {
+                ""
+            }
+            text_lines = push(text_lines, "  ? ${f.path}:${ln}${sym_s}  [${f.strength_pct}% · ${f.reason}]")
+            forgot_jsons = push(forgot_jsons, Json.object([Json.entry("path", Json.encode_str(f.path)), Json.entry("line", Json.encode_i64(ln)), Json.entry("symbol", Json.encode_str(sym)), Json.entry("coupled_with", Json.encode_str(f.coupled_with)), Json.entry("strength_pct", Json.encode_i64(f.strength_pct)), Json.entry("reason", Json.encode_str(f.reason))]))
+        }
+    }
+    let json_str = Json.object([Json.entry("goal", Json.encode_str(goal)), Json.entry("changed_count", Json.encode_i64(len(edited))), Json.entry("surprising_count", Json.encode_i64(surp_cnt)), Json.entry("notable_count", Json.encode_i64(not_cnt)), Json.entry("expected_count", Json.encode_i64(exp_cnt)), Json.entry("query_us", Json.encode_i64(query_us)), Json.entry("files", "[${Str.join(item_jsons, ",")}]"), Json.entry("possibly_forgotten", "[${Str.join(forgot_jsons, ",")}]")])
+    return (json_str, Str.join(text_lines, "\n"))
+}
+
+// ---------- Smart Risk-Sorted Semantic Diff (`dew diff --smart [--compact] [--goal "..."]`) ----------
+pub fn format_smart_diff!(cb: CachedBrain, root_dir: str, ref_label: str, goal: str, compact: bool, items: [ast_diff.DiffItem]) -> (str, str) {
+    if len(items) == 0 {
+        let msg = "dew diff --smart (${ref_label}): no semantic AST changes"
+        let j = Json.object([Json.entry("ref", Json.encode_str(ref_label)), Json.entry("change_count", Json.encode_i64(0)), Json.entry("changes", "[]"), Json.entry("possibly_forgotten", "[]")])
+        return (j, msg)
+    }
+    // Collect unique changed file paths in this semantic diff
+    var changed_paths: [str] = []
+    for it in items {
+        let p = if it.new_path != "" {
+            it.new_path
+        } else {
+            it.old_path
+        }
+        var seen = false
+        for cp in changed_paths {
+            if cp == p {
+                seen = true
+            }
+        }
+        if !seen && p != "" {
+            changed_paths = push(changed_paths, p)
+        }
+    }
+    let t0 = Time.monotonic_ns!()
+    let ranked_files = concept_brain.surprise_rank(cb.brain, goal, changed_paths)
+    let forgotten = concept_brain.find_forgotten(cb.brain, goal, changed_paths, 4)
+    let query_us = (Time.monotonic_ns!() - t0) / 1000
+    var text_lines: [str] = ["dew diff --smart (${ref_label}) — ${len(items)} semantic change(s) across ${len(changed_paths)} file(s) [${query_us}us F32x4 Diff Autoencoder]"]
+    if goal != "" {
+        text_lines = push(text_lines, "  Goal: \"${goal}\"")
+    }
+    var item_jsons: [str] = []
+    var collapsed_expected = 0
+    // Emit changes ordered by file surprise descending (weirdest files & SIG changes first!)
+    for rf in ranked_files {
+        var file_items: [ast_diff.DiffItem] = []
+        for it in items {
+            let p = if it.new_path != "" {
+                it.new_path
+            } else {
+                it.old_path
+            }
+            if p == rf.path {
+                file_items = push(file_items, it)
+            }
+        }
+        if len(file_items) == 0 {
+            continue
+        }
+        let icon = if rf.bucket == "SURPRISING" {
+            "⚠ SURPRISING"
+        } else if rf.bucket == "NOTABLE" {
+            "• notable"
+        } else {
+            "✓ expected"
+        }
+        if compact && rf.bucket == "EXPECTED" {
+            var body_only = 0
+            var kept: [ast_diff.DiffItem] = []
+            for it in file_items {
+                if it.kind == ast_diff.DiffKind.BodyChanged {
+                    body_only += 1
+                    collapsed_expected += 1
+                } else {
+                    kept = push(kept, it)
+                }
+            }
+            text_lines = push(text_lines, "\n  ${icon} [${rf.surprise_pct}% · ae=${rf.ae_anomaly_pct}%] ${rf.path} (${len(file_items)} change(s); ${body_only} expected body edit(s) collapsed) — ${rf.reason}")
+            for it in kept {
+                let tag = ast_diff.diff_kind_tag(it.kind)
+                let ln = if it.new_line > 0 {
+                    it.new_line
+                } else {
+                    it.old_line
+                }
+                text_lines = push(text_lines, "    [${tag}] :${ln}  ${it.name} (${it.decl_kind}) — ${it.detail}")
+                item_jsons = push(item_jsons, Json.object([Json.entry("bucket", Json.encode_str(rf.bucket)), Json.entry("surprise_pct", Json.encode_i64(rf.surprise_pct)), Json.entry("ae_anomaly_pct", Json.encode_i64(rf.ae_anomaly_pct)), Json.entry("change", Json.encode_str(tag)), Json.entry("path", Json.encode_str(rf.path)), Json.entry("line", Json.encode_i64(ln)), Json.entry("name", Json.encode_str(it.name)), Json.entry("decl_kind", Json.encode_str(it.decl_kind)), Json.entry("detail", Json.encode_str(it.detail))]))
+            }
+        } else {
+            text_lines = push(text_lines, "\n  ${icon} [${rf.surprise_pct}% · ae=${rf.ae_anomaly_pct}%] ${rf.path} — ${rf.reason}")
+            for it in file_items {
+                let tag = ast_diff.diff_kind_tag(it.kind)
+                let ln = if it.new_line > 0 {
+                    it.new_line
+                } else {
+                    it.old_line
+                }
+                text_lines = push(text_lines, "    [${tag}] :${ln}  ${it.name} (${it.decl_kind}) — ${it.detail}")
+                item_jsons = push(item_jsons, Json.object([Json.entry("bucket", Json.encode_str(rf.bucket)), Json.entry("surprise_pct", Json.encode_i64(rf.surprise_pct)), Json.entry("ae_anomaly_pct", Json.encode_i64(rf.ae_anomaly_pct)), Json.entry("change", Json.encode_str(tag)), Json.entry("path", Json.encode_str(rf.path)), Json.entry("line", Json.encode_i64(ln)), Json.entry("name", Json.encode_str(it.name)), Json.entry("decl_kind", Json.encode_str(it.decl_kind)), Json.entry("detail", Json.encode_str(it.detail))]))
+            }
+        }
+    }
+    var forgot_jsons: [str] = []
+    if len(forgotten) > 0 {
+        text_lines = push(text_lines, "")
+        text_lines = push(text_lines, "POSSIBLY FORGOTTEN (predicted by AST + co-edit + Diff Autoencoder):")
+        for f in forgotten {
+            text_lines = push(text_lines, "  ? ${f.path}  [${f.strength_pct}% · ${f.reason}]")
+            forgot_jsons = push(forgot_jsons, Json.object([Json.entry("path", Json.encode_str(f.path)), Json.entry("coupled_with", Json.encode_str(f.coupled_with)), Json.entry("strength_pct", Json.encode_i64(f.strength_pct)), Json.entry("reason", Json.encode_str(f.reason))]))
+        }
+    }
+    let j = Json.object([Json.entry("ref", Json.encode_str(ref_label)), Json.entry("goal", Json.encode_str(goal)), Json.entry("compact", Json.encode_bool(compact)), Json.entry("collapsed_expected_body", Json.encode_i64(collapsed_expected)), Json.entry("change_count", Json.encode_i64(len(items))), Json.entry("query_us", Json.encode_i64(query_us)), Json.entry("changes", "[${Str.join(item_jsons, ",")}]"), Json.entry("possibly_forgotten", "[${Str.join(forgot_jsons, ",")}]")])
+    return (j, Str.join(text_lines, "\n"))
+}
+
+// ---------- CLI Subcommands: `dew brief` & `dew surprise` ----------
+pub fn run_brief_cli!(args: [str]) -> Result<i64, str> {
+    var root_dir = Os.cwd!()
+    var goal = ""
+    var top_k = 5
+    var include_excerpts = false
+    var json_out = false
+    var goal_parts: [str] = []
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if (a == "-g" || a == "--goal") && i + 1 < len(args) {
+            goal = args[i + 1]
+            i += 2
+        } else if (a == "-C" || a == "--root") && i + 1 < len(args) {
+            root_dir = args[i + 1]
+            i += 2
+        } else if (a == "-k" || a == "--top") && i + 1 < len(args) {
+            top_k = Str.parse_i64(args[i + 1])
+            if top_k < 1 {
+                top_k = 5
+            }
+            i += 2
+        } else if a == "--excerpts" || a == "-e" {
+            include_excerpts = true
+            i += 1
+        } else if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            Io.println!("usage: dew brief <goal...> [--top N] [--excerpts] [--root dir] [--json]")
+            return Result.Ok(0)
+        } else {
+            goal_parts = push(goal_parts, a)
+            i += 1
+        }
+    }
+    if goal == "" && len(goal_parts) > 0 {
+        goal = Str.join(goal_parts, " ")
+    }
+    if Str.trim(goal) == "" {
+        return Result.Err("dew brief: missing goal (usage: dew brief \"add auth middleware\" [--excerpts])")
+    }
+    let cb = build_brain!(root_dir)
+    let (j, txt) = run_brief_json!(cb, root_dir, goal, top_k, include_excerpts)
+    if json_out {
+        Io.println!(j)
+    } else {
+        Io.println!(txt)
+    }
+    return Result.Ok(0)
+}
+
+pub fn run_surprise_cli!(args: [str]) -> Result<i64, str> {
+    var root_dir = Os.cwd!()
+    var goal = ""
+    var git_ref = ""
+    var staged = false
+    var json_out = false
+    var extra_files: [str] = []
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if (a == "-g" || a == "--goal") && i + 1 < len(args) {
+            goal = args[i + 1]
+            i += 2
+        } else if (a == "-C" || a == "--root") && i + 1 < len(args) {
+            root_dir = args[i + 1]
+            i += 2
+        } else if (a == "-r" || a == "--ref") && i + 1 < len(args) {
+            git_ref = args[i + 1]
+            i += 2
+        } else if a == "--staged" {
+            staged = true
+            i += 1
+        } else if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "-f" && i + 1 < len(args) {
+            extra_files = push(extra_files, args[i + 1])
+            i += 2
+        } else if a == "-h" || a == "--help" {
+            Io.println!("usage: dew surprise [--goal <text>] [--ref HEAD~1..HEAD] [--staged] [--root dir] [--json]")
+            return Result.Ok(0)
+        } else {
+            if git_ref == "" {
+                git_ref = a
+            }
+            i += 1
+        }
+    }
+    let cb = build_brain!(root_dir)
+    let (j, txt) = run_surprise_json!(cb, root_dir, goal, git_ref, staged, extra_files)
+    if json_out {
+        Io.println!(j)
+    } else {
+        Io.println!(txt)
+    }
+    return Result.Ok(0)
+}

@@ -7,8 +7,8 @@ a.out
 *.o
 *.ll
 
-# Taza & dew local AST DB & compiler cache
-/.taza/
+# Maza & dew local AST DB & compiler cache
+/.maza/
 /.dew/
 *.db
 *.db-shm

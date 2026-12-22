@@ -1,0 +1,463 @@
+import std.Array
+import std.Conv
+import std.Fs
+import std.Io
+import std.Map
+import std.Os
+import std.Store
+import std.Str
+
+const MAZA_REPO = "murtaza-shah/maza"
+const RELEASE_YML_PATH = ".github/workflows/release.yml"
+const MAZA_TOML_PATH = "maza.toml"
+const MAIN_MAZA_PATH = "src/main.mz"
+
+// ==================== PURE VERSION & WORKFLOW PATCHERS ====================
+// Strip an optional leading 'v' and validate a X.Y.Z semver string.
+pub fn normalize_version(raw: str) -> Result<str, str> {
+    var s = Str.trim(raw)
+    if Str.starts_with(s, "v") || Str.starts_with(s, "V") {
+        s = Str.substr(s, 1, len(s) - 1)
+    }
+    let parts = Str.split(s, ".")
+    if len(parts) != 3 {
+        return Result.Err("expected semver X.Y.Z (got '${raw}')")
+    }
+    let maj = Conv.parse_i64(parts[0])?
+    let min = Conv.parse_i64(parts[1])?
+    let pat = Conv.parse_i64(parts[2])?
+    if maj < 0 || min < 0 || pat < 0 {
+        return Result.Err("version components must be non-negative (got '${raw}')")
+    }
+    return Result.Ok("${maj}.${min}.${pat}")
+}
+
+// Compute the next patch tag (e.g. "v0.0.20" -> "v0.0.21").
+pub fn next_patch_tag(current_tag: str) -> Result<str, str> {
+    let ver = normalize_version(current_tag)?
+    let parts = Str.split(ver, ".")
+    let pat = Conv.parse_i64(parts[2])?
+    return Result.Ok("v${parts[0]}.${parts[1]}.${pat + 1}")
+}
+
+// Parse `sha256sum` output ("<hex64>  maza-vX.Y.Z-<target>.tar.gz") into target -> sha256.
+pub fn parse_maza_sha256sums(raw: str) -> Map<str, str> {
+    var out: Map<str, str> = Map.new()
+    for line in Str.lines(raw) {
+        let t = Str.trim(line)
+        if t == "" {
+            continue
+        }
+        let sp = Str.find(t, " ")
+        if sp != 64 {
+            continue
+        }
+        let digest = Str.lower(Str.substr(t, 0, 64))
+        let fname = Str.trim(Str.substr(t, 64, len(t) - 64))
+        for target in ["macos-arm64", "linux-amd64", "linux-arm64"] {
+            if Str.ends_with(fname, "-${target}.tar.gz") {
+                out = Map.set(out, target, digest)
+            }
+        }
+    }
+    return out
+}
+
+// Extract the current `version = "..."` from maza.toml.
+pub fn read_manifest_version(toml_src: str) -> Result<str, str> {
+    for line in Str.lines(toml_src) {
+        let t = Str.trim(line)
+        if Str.starts_with(t, "version") {
+            let eq = Str.find(t, "=")
+            if eq > 0 {
+                var val = Str.trim(Str.substr(t, eq + 1, len(t) - eq - 1))
+                if len(val) >= 2 && Str.starts_with(val, "\"") && Str.ends_with(val, "\"") {
+                    val = Str.substr(val, 1, len(val) - 2)
+                }
+                return normalize_version(val)
+            }
+        }
+    }
+    return Result.Err("could not find version in maza.toml")
+}
+
+// Update top-level `version = "..."` in maza.toml.
+pub fn patch_maza_toml(src: str, ver: str) -> Result<str, str> {
+    let clean = normalize_version(ver)?
+    let lines = Str.lines(src)
+    var out: [str] = []
+    var replaced = false
+    for line in lines {
+        if !replaced && Str.starts_with(Str.trim(line), "version = \"") {
+            out = push(out, "version = \"${clean}\"")
+            replaced = true
+        } else {
+            out = push(out, line)
+        }
+    }
+    if !replaced {
+        return Result.Err("did not find `version = \"...\"` in maza.toml")
+    }
+    return Result.Ok(Str.join(out, "\n") + "\n")
+}
+
+// Update `const DEW_VERSION = "..."` in src/main.mz.
+pub fn patch_main_version(src: str, ver: str) -> Result<str, str> {
+    let clean = normalize_version(ver)?
+    let lines = Str.lines(src)
+    var out: [str] = []
+    var replaced = false
+    for line in lines {
+        if !replaced && Str.starts_with(Str.trim(line), "const DEW_VERSION = \"") {
+            out = push(out, "const DEW_VERSION = \"${clean}\"")
+            replaced = true
+        } else {
+            out = push(out, line)
+        }
+    }
+    if !replaced {
+        return Result.Err("did not find `const DEW_VERSION = \"...\"` in src/main.mz")
+    }
+    return Result.Ok(Str.join(out, "\n") + "\n")
+}
+
+// Update `workflow_dispatch.inputs.tag` description & default in .github/workflows/release.yml.
+pub fn patch_release_yml_tag(src: str, tag: str) -> Result<str, str> {
+    let ver = normalize_version(tag)?
+    let full_tag = "v${ver}"
+    let lines = Str.lines(src)
+    var out: [str] = []
+    var saw_default = false
+    for line in lines {
+        let t = Str.trim(line)
+        if Str.starts_with(t, "description: 'Release tag (e.g. v") {
+            out = push(out, "        description: 'Release tag (e.g. ${full_tag})'")
+        } else if !saw_default && Str.starts_with(t, "default: 'v") {
+            out = push(out, "        default: '${full_tag}'")
+            saw_default = true
+        } else {
+            out = push(out, line)
+        }
+    }
+    if !saw_default {
+        return Result.Err("did not find workflow_dispatch default tag in release.yml")
+    }
+    return Result.Ok(Str.join(out, "\n") + "\n")
+}
+
+// Update MAZA_RELEASE and all 3 target maza_sha256 pins in .github/workflows/release.yml.
+pub fn patch_release_yml_maza(src: str, maza_tag: str, shas: Map<str, str>) -> Result<str, str> {
+    let ver = normalize_version(maza_tag)?
+    let full_tag = "v${ver}"
+    for req_t in ["macos-arm64", "linux-amd64", "linux-arm64"] {
+        match Map.get(shas, req_t) {
+            Option.Some(h) => {
+                if len(h) != 64 {
+                    return Result.Err("invalid sha256 for ${req_t}")
+                }
+            },
+            Option.None => return Result.Err("SHA256SUMS.txt missing target '${req_t}'"),
+        }
+    }
+    let lines = Str.lines(src)
+    var out: [str] = []
+    var active_target = ""
+    var updated_rel = false
+    var updated_shas = 0
+    for line in lines {
+        let t = Str.trim(line)
+        if Str.starts_with(t, "MAZA_RELEASE:") {
+            out = push(out, "  MAZA_RELEASE: ${full_tag}")
+            updated_rel = true
+        } else if Str.starts_with(t, "target:") {
+            active_target = Str.trim(Str.substr(t, 7, len(t) - 7))
+            out = push(out, line)
+        } else if Str.starts_with(t, "maza_sha256:") && active_target != "" {
+            let h = Map.get_or(shas, active_target, "")
+            if h == "" {
+                return Result.Err("no sha256 found for target '${active_target}'")
+            }
+            out = push(out, "            maza_sha256: ${h}")
+            updated_shas += 1
+            active_target = ""
+        } else {
+            out = push(out, line)
+        }
+    }
+    if !updated_rel || updated_shas < 3 {
+        return Result.Err("failed to patch all MAZA_RELEASE/maza_sha256 entries in release.yml (rel=${updated_rel}, shas=${updated_shas})")
+    }
+    return Result.Ok(Str.join(out, "\n") + "\n")
+}
+
+// ==================== PURE UNIT TESTS (discovered by `maza test`) ====================
+expect next_patch_tag("v0.0.20") == Result.Ok("v0.0.21")
+expect next_patch_tag("0.1.9") == Result.Ok("v0.1.10")
+expect match next_patch_tag("bad") {
+    Result.Err(_) => true,
+    _ => false,
+}
+
+expect {
+    let sample = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  maza-v0.0.7-macos-arm64.tar.gz\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  maza-v0.0.7-linux-amd64.tar.gz\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  maza-v0.0.7-linux-arm64.tar.gz\n"
+    let m = parse_maza_sha256sums(sample)
+    let ok1 = Map.get_or(m, "macos-arm64", "") == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let ok2 = Map.get_or(m, "linux-amd64", "") == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let ok3 = Map.get_or(m, "linux-arm64", "") == "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    ok1 && ok2 && ok3
+}
+
+expect {
+    let toml = "name = \"dew\"\nversion = \"0.0.20\"\nentry = \"src/main.mz\"\n"
+    match patch_maza_toml(toml, "v0.0.21") {
+        Result.Ok(u) => Str.contains(u, "version = \"0.0.21\"") && !Str.contains(u, "0.0.20"),
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    let yml = "  MAZA_RELEASE: v0.0.6\n            target: macos-arm64\n            maza_sha256: old1\n            target: linux-amd64\n            maza_sha256: old2\n            target: linux-arm64\n            maza_sha256: old3\n"
+    let shas = Map.new()
+        |> Map.set("macos-arm64", "1111111111111111111111111111111111111111111111111111111111111111")
+        |> Map.set("linux-amd64", "2222222222222222222222222222222222222222222222222222222222222222")
+        |> Map.set("linux-arm64", "3333333333333333333333333333333333333333333333333333333333333333")
+    match patch_release_yml_maza(yml, "v0.0.7", shas) {
+        Result.Ok(u) => {
+            Str.contains(u, "MAZA_RELEASE: v0.0.7") && Str.contains(u, "maza_sha256: 1111") && Str.contains(u, "maza_sha256: 2222") && Str.contains(u, "maza_sha256: 3333")
+        },
+        Result.Err(_) => false,
+    }
+}
+
+// ==================== EFFECTFUL SUBCOMMANDS ====================
+fn _maza_bin!() -> str {
+    let env_bin = Str.trim(Os.env!("MAZA_BIN"))
+    if env_bin != "" {
+        return env_bin
+    }
+    return match Os.which!("maza") {
+        Option.Some(p) => p,
+        Option.None => "maza",
+    }
+}
+
+fn _run_ok!(spec: Os.ExecSpec, label: str) -> Result<Os.ExecOutput, str> {
+    let out = Os.exec_with!(spec)?
+    if out.status != 0 {
+        let detail = Str.trim(if out.stderr != "" {
+            out.stderr
+        } else {
+            out.stdout
+        })
+        return Result.Err("${label} failed (exit ${out.status}): ${detail}")
+    }
+    return Result.Ok(out)
+}
+
+fn cmd_check_clean!() -> Result<i64, str> {
+    let out = _run_ok!(Os.cmd("git", ["status", "--porcelain"]), "git status")?
+    if Str.trim(out.stdout) != "" {
+        Io.eprintln!("Working tree is dirty — commit or stash changes first:")
+        Io.eprintln!(Str.trim(out.stdout))
+        return Result.Ok(1)
+    }
+    Io.println!("Working tree is clean")
+    return Result.Ok(0)
+}
+
+fn cmd_next_tag!() -> Result<i64, str> {
+    // Prefer latest published GitHub release tag, falling back to maza.toml version.
+    let gh_res = Os.cmd("gh", ["release", "view", "--json", "tagName", "-q", ".tagName"]) |> Os.exec_with!
+    let cur = match gh_res {
+        Result.Ok(r) if r.status == 0 && Str.trim(r.stdout) != "" => Str.trim(r.stdout),
+        _ => {
+            let toml = Fs.read_file!(MAZA_TOML_PATH)?
+            "v" + read_manifest_version(toml)?
+        },
+    }
+    let next = next_patch_tag(cur)?
+    Io.println!(next)
+    return Result.Ok(0)
+}
+
+fn cmd_bump!(raw_tag: str) -> Result<i64, str> {
+    let ver = normalize_version(raw_tag)?
+    let tag = "v${ver}"
+    let toml_src = Fs.read_file!(MAZA_TOML_PATH)?
+    let toml_new = patch_maza_toml(toml_src, ver)?
+    let _ = Fs.write_file!(MAZA_TOML_PATH, toml_new)?
+    let main_src = Fs.read_file!(MAIN_MAZA_PATH)?
+    let main_new = patch_main_version(main_src, ver)?
+    let _ = Fs.write_file!(MAIN_MAZA_PATH, main_new)?
+    let yml_src = Fs.read_file!(RELEASE_YML_PATH)?
+    let yml_new = patch_release_yml_tag(yml_src, tag)?
+    let _ = Fs.write_file!(RELEASE_YML_PATH, yml_new)?
+    Io.println!("bumped dew to ${tag} (maza.toml, src/main.mz, .github/workflows/release.yml)")
+    return Result.Ok(0)
+}
+
+fn cmd_sync_maza!(requested_tag: str) -> Result<i64, str> {
+    let maza_tag = if Str.trim(requested_tag) != "" {
+        "v" + normalize_version(requested_tag)?
+    } else {
+        let out = _run_ok!(Os.cmd("gh", ["release", "view", "--repo", MAZA_REPO, "--json", "tagName", "-q", ".tagName"]), "gh release view (${MAZA_REPO})")?
+        "v" + normalize_version(out.stdout)?
+    }
+    let tmp = Fs.temp_dir!("dew-sync-maza-")?
+    defer {
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    let _ = _run_ok!(Os.cmd("gh", ["release", "download", maza_tag, "--repo", MAZA_REPO, "--pattern", "SHA256SUMS.txt", "--dir", tmp]), "gh release download SHA256SUMS.txt (${maza_tag})")?
+    let sums_raw = Fs.read_file!("${tmp}/SHA256SUMS.txt")?
+    let shas = parse_maza_sha256sums(sums_raw)
+    let yml_src = Fs.read_file!(RELEASE_YML_PATH)?
+    let yml_new = patch_release_yml_maza(yml_src, maza_tag, shas)?
+    let _ = Fs.write_file!(RELEASE_YML_PATH, yml_new)?
+    Io.println!("synced ${RELEASE_YML_PATH} to maza ${maza_tag}")
+    return Result.Ok(0)
+}
+
+fn cmd_build!(link_result: bool) -> Result<i64, str> {
+    let maza = _maza_bin!()
+    let toml_src = Fs.read_file!(MAZA_TOML_PATH)?
+    let ver = read_manifest_version(toml_src)?
+    let src_hash = Fs.hash_tree!("src")?
+    let sidecar_hash = Fs.hash_tree!("sidecar")?
+    let target = "${Os.os()}-${Os.arch()}"
+    let store = Store.open_default!()?
+    let recipe = Store.recipe("dew-${ver}")
+        |> Store.with_target(target)
+        |> Store.with_version(ver)
+        |> Store.with_input("src", src_hash)
+        |> Store.with_input("sidecar", sidecar_hash)
+    let cwd = Os.cwd!()
+    let art = store |> Store.realize!(recipe, |out_dir| => {
+        let _ = Fs.mkdir_all!("${out_dir}/bin")?
+        let cc = Os.env_or!("CC", "cc")
+        let cc_args = if Os.os() == "linux" {
+            ["-O2", "-Wall", "-Wextra", "sidecar/dew-ts.c", "-ldl", "-o", "${out_dir}/bin/dew-ts"]
+        } else {
+            ["-O2", "-Wall", "-Wextra", "sidecar/dew-ts.c", "-o", "${out_dir}/bin/dew-ts"]
+        }
+        let _ = _run_ok!(Os.cmd(cc, cc_args) |> Os.with_cwd(cwd), "compile dew-ts")?
+        let _ = _run_ok!(Os.cmd(maza, ["build", "--release", "-o", "${out_dir}/bin/dew"]) |> Os.with_cwd(cwd), "maza build --release")?
+        Result.Ok(true)
+    })?
+    if link_result {
+        let _ = store |> Store.link_root!(art, "./result")?
+    }
+    let status = if art.from_cache {
+        "cache-hit"
+    } else {
+        "built"
+    }
+    Io.println!("dew ${ver} (${target}): ${status} -> ${art.path} [${Str.substr(art.tree_hash, 0, 16)}]")
+    return Result.Ok(0)
+}
+
+fn cmd_verify!() -> Result<i64, str> {
+    let maza = _maza_bin!()
+    let c1 = Os.cmd(maza, ["check"]) |> Os.exec_interactive_with!?
+    if c1 != 0 {
+        return Result.Err("maza check failed (exit ${c1})")
+    }
+    let c2 = Os.cmd(maza, ["test"]) |> Os.exec_interactive_with!?
+    if c2 != 0 {
+        return Result.Err("maza test failed (exit ${c2})")
+    }
+    return Result.Ok(0)
+}
+
+fn cmd_revert!() -> Result<i64, str> {
+    let _ = _run_ok!(Os.cmd("git", ["checkout", "--", MAZA_TOML_PATH, MAIN_MAZA_PATH, RELEASE_YML_PATH]), "git checkout revert")?
+    Io.println!("reverted release version changes")
+    return Result.Ok(0)
+}
+
+fn cmd_ship!(raw_tag: str) -> Result<i64, str> {
+    let ver = normalize_version(raw_tag)?
+    let tag = "v${ver}"
+    let st = _run_ok!(Os.cmd("git", ["status", "--porcelain"]), "git status")?
+    if Str.trim(st.stdout) != "" {
+        let _ = _run_ok!(Os.cmd("git", ["add", MAZA_TOML_PATH, MAIN_MAZA_PATH, RELEASE_YML_PATH]), "git add release files")?
+        let _ = _run_ok!(Os.cmd("git", ["commit", "-m", "release: ${tag}"]), "git commit release")?
+        let _ = _run_ok!(Os.cmd("git", ["push"]), "git push")?
+    }
+    let _ = _run_ok!(Os.cmd("git", ["tag", "-a", tag, "-m", tag]), "git tag")?
+    let _ = _run_ok!(Os.cmd("git", ["push", "origin", tag]), "git push tag")?
+    Io.println!("shipped ${tag}")
+    return Result.Ok(0)
+}
+
+fn print_usage!() -> void {
+    Io.println!("usage: maza run build.mz -- <command> [args]")
+    Io.println!("")
+    Io.println!("commands:")
+    Io.println!("  check-clean         Fail if git working tree has uncommitted changes")
+    Io.println!("  next-tag            Print next patch release tag (e.g. v0.0.21)")
+    Io.println!("  bump <tag>          Update version in maza.toml, src/main.mz, and release.yml")
+    Io.println!("  sync-maza [tag]     Sync MAZA_RELEASE + SHA256SUMS in release.yml from GitHub")
+    Io.println!("  verify              Run `maza check` and `maza test`")
+    Io.println!("  build [--link]      Build cached release dew + dew-ts into ~/.maza/store")
+    Io.println!("  revert              Revert uncommitted bump edits in release files")
+    Io.println!("  ship <tag>          Commit bumped files, tag <tag>, and push to origin")
+}
+
+fn dispatch!(args: [str]) -> Result<i64, str> {
+    if len(args) < 2 {
+        print_usage!()
+        return Result.Ok(0)
+    }
+    let cmd = args[1]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        print_usage!()
+        return Result.Ok(0)
+    }
+    if cmd == "check-clean" {
+        return cmd_check_clean!()
+    }
+    if cmd == "next-tag" {
+        return cmd_next_tag!()
+    }
+    if cmd == "bump" {
+        if len(args) < 3 {
+            return Result.Err("usage: bump <tag>")
+        }
+        return cmd_bump!(args[2])
+    }
+    if cmd == "sync-maza" {
+        let req = if len(args) >= 3 {
+            args[2]
+        } else {
+            ""
+        }
+        return cmd_sync_maza!(req)
+    }
+    if cmd == "verify" {
+        return cmd_verify!()
+    }
+    if cmd == "build" {
+        let link = len(args) >= 3 && args[2] == "--link"
+        return cmd_build!(link)
+    }
+    if cmd == "revert" {
+        return cmd_revert!()
+    }
+    if cmd == "ship" {
+        if len(args) < 3 {
+            return Result.Err("usage: ship <tag>")
+        }
+        return cmd_ship!(args[2])
+    }
+    return Result.Err("unknown build.mz command '${cmd}' (run with --help)")
+}
+
+fn main!() -> i64 {
+    return match dispatch!(Os.args!()) {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            Io.eprintln!("build.mz error: ${e}")
+            1
+        },
+    }
+}

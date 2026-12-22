@@ -1,0 +1,556 @@
+import ast_db
+import core.ast_diff
+import core.ast_graph
+import core.buffer
+import core.types
+import std.Fs
+import std.Json
+import std.Map
+import std.Os
+import std.Set
+import std.Str
+import std.Test
+import maza_db
+import ts_client
+
+pub struct DiffResult {
+    items: [ast_diff.DiffItem],
+    files_checked: i64,
+    files_skipped: i64,
+    ref_label: str,
+}
+
+fn _git_exec!(root_dir: str, args: [str]) -> Result<(i64, str, str), str> {
+    let full_args = ["-C", root_dir] + args
+    let res = Os.exec!("git", full_args)?
+    return Result.Ok((res.status, res.stdout, res.stderr))
+}
+
+fn _git_show_blob!(root_dir: str, spec: str) -> Option<str> {
+    match _git_exec!(root_dir, ["show", spec]) {
+        Result.Ok(r) => if r.0 == 0 {
+            Option.Some(r.1)
+        } else {
+            Option.None
+        },
+        Result.Err(_) => Option.None,
+    }
+}
+
+fn _collect_changed_files!(root_dir: str, cmd: ast_diff.DiffCmd) -> Result<(str, str, [str]), str> {
+    // Returns (base_ref, target_ref_or_empty_for_worktree, rel_paths)
+    let dots = Str.find(cmd.git_ref, "..")
+    var base_ref = cmd.git_ref
+    var head_ref = ""
+    var diff_args: [str] = []
+    if dots > 0 {
+        base_ref = Str.substr(cmd.git_ref, 0, dots)
+        let after = Str.substr(cmd.git_ref, dots + 2, len(cmd.git_ref) - dots - 2)
+        head_ref = if Str.starts_with(after, ".") {
+            Str.substr(after, 1, len(after) - 1)
+        } else {
+            after
+        }
+        if head_ref == "" {
+            head_ref = "HEAD"
+        }
+        diff_args = ["diff", "--name-only", base_ref, head_ref]
+    } else if cmd.staged {
+        base_ref = "HEAD"
+        head_ref = ":INDEX:"
+        diff_args = ["diff", "--cached", "--name-only"]
+    } else {
+        diff_args = ["diff", "--name-only", base_ref]
+    }
+    let r = _git_exec!(root_dir, diff_args)?
+    if r.0 != 0 {
+        let err_s = Str.trim(r.2)
+        return Result.Err(if err_s != "" {
+            "git diff failed: ${err_s}"
+        } else {
+            "git diff failed for ref '${cmd.git_ref}'"
+        })
+    }
+    var seen: Set<str> = Set.new()
+    var paths: [str] = []
+    for raw_ln in Str.lines(r.1) {
+        let p = Str.trim(raw_ln)
+        if p != "" && !Set.has(seen, p) {
+            seen = Set.add(seen, p)
+            paths = push(paths, p)
+        }
+    }
+    // Include untracked files when comparing against the working tree
+    if head_ref == "" {
+        match _git_exec!(root_dir, ["ls-files", "--others", "--exclude-standard"]) {
+            Result.Ok(ur) => {
+                if ur.0 == 0 {
+                    for raw_ln in Str.lines(ur.1) {
+                        let p = Str.trim(raw_ln)
+                        if p != "" && !Set.has(seen, p) {
+                            seen = Set.add(seen, p)
+                            paths = push(paths, p)
+                        }
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return Result.Ok((base_ref, head_ref, paths))
+}
+
+// Run semantic AST diff between git base revision and working tree (or staged / head_ref / unsaved open buffers).
+// Parses .mz files natively in pure Maza and delegates other languages to the dew-ts Tree-sitter sidecar.
+pub fn run_diff!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_diff.DiffCmd, open_buffers: Map<str, buffer.Buffer>) -> Result<DiffResult, str> {
+    let (base_ref, head_ref, raw_paths) = _collect_changed_files!(root_dir, cmd)?
+    // Also include any dirty open editor buffers even if git hasn't seen them yet
+    var seen: Set<str> = Set.new()
+    var paths: [str] = []
+    for p in raw_paths {
+        seen = Set.add(seen, p)
+        paths = push(paths, p)
+    }
+    if head_ref == "" {
+        for kv in Map.entries(open_buffers) {
+            let rel = ast_db.rel_to_root(kv.0, root_dir)
+            if kv.1.dirty && rel != "" && !Set.has(seen, rel) {
+                seen = Set.add(seen, rel)
+                paths = push(paths, rel)
+            }
+        }
+    }
+    var before_snaps: [ast_diff.DeclSnap] = []
+    var after_snaps: [ast_diff.DeclSnap] = []
+    var checked = 0
+    var skipped = 0
+    for rel in paths {
+        let is_maza = Str.ends_with(rel, ".mz")
+        var use_ts: Option<ts_client.TsClient> = Option.None
+        if !is_maza {
+            let lang = ts_client.detect_ts_language(rel)
+            if lang == "" || lang == "maza" {
+                skipped += 1
+                continue
+            }
+            match ts_opt {
+                Option.Some(tc) => {
+                    if !ts_client.has_parser!(tc, lang) {
+                        skipped += 1
+                        continue
+                    }
+                    use_ts = Option.Some(tc)
+                },
+                Option.None => {
+                    skipped += 1
+                    continue
+                },
+            }
+        }
+        checked += 1
+        // 1. Base revision AST declarations (from git show <base_ref>:<rel>)
+        match _git_show_blob!(root_dir, "${base_ref}:${rel}") {
+            Option.Some(old_txt) => {
+                if is_maza {
+                    before_snaps = before_snaps + ast_diff.parse_maza_decl_snaps(rel, old_txt)
+                } else {
+                    match use_ts {
+                        Option.Some(tc) => {
+                            let old_nodes = ts_client.parse_ast_in_memory!(tc, rel, old_txt)
+                            before_snaps = before_snaps + ast_diff.nodes_to_decl_snaps(rel, old_nodes)
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            Option.None => {},
+        }
+        // 2. Target revision AST declarations (staged index, head_ref blob, open editor buffer, or working tree disk)
+        var new_txt_opt: Option<str> = Option.None
+        if head_ref == ":INDEX:" {
+            new_txt_opt = _git_show_blob!(root_dir, ":${rel}")
+        } else if head_ref != "" {
+            new_txt_opt = _git_show_blob!(root_dir, "${head_ref}:${rel}")
+        } else {
+            let full = ast_db.full_path(rel, root_dir)
+            match Map.get(open_buffers, full) {
+                Option.Some(ob) => {
+                    new_txt_opt = Option.Some(buffer.to_text(ob))
+                },
+                Option.None => {
+                    if Fs.is_file!(full) {
+                        match Fs.read_file!(full) {
+                            Result.Ok(s) => {
+                                new_txt_opt = Option.Some(s)
+                            },
+                            Result.Err(_) => {},
+                        }
+                    }
+                },
+            }
+        }
+        match new_txt_opt {
+            Option.Some(new_txt) => {
+                if is_maza {
+                    after_snaps = after_snaps + ast_diff.parse_maza_decl_snaps(rel, new_txt)
+                } else {
+                    match use_ts {
+                        Option.Some(tc) => {
+                            let new_nodes = ts_client.parse_ast_in_memory!(tc, rel, new_txt)
+                            after_snaps = after_snaps + ast_diff.nodes_to_decl_snaps(rel, new_nodes)
+                        },
+                        Option.None => {},
+                    }
+                }
+            },
+            Option.None => {},
+        }
+    }
+    let items = ast_diff.compute_semantic_diff(before_snaps, after_snaps, cmd.sig_only)
+    let ref_lbl = if cmd.staged {
+        "HEAD..staged"
+    } else {
+        cmd.git_ref
+    }
+    return Result.Ok(DiffResult {
+        items: items,
+        files_checked: checked,
+        files_skipped: skipped,
+        ref_label: ref_lbl,
+    })
+}
+
+pub fn diff_to_picker(root_dir: str, items: [ast_diff.DiffItem]) -> [types.PickerItem] {
+    var out: [types.PickerItem] = []
+    for it in items {
+        let tag = ast_diff.diff_kind_tag(it.kind)
+        let rel = if it.new_path != "" {
+            it.new_path
+        } else {
+            it.old_path
+        }
+        let ln = if it.new_line > 0 {
+            it.new_line
+        } else {
+            it.old_line
+        }
+        out = push(out, types.PickerItem {
+            title: "[${tag}] ${it.name} — ${it.detail}",
+            subtitle: "${rel}:${ln}",
+            path: ast_db.full_path(rel, root_dir),
+            line: ln,
+            col: 0,
+        })
+    }
+    return out
+}
+
+// Compute impact-ranked semantic review entries (highest blast-radius [SIG] changes at the top!).
+// Combines call-graph edges from both .dew/index.db (Tree-sitter) and .maza/maza.db (Maza compiler AST).
+pub fn run_review!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_diff.DiffCmd, open_buffers: Map<str, buffer.Buffer>) -> Result<([ast_diff.ReviewEntry], i64, i64, str), str> {
+    let res = run_diff!(root_dir, ts_opt, cmd, open_buffers)?
+    let edges = ast_db.load_all_call_edges!(root_dir) + maza_db.load_all_call_edges!(root_dir)
+    var imp_counts: Map<str, i64> = Map.new()
+    for it in res.items {
+        if it.name != "" {
+            match Map.get(imp_counts, it.name) {
+                Option.Some(_) => {},
+                Option.None => {
+                    let hits = ast_graph.compute_impact(edges, it.name, 6)
+                    imp_counts = Map.set(imp_counts, it.name, len(hits))
+                },
+            }
+        }
+    }
+    let ranked = ast_diff.rank_review_items(res.items, imp_counts)
+    return Result.Ok((ranked, res.files_checked, res.files_skipped, res.ref_label))
+}
+
+pub fn review_to_picker(root_dir: str, entries: [ast_diff.ReviewEntry]) -> [types.PickerItem] {
+    var out: [types.PickerItem] = []
+    for e in entries {
+        let it = e.item
+        let tag = ast_diff.diff_kind_tag(it.kind)
+        let rel = if it.new_path != "" {
+            it.new_path
+        } else {
+            it.old_path
+        }
+        let ln = if it.new_line > 0 {
+            it.new_line
+        } else {
+            it.old_line
+        }
+        let imp_s = if e.impact_count > 0 {
+            " (impact: ${e.impact_count})"
+        } else {
+            ""
+        }
+        out = push(out, types.PickerItem {
+            title: "[${tag}] ${it.name}${imp_s} — ${it.detail}",
+            subtitle: "${rel}:${ln}",
+            path: ast_db.full_path(rel, root_dir),
+            line: ln,
+            col: 0,
+        })
+    }
+    return out
+}
+
+pub fn format_review_text(entries: [ast_diff.ReviewEntry], files_checked: i64, files_skipped: i64, ref_label: str) -> str {
+    let skip_note = if files_skipped > 0 {
+        ", ${files_skipped} skipped (no parser)"
+    } else {
+        ""
+    }
+    if len(entries) == 0 {
+        return "dew review (${ref_label}): no semantic changes (${files_checked} file(s) inspected${skip_note})"
+    }
+    var lines: [str] = ["dew review (${ref_label}): ${len(entries)} changed symbol(s) across ${files_checked} file(s)${skip_note}, ranked by risk:"]
+    for e in entries {
+        let it = e.item
+        let tag = ast_diff.diff_kind_tag(it.kind)
+        let rel = if it.new_path != "" {
+            it.new_path
+        } else {
+            it.old_path
+        }
+        let ln = if it.new_line > 0 {
+            it.new_line
+        } else {
+            it.old_line
+        }
+        let imp_s = if e.impact_count > 0 {
+            "  [impact: ${e.impact_count} callers]"
+        } else {
+            ""
+        }
+        lines = push(lines, "  [${tag}] ${rel}:${ln}  ${it.name}${imp_s} — ${it.detail}")
+    }
+    return Str.join(lines, "\n")
+}
+
+pub fn format_review_json(entries: [ast_diff.ReviewEntry]) -> str {
+    var arr: [str] = []
+    for e in entries {
+        let it = e.item
+        arr = push(arr, Json.object([Json.entry("kind", Json.encode_str(ast_diff.diff_kind_tag(it.kind))), Json.entry("name", Json.encode_str(it.name)), Json.entry("old_path", Json.encode_str(it.old_path)), Json.entry("new_path", Json.encode_str(it.new_path)), Json.entry("old_line", Json.encode_i64(it.old_line)), Json.entry("new_line", Json.encode_i64(it.new_line)), Json.entry("impact", Json.encode_i64(e.impact_count)), Json.entry("risk_score", Json.encode_i64(e.risk_score)), Json.entry("detail", Json.encode_str(it.detail))]))
+    }
+    return "[" + Str.join(arr, ",") + "]"
+}
+
+pub fn format_diff_text(res: DiffResult) -> str {
+    let skip_note = if res.files_skipped > 0 {
+        ", ${res.files_skipped} skipped (no parser)"
+    } else {
+        ""
+    }
+    if len(res.items) == 0 {
+        return "dew diff (${res.ref_label}): no semantic AST changes (${res.files_checked} file(s) inspected${skip_note})"
+    }
+    var lines: [str] = []
+    for it in res.items {
+        let tag = ast_diff.diff_kind_tag(it.kind)
+        let rel = if it.new_path != "" {
+            it.new_path
+        } else {
+            it.old_path
+        }
+        let ln = if it.new_line > 0 {
+            it.new_line
+        } else {
+            it.old_line
+        }
+        lines = push(lines, "[${tag}] ${rel}:${ln}  ${it.name} (${it.decl_kind}) — ${it.detail}")
+    }
+    return Str.join(lines, "\n")
+}
+
+pub fn format_diff_json(res: DiffResult) -> str {
+    var arr: [str] = []
+    for it in res.items {
+        arr = push(arr, Json.object([Json.entry("kind", Json.encode_str(ast_diff.diff_kind_tag(it.kind))), Json.entry("name", Json.encode_str(it.name)), Json.entry("decl_kind", Json.encode_str(it.decl_kind)), Json.entry("old_path", Json.encode_str(it.old_path)), Json.entry("new_path", Json.encode_str(it.new_path)), Json.entry("old_line", Json.encode_i64(it.old_line)), Json.entry("new_line", Json.encode_i64(it.new_line)), Json.entry("detail", Json.encode_str(it.detail))]))
+    }
+    return "[" + Str.join(arr, ",") + "]"
+}
+
+fn test_semantic_diff_git_e2e!() -> void {
+    match ts_client.find_sidecar_bin!() {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-diff-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let client = match ts_client.start!(tmp) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    defer {
+        ts_client.shutdown!(Option.Some(client))
+    }
+    if !ts_client.has_parser!(client, "c") {
+        return
+    }
+    // Initialize git repo and commit base C files
+    let _ = _git_exec!(tmp, ["init", "-q"])
+    let _ = _git_exec!(tmp, ["config", "user.email", "dew@test.local"])
+    let _ = _git_exec!(tmp, ["config", "user.name", "dew"])
+    let base_a = "int fmt_only(int x) {\n    return x + 1;\n}\nint sig_fn(int a) {\n    return a * 2;\n}\nint body_fn(int a) {\n    return a + 3;\n}\nint moved_fn(int a) {\n    return a + 7;\n}\nint gone_fn(void) {\n    return 0;\n}\n"
+    let base_b = "int keep_b(void) {\n    return 1;\n}\n"
+    let _ = Fs.write_file!("${tmp}/a.c", base_a)
+    let _ = Fs.write_file!("${tmp}/b.c", base_b)
+    let _ = _git_exec!(tmp, ["add", "a.c", "b.c"])
+    let _ = _git_exec!(tmp, ["commit", "-q", "-m", "base"])
+    // Modify working tree:
+    // - fmt_only: comment + whitespace only (MUST NOT appear!)
+    // - sig_fn: signature changed (long -> int)
+    // - body_fn: body changed (+3 -> +99)
+    // - moved_fn: moved from a.c -> b.c
+    // - gone_fn: deleted
+    // - brand_new: added to b.c
+    let next_a = "// added a comment!\nint fmt_only(  int   x  ) {\n\n    return   x  +  1 ;\n}\nlong sig_fn(int a) {\n    return a * 2;\n}\nint body_fn(int a) {\n    return a + 99;\n}\n"
+    let next_b = "int keep_b(void) {\n    return 1;\n}\nint moved_fn(int a) {\n    return a + 7;\n}\nint brand_new(int z) {\n    return z * 4;\n}\n"
+    let _ = Fs.write_file!("${tmp}/a.c", next_a)
+    let _ = Fs.write_file!("${tmp}/b.c", next_b)
+    let cmd = ast_diff.DiffCmd {
+        git_ref: "HEAD",
+        staged: false,
+        sig_only: false,
+        json_out: false,
+    }
+    match run_diff!(tmp, Option.Some(client), cmd, Map.new()) {
+        Result.Ok(res) => {
+            Test.assert_eq_i64!(res.files_checked, 2, "2 C files diffed")
+            Test.assert_eq_i64!(len(res.items), 5, "expected SIG, BODY, MOVED, ADD, DEL (fmt_only ignored)")
+            var saw_sig = false
+            var saw_body = false
+            var saw_moved = false
+            var saw_add = false
+            var saw_del = false
+            var saw_fmt = false
+            for it in res.items {
+                if it.name == "sig_fn" && it.kind == ast_diff.DiffKind.SigChanged {
+                    saw_sig = true
+                } else if it.name == "body_fn" && it.kind == ast_diff.DiffKind.BodyChanged {
+                    saw_body = true
+                } else if it.name == "moved_fn" && it.kind == ast_diff.DiffKind.Moved && it.old_path == "a.c" && it.new_path == "b.c" {
+                    saw_moved = true
+                } else if it.name == "brand_new" && it.kind == ast_diff.DiffKind.Added {
+                    saw_add = true
+                } else if it.name == "gone_fn" && it.kind == ast_diff.DiffKind.Deleted {
+                    saw_del = true
+                } else if it.name == "fmt_only" {
+                    saw_fmt = true
+                }
+            }
+            Test.assert_true!(saw_sig, "detected SIG change on sig_fn")
+            Test.assert_true!(saw_body, "detected BODY change on body_fn")
+            Test.assert_true!(saw_moved, "detected cross-file MOVED on moved_fn")
+            Test.assert_true!(saw_add, "detected ADD on brand_new")
+            Test.assert_true!(saw_del, "detected DEL on gone_fn")
+            Test.assert_false!(saw_fmt, "formatting/comment-only edit on fmt_only was ignored")
+        },
+        Result.Err(e) => Test.fail!("run_diff! failed: ${e}"),
+    }
+    // Verify --sig-only hides BODY-only changes
+    let sig_cmd = ast_diff.DiffCmd {
+        git_ref: "HEAD",
+        staged: false,
+        sig_only: true,
+        json_out: false,
+    }
+    match run_diff!(tmp, Option.Some(client), sig_cmd, Map.new()) {
+        Result.Ok(res) => {
+            var saw_body = false
+            var saw_sig = false
+            for it in res.items {
+                if it.name == "body_fn" {
+                    saw_body = true
+                }
+                if it.name == "sig_fn" {
+                    saw_sig = true
+                }
+            }
+            Test.assert_true!(saw_sig, "--sig-only keeps sig_fn")
+            Test.assert_false!(saw_body, "--sig-only hides body_fn")
+        },
+        Result.Err(e) => Test.fail!("sig-only run_diff! failed: ${e}"),
+    }
+}
+
+fn test_semantic_diff_maza_git_e2e!() -> void {
+    let tmp = match Fs.temp_dir!("dew-diff-maza-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let _ = _git_exec!(tmp, ["init", "-q"])
+    let _ = _git_exec!(tmp, ["config", "user.email", "dew@test.local"])
+    let _ = _git_exec!(tmp, ["config", "user.name", "dew"])
+    let base_a = "import std.Str\n\npub fn fmt_only(x: i64) -> i64 {\n    return x + 1\n}\n\npub fn sig_fn(a: i64) -> i64 {\n    return a * 2\n}\n\npub fn body_fn(a: i64) -> i64 {\n    return a + 3\n}\n\npub fn moved_fn(a: i64) -> i64 {\n    return a + 7\n}\n\npub fn gone_fn() -> i64 {\n    return 0\n}\n"
+    let base_b = "pub fn keep_b() -> i64 {\n    return 1\n}\n"
+    let _ = Fs.write_file!("${tmp}/a.mz", base_a)
+    let _ = Fs.write_file!("${tmp}/b.mz", base_b)
+    let _ = _git_exec!(tmp, ["add", "a.mz", "b.mz"])
+    let _ = _git_exec!(tmp, ["commit", "-q", "-m", "base"])
+    let next_a = "import std.Str\n\n// comment only\npub fn fmt_only(  x: i64 ) -> i64 {\n    return   x  +  1\n}\n\npub fn sig_fn(a: str) -> i64 {\n    return a * 2\n}\n\npub fn body_fn(a: i64) -> i64 {\n    return a + 99\n}\n"
+    let next_b = "pub fn keep_b() -> i64 {\n    return 1\n}\n\npub fn moved_fn(a: i64) -> i64 {\n    return a + 7\n}\n\npub fn brand_new!(z: i64) -> i64 {\n    return z * 4\n}\n"
+    let _ = Fs.write_file!("${tmp}/a.mz", next_a)
+    let _ = Fs.write_file!("${tmp}/b.mz", next_b)
+    let _ = Fs.write_file!("${tmp}/notes.bin", "unparsed")
+    let cmd = ast_diff.DiffCmd {
+        git_ref: "HEAD",
+        staged: false,
+        sig_only: false,
+        json_out: false,
+    }
+    // Works with Option.None (no dew-ts sidecar required for .mz files!)
+    match run_diff!(tmp, Option.None, cmd, Map.new()) {
+        Result.Ok(res) => {
+            Test.assert_eq_i64!(res.files_checked, 2, "2 .mz files inspected")
+            Test.assert_eq_i64!(res.files_skipped, 1, "1 non-source file skipped")
+            Test.assert_eq_i64!(len(res.items), 5, "expected SIG, BODY, MOVED, ADD, DEL (fmt_only ignored)")
+            var saw_sig = false
+            var saw_body = false
+            var saw_moved = false
+            var saw_add = false
+            var saw_del = false
+            var saw_fmt = false
+            for it in res.items {
+                if it.name == "sig_fn" && it.kind == ast_diff.DiffKind.SigChanged {
+                    saw_sig = true
+                } else if it.name == "body_fn" && it.kind == ast_diff.DiffKind.BodyChanged {
+                    saw_body = true
+                } else if it.name == "moved_fn" && it.kind == ast_diff.DiffKind.Moved && it.old_path == "a.mz" && it.new_path == "b.mz" {
+                    saw_moved = true
+                } else if it.name == "brand_new!" && it.kind == ast_diff.DiffKind.Added {
+                    saw_add = true
+                } else if it.name == "gone_fn" && it.kind == ast_diff.DiffKind.Deleted {
+                    saw_del = true
+                } else if it.name == "fmt_only" {
+                    saw_fmt = true
+                }
+            }
+            Test.assert_true!(saw_sig, "detected SIG change on sig_fn")
+            Test.assert_true!(saw_body, "detected BODY change on body_fn")
+            Test.assert_true!(saw_moved, "detected cross-file MOVED on moved_fn")
+            Test.assert_true!(saw_add, "detected ADD on brand_new!")
+            Test.assert_true!(saw_del, "detected DEL on gone_fn")
+            Test.assert_false!(saw_fmt, "formatting/comment-only edit on fmt_only ignored")
+        },
+        Result.Err(e) => Test.fail!("maza run_diff! failed: ${e}"),
+    }
+}

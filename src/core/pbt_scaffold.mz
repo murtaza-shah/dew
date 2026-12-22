@@ -1,0 +1,527 @@
+import std.Str
+
+pub struct ParamInfo {
+    name: str,
+    raw_type: str,
+    gen_expr: str,
+    inferred: bool,
+}
+
+pub struct MethodSig {
+    name: str,
+    params: [ParamInfo],
+}
+
+fn _split_top_level(s: str, sep_byte: i64) -> [str] {
+    var out: [str] = []
+    let n = len(s)
+    var depth = 0
+    var start = 0
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(s, i)
+        if b == 40 || b == 91 || b == 123 || b == 60 {
+            depth += 1
+        } else if b == 41 || b == 93 || b == 125 || b == 62 {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if b == sep_byte && depth == 0 {
+            let piece = Str.trim(Str.substr(s, start, i - start))
+            if piece != "" {
+                out = push(out, piece)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = Str.trim(Str.substr(s, start, n - start))
+    if tail != "" {
+        out = push(out, tail)
+    }
+    return out
+}
+
+fn _find_top_level_byte(s: str, target: i64) -> i64 {
+    let n = len(s)
+    var depth = 0
+    var i = 0
+    while i < n {
+        let b = Str.byte_at(s, i)
+        if b == 40 || b == 91 || b == 123 || b == 60 {
+            depth += 1
+        } else if b == 41 || b == 93 || b == 125 || b == 62 {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if b == target && depth == 0 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn _strip_generic_wrapper(t: str, prefix: str, open_b: str, close_b: str) -> Option<str> {
+    if Str.starts_with(t, "${prefix}${open_b}") && Str.ends_with(t, close_b) {
+        let pfx_len = len(prefix) + len(open_b)
+        return Option.Some(Str.trim(Str.substr(t, pfx_len, len(t) - pfx_len - len(close_b))))
+    }
+    return Option.None
+}
+
+// Map a raw type annotation from Python, TS/JS, Go, Rust, C/C++, Zig, or Maza to a Dew generator DSL expression.
+pub fn type_to_gen_expr(raw_type: str) -> (str, bool) {
+    var t = Str.trim(raw_type)
+    if t == "" {
+        return ("str_ascii(0..32)", false)
+    }
+    // Strip leading const / mut / & / * qualifiers
+    while Str.starts_with(t, "const ") || Str.starts_with(t, "mut ") || Str.starts_with(t, "&") || Str.starts_with(t, "*") {
+        if Str.starts_with(t, "const ") {
+            t = Str.trim(Str.substr(t, 6, len(t) - 6))
+        } else if Str.starts_with(t, "mut ") {
+            t = Str.trim(Str.substr(t, 4, len(t) - 4))
+        } else {
+            t = Str.trim(Str.substr(t, 1, len(t) - 1))
+        }
+    }
+    // Optional forms: `T | None`, `T | null`, `T | undefined`, `?T`, `T?`, `Option<T>`, `Optional[T]`
+    if Str.starts_with(t, "?") && len(t) > 1 {
+        let (inner, ok) = type_to_gen_expr(Str.substr(t, 1, len(t) - 1))
+        return ("option(${inner})", ok)
+    }
+    if Str.ends_with(t, "?") && len(t) > 1 {
+        let (inner, ok) = type_to_gen_expr(Str.substr(t, 0, len(t) - 1))
+        return ("option(${inner})", ok)
+    }
+    if Str.contains(t, "|") {
+        let union_parts = _split_top_level(t, 124)
+        var has_null = false
+        var non_null: [str] = []
+        for up in union_parts {
+            let ul = Str.lower(up)
+            if ul == "none" || ul == "null" || ul == "undefined" || ul == "nil" {
+                has_null = true
+            } else {
+                non_null = push(non_null, up)
+            }
+        }
+        if has_null && len(non_null) == 1 {
+            let (inner, ok) = type_to_gen_expr(non_null[0])
+            return ("option(${inner})", ok)
+        }
+    }
+    match _strip_generic_wrapper(t, "Option", "<", ">") {
+        Option.Some(inner_t) => {
+            let (inner, ok) = type_to_gen_expr(inner_t)
+            return ("option(${inner})", ok)
+        },
+        Option.None => {},
+    }
+    match _strip_generic_wrapper(t, "Optional", "[", "]") {
+        Option.Some(inner_t) => {
+            let (inner, ok) = type_to_gen_expr(inner_t)
+            return ("option(${inner})", ok)
+        },
+        Option.None => {},
+    }
+    // Array / slice / Vec / list forms
+    if Str.lower(t) == "[]byte" {
+        return ("bytes(0..128)", true)
+    }
+    if Str.starts_with(t, "[]") && len(t) > 2 {
+        let (inner, ok) = type_to_gen_expr(Str.substr(t, 2, len(t) - 2))
+        return ("array(${inner}, 0..12)", ok)
+    }
+    if Str.ends_with(t, "[]") && len(t) > 2 {
+        let (inner, ok) = type_to_gen_expr(Str.substr(t, 0, len(t) - 2))
+        return ("array(${inner}, 0..12)", ok)
+    }
+    if Str.starts_with(t, "[") && Str.ends_with(t, "]") && len(t) > 2 {
+        let (inner, ok) = type_to_gen_expr(Str.substr(t, 1, len(t) - 2))
+        return ("array(${inner}, 0..12)", ok)
+    }
+    for pfx in ["list", "List", "Sequence", "Iterable"] {
+        match _strip_generic_wrapper(t, pfx, "[", "]") {
+            Option.Some(inner_t) => {
+                let (inner, ok) = type_to_gen_expr(inner_t)
+                return ("array(${inner}, 0..12)", ok)
+            },
+            Option.None => {},
+        }
+    }
+    for pfx in ["Vec", "Array", "ReadonlyArray", "Slice"] {
+        match _strip_generic_wrapper(t, pfx, "<", ">") {
+            Option.Some(inner_t) => {
+                let (inner, ok) = type_to_gen_expr(inner_t)
+                return ("array(${inner}, 0..12)", ok)
+            },
+            Option.None => {},
+        }
+    }
+    // Map / dict / Record forms
+    for pfx in ["dict", "Dict", "Mapping"] {
+        match _strip_generic_wrapper(t, pfx, "[", "]") {
+            Option.Some(inner_t) => {
+                let kv = _split_top_level(inner_t, 44)
+                if len(kv) == 2 {
+                    let (kg, _) = type_to_gen_expr(kv[0])
+                    let (vg, _) = type_to_gen_expr(kv[1])
+                    return ("map(${kg}, ${vg}, 0..8)", true)
+                }
+                return ("map(str_lower(1..8), str_ascii(0..16), 0..8)", true)
+            },
+            Option.None => {},
+        }
+    }
+    for pfx in ["Map", "HashMap", "BTreeMap", "Record"] {
+        match _strip_generic_wrapper(t, pfx, "<", ">") {
+            Option.Some(inner_t) => {
+                let kv = _split_top_level(inner_t, 44)
+                if len(kv) == 2 {
+                    let (kg, _) = type_to_gen_expr(kv[0])
+                    let (vg, _) = type_to_gen_expr(kv[1])
+                    return ("map(${kg}, ${vg}, 0..8)", true)
+                }
+                return ("map(str_lower(1..8), str_ascii(0..16), 0..8)", true)
+            },
+            Option.None => {},
+        }
+    }
+    let low = Str.lower(t)
+    if low == "bool" || low == "boolean" || low == "_bool" {
+        return ("bool", true)
+    }
+    if low == "int" || low == "i8" || low == "i16" || low == "i32" || low == "i64" || low == "isize" || low == "long" || low == "short" || low == "int64_t" || low == "int32_t" || low == "integer" {
+        return ("int(-1000..1000)", true)
+    }
+    if low == "u8" || low == "u16" || low == "u32" || low == "u64" || low == "usize" || low == "uint" || low == "uint64_t" || low == "uint32_t" || low == "size_t" {
+        return ("nat(1000)", true)
+    }
+    if low == "float" || low == "f32" || low == "f64" || low == "double" || low == "number" {
+        return ("float(-1000.0..1000.0)", true)
+    }
+    if low == "str" || low == "string" || low == "char" || low == "char*" || low == "char *" || low == "std::string" || low == "string_view" {
+        return ("str_utf8(0..64)", true)
+    }
+    if low == "bytes" || low == "bytearray" || low == "uint8array" || low == "buffer" || low == "[]byte" {
+        return ("bytes(0..128)", true)
+    }
+    if low == "dict" || low == "object" {
+        return ("map(str_lower(1..8), str_ascii(0..16), 0..8)", true)
+    }
+    if low == "list" || low == "array" {
+        return ("array(str_ascii(0..16), 0..8)", true)
+    }
+    return ("str_ascii(0..32)", false)
+}
+
+fn _clean_param_name(raw: str) -> str {
+    var s = Str.trim(raw)
+    // Strip leading * / ** / ... / & / mut / var / let
+    while Str.starts_with(s, "*") || Str.starts_with(s, ".") || Str.starts_with(s, "&") {
+        s = Str.trim(Str.substr(s, 1, len(s) - 1))
+    }
+    if Str.starts_with(s, "mut ") {
+        s = Str.trim(Str.substr(s, 4, len(s) - 4))
+    }
+    if Str.ends_with(s, "?") {
+        s = Str.trim(Str.substr(s, 0, len(s) - 1))
+    }
+    return s
+}
+
+// Parse the first balanced `(...)` parameter list from a function/method declaration header.
+pub fn extract_param_list(sig_text: str) -> [ParamInfo] {
+    let open = Str.find(sig_text, "(")
+    if open < 0 {
+        return []
+    }
+    let n = len(sig_text)
+    var depth = 0
+    var close = -1
+    var i = open
+    while i < n {
+        let b = Str.byte_at(sig_text, i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 {
+                close = i
+                break
+            }
+        }
+        i += 1
+    }
+    if close <= open + 1 {
+        return []
+    }
+    let inner = Str.trim(Str.substr(sig_text, open + 1, close - open - 1))
+    if inner == "" || Str.lower(inner) == "void" {
+        return []
+    }
+    let raw_params = _split_top_level(inner, 44)
+    var out: [ParamInfo] = []
+    for rp in raw_params {
+        var p = Str.trim(rp)
+        if p == "" || p == "/" || p == "*" {
+            continue
+        }
+        // Strip default value (`= ...`)
+        let eq = _find_top_level_byte(p, 61)
+        if eq >= 0 {
+            p = Str.trim(Str.substr(p, 0, eq))
+        }
+        // Skip receiver params
+        let low_p = Str.lower(p)
+        if low_p == "self" || low_p == "cls" || low_p == "&self" || low_p == "&mut self" || low_p == "this" || Str.starts_with(low_p, "self:") || Str.starts_with(low_p, "this:") {
+            continue
+        }
+        let colon = _find_top_level_byte(p, 58)
+        if colon >= 0 {
+            let raw_name = Str.trim(Str.substr(p, 0, colon))
+            let is_opt_name = Str.ends_with(raw_name, "?")
+            let pname = _clean_param_name(raw_name)
+            var ptype = Str.trim(Str.substr(p, colon + 1, len(p) - colon - 1))
+            if is_opt_name && !Str.ends_with(ptype, "?") {
+                ptype = "${ptype}?"
+            }
+            let (ge, inf) = type_to_gen_expr(ptype)
+            if pname != "" {
+                out = push(out, ParamInfo {
+                    name: pname,
+                    raw_type: ptype,
+                    gen_expr: ge,
+                    inferred: inf,
+                })
+            }
+        } else {
+            // Go/C/Java style (`name Type` or `Type name`) or untyped JS/Python (`name`)
+            let parts = _split_top_level(p, 32)
+            if len(parts) == 1 {
+                let pname = _clean_param_name(parts[0])
+                if pname != "" {
+                    out = push(out, ParamInfo {
+                        name: pname,
+                        raw_type: "",
+                        gen_expr: "str_ascii(0..32)",
+                        inferred: false,
+                    })
+                }
+            } else if len(parts) >= 2 {
+                // Heuristic: if first token looks like a C/Java type keyword, last token is the name; else Go style `name Type`.
+                let first_low = Str.lower(parts[0])
+                let is_c_style = first_low == "int" || first_low == "long" || first_low == "short" || first_low == "char" || first_low == "float" || first_low == "double" || first_low == "bool" || first_low == "const" || first_low == "unsigned" || first_low == "size_t" || first_low == "int64_t" || first_low == "uint64_t" || first_low == "string"
+                if is_c_style {
+                    let pname = _clean_param_name(parts[len(parts) - 1])
+                    var type_parts: [str] = []
+                    var ti = 0
+                    while ti < len(parts) - 1 {
+                        type_parts = push(type_parts, parts[ti])
+                        ti += 1
+                    }
+                    let ptype = Str.join(type_parts, " ")
+                    let (ge, inf) = type_to_gen_expr(ptype)
+                    out = push(out, ParamInfo {
+                        name: pname,
+                        raw_type: ptype,
+                        gen_expr: ge,
+                        inferred: inf,
+                    })
+                } else {
+                    let pname = _clean_param_name(parts[0])
+                    var type_parts: [str] = []
+                    var ti = 1
+                    while ti < len(parts) {
+                        type_parts = push(type_parts, parts[ti])
+                        ti += 1
+                    }
+                    let ptype = Str.join(type_parts, " ")
+                    let (ge, inf) = type_to_gen_expr(ptype)
+                    out = push(out, ParamInfo {
+                        name: pname,
+                        raw_type: ptype,
+                        gen_expr: ge,
+                        inferred: inf,
+                    })
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Default (worker_rel_path, worker_argv) per language.
+pub fn default_worker_info(lang: str) -> (str, [str]) {
+    let l = Str.lower(lang)
+    if l == "python" {
+        return ("tests/dew_worker.py", ["python3", "tests/dew_worker.py"])
+    }
+    if l == "javascript" || l == "typescript" || l == "tsx" {
+        return ("tests/dew_worker.mjs", ["node", "tests/dew_worker.mjs"])
+    }
+    if l == "go" {
+        return ("tests/dew_worker.go", ["go", "run", "tests/dew_worker.go"])
+    }
+    if l == "rust" {
+        return ("tests/dew_worker.rs", ["cargo", "run", "--quiet", "--bin", "dew_worker"])
+    }
+    if l == "zig" {
+        return ("tests/dew_worker.zig", ["zig", "run", "tests/dew_worker.zig"])
+    }
+    return ("tests/dew_worker.py", ["python3", "tests/dew_worker.py"])
+}
+
+fn _format_str_array_toml(xs: [str]) -> str {
+    var parts: [str] = []
+    for x in xs {
+        parts = push(parts, "\"${x}\"")
+    }
+    return "[" + Str.join(parts, ", ") + "]"
+}
+
+fn _py_module_from_path(rel_path: str) -> str {
+    var p = rel_path
+    if Str.ends_with(p, ".py") {
+        p = Str.substr(p, 0, len(p) - 3)
+    }
+    return Str.replace(p, "/", ".")
+}
+
+pub fn render_pbt_toml_block(lang: str, rel_path: str, symbol: str, params: [ParamInfo], tape_mode: bool) -> str {
+    let (_, argv) = default_worker_info(lang)
+    var lines: [str] = ["[[pbt]]", "name = \"pbt-${symbol}\"", "files = \"${rel_path}\"", "symbols = [\"${symbol}\"]", "worker = ${_format_str_array_toml(argv)}", "target = \"${symbol}\"", "mode = \"${if tape_mode {
+        "tape"
+    } else {
+        "schema"
+    }}\"", "cases = 100"]
+    if !tape_mode {
+        if len(params) == 0 {
+            lines = push(lines, "input = \"str_ascii(0..32)\"")
+        } else {
+            lines = push(lines, "[pbt.input]")
+            for pr in params {
+                let note = if pr.inferred {
+                    ""
+                } else {
+                    " # TODO: adjust generator for '${pr.name}'"
+                }
+                lines = push(lines, "${pr.name} = \"${pr.gen_expr}\"${note}")
+            }
+        }
+    }
+    return Str.join(lines, "\n") + "\n"
+}
+
+pub fn render_mbt_toml_block(lang: str, rel_path: str, symbol: str, methods: [MethodSig], tape_mode: bool) -> str {
+    let (_, argv) = default_worker_info(lang)
+    var lines: [str] = ["[[mbt]]", "name = \"mbt-${symbol}\"", "files = \"${rel_path}\"", "symbols = [\"${symbol}\"]", "worker = ${_format_str_array_toml(argv)}", "target = \"${symbol}\"", "mode = \"${if tape_mode {
+        "tape"
+    } else {
+        "schema"
+    }}\"", "cases = 80", "max_steps = 25"]
+    if !tape_mode {
+        lines = push(lines, "[mbt.actions]")
+        if len(methods) == 0 {
+            lines = push(lines, "step = { weight = 1, args = { x = \"int(0..10)\" } } # TODO: add methods")
+        } else {
+            for m in methods {
+                if len(m.params) == 0 {
+                    lines = push(lines, "${m.name} = { weight = 1 }")
+                } else {
+                    var arg_parts: [str] = []
+                    for pr in m.params {
+                        arg_parts = push(arg_parts, "${pr.name} = \"${pr.gen_expr}\"")
+                    }
+                    lines = push(lines, "${m.name} = { weight = 1, args = { ${Str.join(arg_parts, ", ")} } }")
+                }
+            }
+        }
+    }
+    return Str.join(lines, "\n") + "\n"
+}
+
+pub fn render_pbt_worker_stub(lang: str, rel_path: str, symbol: str, params: [ParamInfo]) -> str {
+    let l = Str.lower(lang)
+    if l == "javascript" || l == "typescript" || l == "tsx" {
+        var arg_exprs: [str] = []
+        for pr in params {
+            arg_exprs = push(arg_exprs, "inp.${pr.name}")
+        }
+        let call_args = Str.join(arg_exprs, ", ")
+        let lines = ["// Dew PBT worker — run via `dew pbt`", "import readline from 'node:readline';", "import { ${symbol} } from '../${rel_path}';", "", "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });", "for await (const line of rl) {", "  if (!line.trim()) continue;", "  const req = JSON.parse(line);", "  if (req.op === 'hello') {", "    process.stdout.write(JSON.stringify({ ok: true, v: 1, targets: ['${symbol}'] }) + '\\n');", "    continue;", "  }", "  if (req.op === 'run' && req.target === '${symbol}') {", "    try {", "      const inp = req.input;", "      const res = ${symbol}(${call_args});", "      // TODO: replace with your property check on `res`", "      const ok = res !== undefined;", "      process.stdout.write(JSON.stringify(ok ? { verdict: 'pass' } : { verdict: 'fail', msg: 'property violated', actual: res }) + '\\n');", "    } catch (err) {", "      process.stdout.write(JSON.stringify({ verdict: 'fail', msg: String(err) }) + '\\n');", "    }", "  }", "}"]
+        return Str.join(lines, "\n") + "\n"
+    }
+    if l == "go" {
+        let lines = ["// Dew PBT worker — run via `dew pbt`", "package main", "", "import (", "\t\"bufio\"", "\t\"encoding/json\"", "\t\"fmt\"", "\t\"os\"", ")", "", "type Req struct {", "\tOp     string         `json:\"op\"`", "\tTarget string         `json:\"target\"`", "\tInput  map[string]any `json:\"input\"`", "}", "", "func main() {", "\tsc := bufio.NewScanner(os.Stdin)", "\tsc.Buffer(make([]byte, 1024*1024), 1024*1024)", "\tfor sc.Scan() {", "\t\tvar req Req", "\t\tif err := json.Unmarshal(sc.Bytes(), &req); err != nil { continue }", "\t\tif req.Op == \"hello\" {", "\t\t\tfmt.Println(`{\"ok\":true,\"v\":1,\"targets\":[\"${symbol}\"]}`)", "\t\t\tcontinue", "\t\t}", "\t\tif req.Op == \"run\" && req.Target == \"${symbol}\" {", "\t\t\t// TODO: call ${symbol} from ${rel_path} and check your property", "\t\t\t_ = req.Input", "\t\t\tfmt.Println(`{\"verdict\":\"pass\"}`)", "\t\t}", "\t}", "}"]
+        return Str.join(lines, "\n") + "\n"
+    }
+    // Default: Python worker
+    let mod_name = _py_module_from_path(rel_path)
+    var py_args: [str] = []
+    for pr in params {
+        py_args = push(py_args, "inp[\"${pr.name}\"]")
+    }
+    let call_s = Str.join(py_args, ", ")
+    let lines = ["# Dew PBT worker — run via `dew pbt`", "import json, sys", "from ${mod_name} import ${symbol}", "", "for line in sys.stdin:", "    line = line.strip()", "    if not line:", "        continue", "    req = json.loads(line)", "    op, target = req.get(\"op\"), req.get(\"target\")", "    if op == \"hello\":", "        print(json.dumps({\"ok\": True, \"v\": 1, \"targets\": [\"${symbol}\"]}), flush=True)", "        continue", "    if op == \"run\" and target == \"${symbol}\":", "        try:", "            inp = req[\"input\"]", "            res = ${symbol}(${call_s})", "            # TODO: assert your property on `res`", "            ok = res is not None", "            out = {\"verdict\": \"pass\"} if ok else {\"verdict\": \"fail\", \"msg\": f\"property failed: {res!r}\"}", "        except Exception as e:", "            out = {\"verdict\": \"fail\", \"msg\": f\"{type(e).__name__}: {e}\"}", "        print(json.dumps(out), flush=True)"]
+    return Str.join(lines, "\n") + "\n"
+}
+
+pub fn render_mbt_worker_stub(lang: str, rel_path: str, symbol: str, methods: [MethodSig]) -> str {
+    let l = Str.lower(lang)
+    if l == "javascript" || l == "typescript" || l == "tsx" {
+        var cases: [str] = []
+        for m in methods {
+            var a_exprs: [str] = []
+            for pr in m.params {
+                a_exprs = push(a_exprs, "args.${pr.name}")
+            }
+            cases = push(cases, "      if (cmd === '${m.name}') { sut.${m.name}(${Str.join(a_exprs, ", ")}); }")
+        }
+        let body = if len(cases) > 0 {
+            Str.join(cases, "\n")
+        } else {
+            "      // TODO: dispatch commands to `sut`"
+        }
+        let lines = ["// Dew MBT worker — run via `dew mbt`", "import readline from 'node:readline';", "import { ${symbol} } from '../${rel_path}';", "", "let sut = null;", "let model = {};", "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });", "for await (const line of rl) {", "  if (!line.trim()) continue;", "  const req = JSON.parse(line);", "  if (req.op === 'hello') {", "    process.stdout.write(JSON.stringify({ ok: true, v: 1, targets: ['${symbol}'] }) + '\\n');", "  } else if (req.op === 'reset' && req.target === '${symbol}') {", "    sut = new ${symbol}();", "    model = {};", "    process.stdout.write(JSON.stringify({ ok: true }) + '\\n');", "  } else if (req.op === 'step' && req.target === '${symbol}') {", "    try {", "      const { cmd, args = {} } = req;", body, "      // TODO: update `model` and verify `sut` matches `model`", "      process.stdout.write(JSON.stringify({ verdict: 'pass' }) + '\\n');", "    } catch (err) {", "      process.stdout.write(JSON.stringify({ verdict: 'fail', msg: String(err) }) + '\\n');", "    }", "  }", "}"]
+        return Str.join(lines, "\n") + "\n"
+    }
+    // Default: Python MBT worker
+    let mod_name = _py_module_from_path(rel_path)
+    var branches: [str] = []
+    var first = true
+    for m in methods {
+        var a_exprs: [str] = []
+        for pr in m.params {
+            a_exprs = push(a_exprs, "args[\"${pr.name}\"]")
+        }
+        let kw = if first {
+            "if"
+        } else {
+            "elif"
+        }
+        first = false
+        branches = push(branches, "            ${kw} cmd == \"${m.name}\":\n                sut.${m.name}(${Str.join(a_exprs, ", ")})")
+    }
+    let dispatch = if len(branches) > 0 {
+        Str.join(branches, "\n")
+    } else {
+        "            pass  # TODO: dispatch actions to sut"
+    }
+    let lines = ["# Dew MBT worker — run via `dew mbt`", "import json, sys", "from ${mod_name} import ${symbol}", "", "sut, model = None, None", "for line in sys.stdin:", "    line = line.strip()", "    if not line:", "        continue", "    req = json.loads(line)", "    op, target = req.get(\"op\"), req.get(\"target\")", "    if op == \"hello\":", "        print(json.dumps({\"ok\": True, \"v\": 1, \"targets\": [\"${symbol}\"]}), flush=True)", "    elif op == \"reset\" and target == \"${symbol}\":", "        sut, model = ${symbol}(), {}", "        print(json.dumps({\"ok\": True}), flush=True)", "    elif op == \"step\" and target == \"${symbol}\":", "        try:", "            cmd, args = req[\"cmd\"], req.get(\"args\", {})", dispatch, "            # TODO: update `model` and verify invariants against `sut`", "            out = {\"verdict\": \"pass\"}", "        except Exception as e:", "            out = {\"verdict\": \"fail\", \"msg\": f\"{type(e).__name__}: {e}\"}", "        print(json.dumps(out), flush=True)"]
+    return Str.join(lines, "\n") + "\n"
+}
+
+// ==================== INLINE PURE TESTS ====================
+expect {
+    let ps = extract_param_list("def cart_total(self, items: list[int], coupon: str | None = None, tax: float = 0.1) -> int:")
+    len(ps) == 3 && ps[0].name == "items" && ps[0].gen_expr == "array(int(-1000..1000), 0..12)" && ps[1].name == "coupon" && ps[1].gen_expr == "option(str_utf8(0..64))" && ps[2].name == "tax" && ps[2].gen_expr == "float(-1000.0..1000.0)"
+}
+
+expect {
+    let ps_c = extract_param_list("int add(int a, const char *label)")
+    let ps_go = extract_param_list("func Put(k string, v []byte) error")
+    len(ps_c) == 2 && ps_c[0].name == "a" && ps_c[0].gen_expr == "int(-1000..1000)" && ps_c[1].name == "label" && len(ps_go) == 2 && ps_go[0].name == "k" && ps_go[0].gen_expr == "str_utf8(0..64)" && ps_go[1].gen_expr == "bytes(0..128)"
+}

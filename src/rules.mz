@@ -1,0 +1,912 @@
+import ast_db
+import async_jobs
+import core.ast_diff
+import core.ast_graph
+import core.oil
+import core.rules_parse
+import core.sym_locks
+import core.types
+import dew_script
+import std.Db
+import std.Fs
+import std.Map
+import std.Os
+import std.Str
+import std.Test
+import std.Time
+import sym_locks_store
+import ts_client
+
+extern fn maza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn maza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn maza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn maza_db_step!(stmt: Db.Stmt) -> i64
+extern fn maza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn maza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+pub struct RuleViolation {
+    rule_name: str,
+    path: str,
+    line: i64,
+    col: i64,
+    severity: i64,
+    message: str,
+}
+
+fn _parent_dir(p: str) -> str {
+    let n = len(p)
+    var i = n - 1
+    while i > 0 && Str.byte_at(p, i) == 47 {
+        i -= 1
+    }
+    while i > 0 && Str.byte_at(p, i) != 47 {
+        i -= 1
+    }
+    if i <= 0 {
+        return if Str.starts_with(p, "/") {
+            "/"
+        } else {
+            ""
+        }
+    }
+    return Str.substr(p, 0, i)
+}
+
+// Walk up from start_dir (or file's parent dir) looking for dew.toml.
+// Returns Option.Some((dew_toml_path, project_root_dir)).
+pub fn find_dew_toml!(start_path: str) -> Option<(str, str)> {
+    var dir = oil.strip_trailing_slash(start_path)
+    if dir != "" && Fs.is_file!(dir) {
+        dir = _parent_dir(dir)
+    }
+    var hops = 0
+    while dir != "" && hops < 12 {
+        let cand = if dir == "/" {
+            "/dew.toml"
+        } else {
+            "${dir}/dew.toml"
+        }
+        if Fs.is_file!(cand) {
+            return Option.Some((cand, dir))
+        }
+        let up = _parent_dir(dir)
+        if up == dir {
+            break
+        }
+        dir = up
+        hops += 1
+    }
+    return Option.None
+}
+
+pub fn load_rules!(root_dir: str) -> Result<[rules_parse.ArchRule], str> {
+    let clean = oil.strip_trailing_slash(root_dir)
+    let toml_path = if clean == "" || clean == "/" {
+        "/dew.toml"
+    } else {
+        "${clean}/dew.toml"
+    }
+    if !Fs.is_file!(toml_path) {
+        return Result.Ok([])
+    }
+    let raw = Fs.read_file!(toml_path)?
+    return rules_parse.parse_dew_toml(raw)
+}
+
+fn _import_matches(actual: str, forbidden: str) -> bool {
+    if actual == "" || forbidden == "" {
+        return false
+    }
+    if actual == forbidden || actual == "node:${forbidden}" {
+        return true
+    }
+    if Str.starts_with(actual, "${forbidden}/") || Str.starts_with(actual, "node:${forbidden}/") {
+        return true
+    }
+    if Str.starts_with(actual, "${forbidden}.") || Str.starts_with(actual, "${forbidden}::") {
+        return true
+    }
+    return false
+}
+
+fn _call_matches(actual: str, forbidden: str) -> bool {
+    if actual == "" || forbidden == "" {
+        return false
+    }
+    if actual == forbidden {
+        return true
+    }
+    if Str.ends_with(actual, ".${forbidden}") || Str.ends_with(actual, "::${forbidden}") {
+        return true
+    }
+    return false
+}
+
+fn _strip_ext(p: str) -> str {
+    let n = len(p)
+    var i = n - 1
+    while i >= 0 {
+        let b = Str.byte_at(p, i)
+        if b == 46 {
+            return Str.substr(p, 0, i)
+        }
+        if b == 47 {
+            break
+        }
+        i -= 1
+    }
+    return p
+}
+
+fn _basename_of(p: str) -> str {
+    let n = len(p)
+    var i = n - 1
+    while i >= 0 && Str.byte_at(p, i) != 47 {
+        i -= 1
+    }
+    return if i >= 0 {
+        Str.substr(p, i + 1, n - i - 1)
+    } else {
+        p
+    }
+}
+
+fn _resolve_import_target(src_path: str, raw_mod: str, indexed_files: [str]) -> str {
+    var clean = Str.trim(raw_mod)
+    if Str.starts_with(clean, "./") {
+        clean = Str.substr(clean, 2, len(clean) - 2)
+    }
+    if clean == "" {
+        return ""
+    }
+    let clean_slash = Str.replace(clean, ".", "/")
+    let clean_noext = _strip_ext(clean)
+    let src_dir = _parent_dir(src_path)
+    let rel_cand = if src_dir != "" {
+        "${src_dir}/${clean}"
+    } else {
+        clean
+    }
+    let rel_noext = _strip_ext(rel_cand)
+    for f in indexed_files {
+        if f == src_path {
+            continue
+        }
+        let f_noext = _strip_ext(f)
+        let f_base = _basename_of(f)
+        let f_base_noext = _strip_ext(f_base)
+        if f == clean || f == rel_cand || f_noext == rel_noext || f_noext == clean_noext || f_noext == clean_slash || f_base == clean || f_base_noext == clean_noext {
+            return f
+        }
+    }
+    return ""
+}
+
+fn _default_msg(rule: rules_parse.ArchRule, fallback: str) -> str {
+    let custom = Str.trim(rule.message)
+    return if custom != "" {
+        custom
+    } else {
+        fallback
+    }
+}
+
+// Run all dew.toml [[rule]] checks against .dew/index.db.
+// If only_rel_path != "", filters violations to that relative file path.
+pub fn run_rules!(root_dir: str, only_rel_path: str) -> Result<[RuleViolation], str> {
+    let rules = load_rules!(root_dir)?
+    let sym_reps = sym_locks_store.verify_all!(root_dir, Time.now_ms!())
+    let has_script = dew_script.has_dew_maza!(root_dir)
+    if len(rules) == 0 && len(sym_reps) == 0 && !has_script {
+        return Result.Ok([])
+    }
+    var out: [RuleViolation] = []
+    // Tier 3 pure `check_*` functions in dew.mz (sandboxed + --pure-only, zero trust prompt)
+    if has_script {
+        let script_vs = dew_script.run_dew_maza_checks!(root_dir, only_rel_path)?
+        for sv in script_vs {
+            out = push(out, RuleViolation {
+                rule_name: sv.rule_name,
+                path: sv.path,
+                line: sv.line,
+                col: sv.col,
+                severity: sv.severity,
+                message: sv.message,
+            })
+        }
+    }
+    // Always verify out-of-repo AST symbol locks (even if dew.toml has 0 [[rule]] blocks!)
+    for rep in sym_reps {
+        let lk = rep.lock
+        if only_rel_path != "" && lk.rel_path != only_rel_path {
+            continue
+        }
+        let why = if lk.reason != "" {
+            " (${lk.reason})"
+        } else {
+            ""
+        }
+        match rep.state {
+            sym_locks.SymVerifyState.SigTampered => {
+                out = push(out, RuleViolation {
+                    rule_name: "sym-lock",
+                    path: lk.rel_path,
+                    line: rep.cur_line,
+                    col: 0,
+                    severity: 1,
+                    message: "[sym-lock] LOCK TAMPERED: signature of '${lk.symbol}' changed${why}",
+                })
+            },
+            sym_locks.SymVerifyState.BodyTampered => {
+                out = push(out, RuleViolation {
+                    rule_name: "sym-lock",
+                    path: lk.rel_path,
+                    line: rep.cur_line,
+                    col: 0,
+                    severity: 1,
+                    message: "[sym-lock] LOCK TAMPERED: body of '${lk.symbol}' changed${why}",
+                })
+            },
+            sym_locks.SymVerifyState.Missing => {
+                out = push(out, RuleViolation {
+                    rule_name: "sym-lock",
+                    path: lk.rel_path,
+                    line: 1,
+                    col: 0,
+                    severity: 1,
+                    message: "[sym-lock] LOCKED SYMBOL DELETED: '${lk.symbol}' missing from ${lk.rel_path}${why}",
+                })
+            },
+            _ => {},
+        }
+    }
+    if len(rules) == 0 {
+        return Result.Ok(out)
+    }
+    let db_path = ast_db.index_db_path(root_dir)
+    if !Fs.is_file!(db_path) {
+        return Result.Ok(out)
+    }
+    let db = Db.open!(db_path)?
+    let _ = Db.exec!(db, "PRAGMA busy_timeout = 2000")
+    // Enforce engine-level read-only safety for Tier 2 SQL rules!
+    let _ = Db.exec!(db, "PRAGMA query_only = ON")
+    for rule in rules {
+        // Tier 1a: forbid_import (supports string or array of strings!)
+        let forbid_imps = if len(rule.forbid_imports) > 0 { rule.forbid_imports } else if rule.forbid_import != "" { [rule.forbid_import] } else { [] }
+        if len(forbid_imps) > 0 {
+            let stmt = maza_db_prepare!(db, "SELECT f.path, n.start_line, n.start_col, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.kind IN ('import_statement','import_from_statement','import_declaration','import_spec','preproc_include','use_declaration') AND n.name != '' ORDER BY f.path, n.start_line")
+            while maza_db_step!(stmt) == 1 {
+                let rel = maza_db_col_str(stmt, 0)
+                let ln = maza_db_col_i64(stmt, 1)
+                let col = maza_db_col_i64(stmt, 2)
+                let mod_name = maza_db_col_str(stmt, 3)
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                var matched_imp = false
+                for fi in forbid_imps {
+                    if _import_matches(mod_name, fi) {
+                        matched_imp = true
+                        break
+                    }
+                }
+                if matched_imp {
+                    let msg = _default_msg(rule, "forbidden import '${mod_name}'")
+                    out = push(out, RuleViolation {
+                        rule_name: rule.name,
+                        path: rel,
+                        line: ln,
+                        col: col,
+                        severity: rule.severity,
+                        message: "[${rule.name}] ${msg}",
+                    })
+                }
+            }
+        }
+        // Tier 1b: forbid_call (supports string or array of strings!)
+        let forbid_cs = if len(rule.forbid_calls) > 0 { rule.forbid_calls } else if rule.forbid_call != "" { [rule.forbid_call] } else { [] }
+        if len(forbid_cs) > 0 {
+            let stmt = maza_db_prepare!(db, "SELECT f.path, n.start_line, n.start_col, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.kind IN ('call_expression','function_call','method_invocation','call') AND n.name != '' ORDER BY f.path, n.start_line")
+            while maza_db_step!(stmt) == 1 {
+                let rel = maza_db_col_str(stmt, 0)
+                let ln = maza_db_col_i64(stmt, 1)
+                let col = maza_db_col_i64(stmt, 2)
+                let callee = maza_db_col_str(stmt, 3)
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                var matched_c = false
+                for fc in forbid_cs {
+                    if _call_matches(callee, fc) {
+                        matched_c = true
+                        break
+                    }
+                }
+                if matched_c {
+                    let msg = _default_msg(rule, "forbidden call '${callee}'")
+                    out = push(out, RuleViolation {
+                        rule_name: rule.name,
+                        path: rel,
+                        line: ln,
+                        col: col,
+                        severity: rule.severity,
+                        message: "[${rule.name}] ${msg}",
+                    })
+                }
+            }
+        }
+        // Tier 1c: forbid_kind (supports string or array of strings!)
+        let forbid_ks = if len(rule.forbid_kinds) > 0 { rule.forbid_kinds } else if rule.forbid_kind != "" { [rule.forbid_kind] } else { [] }
+        for fk in forbid_ks {
+            let stmt = maza_db_prepare!(db, "SELECT f.path, n.start_line, n.start_col, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.kind = ?1 ORDER BY f.path, n.start_line")
+            maza_db_bind_str!(stmt, 1, fk)
+            while maza_db_step!(stmt) == 1 {
+                let rel = maza_db_col_str(stmt, 0)
+                let ln = maza_db_col_i64(stmt, 1)
+                let col = maza_db_col_i64(stmt, 2)
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                let msg = _default_msg(rule, "forbidden AST node '${fk}'")
+                out = push(out, RuleViolation {
+                    rule_name: rule.name,
+                    path: rel,
+                    line: ln,
+                    col: col,
+                    severity: rule.severity,
+                    message: "[${rule.name}] ${msg}",
+                })
+            }
+        }
+        // Tier 1d: max_fn_lines
+        if rule.max_fn_lines > 0 {
+            let stmt = maza_db_prepare!(db, "SELECT f.path, n.start_line, n.start_col, n.name, (n.end_line - n.start_line + 1) FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND (n.kind LIKE '%function%' OR n.kind LIKE '%method%') AND (n.end_line - n.start_line + 1) > ?1 ORDER BY f.path, n.start_line")
+            maza_db_bind_i64!(stmt, 1, rule.max_fn_lines)
+            while maza_db_step!(stmt) == 1 {
+                let rel = maza_db_col_str(stmt, 0)
+                let ln = maza_db_col_i64(stmt, 1)
+                let col = maza_db_col_i64(stmt, 2)
+                let fname = maza_db_col_str(stmt, 3)
+                let flines = maza_db_col_i64(stmt, 4)
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                let base = _default_msg(rule, "function '${fname}' is ${flines} lines (max ${rule.max_fn_lines})")
+                out = push(out, RuleViolation {
+                    rule_name: rule.name,
+                    path: rel,
+                    line: ln,
+                    col: col,
+                    severity: rule.severity,
+                    message: "[${rule.name}] ${base} (${fname}: ${flines}L)",
+                })
+            }
+        }
+        // Tier 1e: forbid_cycles (circular module imports across indexed files)
+        if rule.forbid_cycles {
+            var all_files: [str] = []
+            {
+                let fs_stmt = maza_db_prepare!(db, "SELECT path FROM ts_files ORDER BY path")
+                while maza_db_step!(fs_stmt) == 1 {
+                    all_files = push(all_files, maza_db_col_str(fs_stmt, 0))
+                }
+            }
+            var imp_edges: [(str, str)] = []
+            var edge_line: Map<str, i64> = Map.new()
+            {
+                let is_stmt = maza_db_prepare!(db, "SELECT path, module, start_line FROM v_imports ORDER BY path, start_line")
+                while maza_db_step!(is_stmt) == 1 {
+                    let spath = maza_db_col_str(is_stmt, 0)
+                    let mod_s = maza_db_col_str(is_stmt, 1)
+                    let ln = maza_db_col_i64(is_stmt, 2)
+                    if !rules_parse.rule_applies_to(rule, spath) {
+                        continue
+                    }
+                    let dst = _resolve_import_target(spath, mod_s, all_files)
+                    if dst != "" {
+                        imp_edges = push(imp_edges, (spath, dst))
+                        let ek = "${spath}->${dst}"
+                        match Map.get(edge_line, ek) {
+                            Option.Some(_) => {},
+                            Option.None => {
+                                edge_line = Map.set(edge_line, ek, ln)
+                            },
+                        }
+                    }
+                }
+            }
+            let cycles = ast_diff.find_import_cycles(imp_edges)
+            for cyc in cycles {
+                if len(cyc) < 2 {
+                    continue
+                }
+                let first_f = cyc[0]
+                if only_rel_path != "" && first_f != only_rel_path {
+                    continue
+                }
+                let ln = Map.get_or(edge_line, "${cyc[0]}->${cyc[1]}", 1)
+                let chain = Str.join(cyc, " → ") + " → ${first_f}"
+                let msg = _default_msg(rule, "circular import: ${chain}")
+                out = push(out, RuleViolation {
+                    rule_name: rule.name,
+                    path: first_f,
+                    line: ln,
+                    col: 0,
+                    severity: rule.severity,
+                    message: "[${rule.name}] ${msg} (${chain})",
+                })
+            }
+        }
+        // Tier 1f: forbid_unused (unreferenced declarations from v_unreferenced_decls)
+        if rule.forbid_unused {
+            let stmt = maza_db_prepare!(db, "SELECT path, kind, name, start_line FROM v_unreferenced_decls ORDER BY path, start_line")
+            while maza_db_step!(stmt) == 1 {
+                let rel = maza_db_col_str(stmt, 0)
+                let kind = maza_db_col_str(stmt, 1)
+                let name = maza_db_col_str(stmt, 2)
+                let ln = maza_db_col_i64(stmt, 3)
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                let base = _default_msg(rule, "unused ${kind} '${name}'")
+                out = push(out, RuleViolation {
+                    rule_name: rule.name,
+                    path: rel,
+                    line: ln,
+                    col: 0,
+                    severity: rule.severity,
+                    message: "[${rule.name}] ${base} (${name})",
+                })
+            }
+        }
+        // Tier 1g: forbid_dupes (duplicate function/decl bodies sharing normalized body_hash)
+        if rule.forbid_dupes {
+            let stmt = maza_db_prepare!(db, "SELECT f.path, n.start_line, n.name, n.body_hash FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND n.body_hash != '' AND (n.end_line - n.start_line) >= 1 AND n.body_hash IN (SELECT body_hash FROM v_duplicates) ORDER BY n.body_hash, f.path, n.start_line")
+            while maza_db_step!(stmt) == 1 {
+                let rel = maza_db_col_str(stmt, 0)
+                let ln = maza_db_col_i64(stmt, 1)
+                let name = maza_db_col_str(stmt, 2)
+                let bh = maza_db_col_str(stmt, 3)
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                let sh = if len(bh) > 6 {
+                    Str.substr(bh, 0, 6)
+                } else {
+                    bh
+                }
+                let base = _default_msg(rule, "duplicate body for '${name}' (#${sh})")
+                out = push(out, RuleViolation {
+                    rule_name: rule.name,
+                    path: rel,
+                    line: ln,
+                    col: 0,
+                    severity: rule.severity,
+                    message: "[${rule.name}] ${base} (${name} #${sh})",
+                })
+            }
+        }
+        // Tier 1h: max_reassignments (variables mutated more than N times in a scope via v_reassigned_symbols)
+        if rule.max_reassignments >= 0 {
+            let stmt = maza_db_prepare!(db, "SELECT path, name, writes, first_line FROM v_reassigned_symbols WHERE writes > ?1 ORDER BY path, first_line")
+            maza_db_bind_i64!(stmt, 1, rule.max_reassignments)
+            while maza_db_step!(stmt) == 1 {
+                let rel = maza_db_col_str(stmt, 0)
+                let vname = maza_db_col_str(stmt, 1)
+                let writes = maza_db_col_i64(stmt, 2)
+                let ln = maza_db_col_i64(stmt, 3)
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                let base = _default_msg(rule, "variable '${vname}' reassigned ${writes} time(s) (max ${rule.max_reassignments})")
+                out = push(out, RuleViolation {
+                    rule_name: rule.name,
+                    path: rel,
+                    line: ln,
+                    col: 0,
+                    severity: rule.severity,
+                    message: "[${rule.name}] ${base} (${vname}: ${writes} writes)",
+                })
+            }
+        }
+        // Tier 1i: forbid_reaches (transitive call-graph reachability with optional `symbols` filter & `unless_calls` guard!)
+        if rule.forbid_reaches != "" {
+            let all_edges = ast_db.load_all_call_edges!(root_dir)
+            let stmt = maza_db_prepare!(db, "SELECT f.path, n.start_line, n.start_col, n.name FROM ts_nodes n JOIN ts_files f ON f.id = n.file_id WHERE n.is_decl = 1 AND (n.kind LIKE '%function%' OR n.kind LIKE '%method%') AND n.name != '' ORDER BY f.path, n.start_line")
+            while maza_db_step!(stmt) == 1 {
+                let rel = maza_db_col_str(stmt, 0)
+                let ln = maza_db_col_i64(stmt, 1)
+                let col = maza_db_col_i64(stmt, 2)
+                let fname = maza_db_col_str(stmt, 3)
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                if rule.symbols != "" && !ast_graph.name_matches(rule.symbols, fname) {
+                    continue
+                }
+                match ast_graph.find_unprotected_reach(all_edges, fname, rule.forbid_reaches, rule.unless_calls, 12) {
+                    Option.Some(chain) => {
+                        let path_s = Str.join(chain, " → ")
+                        let guard_note = if rule.unless_calls != "" {
+                            " without calling '${rule.unless_calls}'"
+                        } else {
+                            ""
+                        }
+                        let base = _default_msg(rule, "'${fname}' reaches '${rule.forbid_reaches}'${guard_note}")
+                        out = push(out, RuleViolation {
+                            rule_name: rule.name,
+                            path: rel,
+                            line: ln,
+                            col: col,
+                            severity: rule.severity,
+                            message: "[${rule.name}] ${base} (${path_s})",
+                        })
+                    },
+                    Option.None => {},
+                }
+            }
+        }
+        // Tier 2: Read-only custom SQL rule returning (path, line[, message])
+        if rule.sql_query != "" {
+            let safe_sql = rules_parse.validate_readonly_sql(rule.sql_query)?
+            let stmt = maza_db_prepare!(db, safe_sql)
+            while maza_db_step!(stmt) == 1 {
+                let rel = maza_db_col_str(stmt, 0)
+                let ln = maza_db_col_i64(stmt, 1)
+                let row_msg = Str.trim(maza_db_col_str(stmt, 2))
+                if rel == "" {
+                    continue
+                }
+                if only_rel_path != "" && rel != only_rel_path {
+                    continue
+                }
+                if !rules_parse.rule_applies_to(rule, rel) {
+                    continue
+                }
+                let msg = if row_msg != "" {
+                    row_msg
+                } else {
+                    _default_msg(rule, "rule '${rule.name}' violated")
+                }
+                let final_ln = if ln > 0 {
+                    ln
+                } else {
+                    1
+                }
+                out = push(out, RuleViolation {
+                    rule_name: rule.name,
+                    path: rel,
+                    line: final_ln,
+                    col: 0,
+                    severity: rule.severity,
+                    message: "[${rule.name}] ${msg}",
+                })
+            }
+        }
+    }
+    return Result.Ok(out)
+}
+
+pub fn violations_to_diags(vs: [RuleViolation]) -> [types.DiagItem] {
+    var out: [types.DiagItem] = []
+    for v in vs {
+        out = push(out, types.DiagItem {
+            line: v.line,
+            col: v.col,
+            severity: v.severity,
+            message: v.message,
+        })
+    }
+    return out
+}
+
+pub fn violations_to_picker(root_dir: str, vs: [RuleViolation]) -> [types.PickerItem] {
+    let clean = oil.strip_trailing_slash(root_dir)
+    var out: [types.PickerItem] = []
+    for v in vs {
+        let full = if Str.starts_with(v.path, "/") {
+            v.path
+        } else {
+            "${clean}/${v.path}"
+        }
+        let badge = if v.severity == 1 {
+            "●"
+        } else if v.severity == 2 {
+            "▲"
+        } else {
+            "ℹ"
+        }
+        out = push(out, types.PickerItem {
+            title: "${badge} ${v.message}",
+            subtitle: "${v.path}:${v.line}",
+            path: full,
+            line: v.line,
+            col: v.col,
+        })
+    }
+    return out
+}
+
+pub fn format_violation(v: RuleViolation) -> str {
+    let sev = if v.severity == 1 {
+        "error"
+    } else if v.severity == 2 {
+        "warning"
+    } else {
+        "info"
+    }
+    return "${v.path}:${v.line}: ${sev}: ${v.message}"
+}
+
+pub fn has_dew_toml!(root_dir: str) -> bool {
+    let clean = oil.strip_trailing_slash(root_dir)
+    let p = if clean == "" || clean == "/" {
+        "/dew.toml"
+    } else {
+        "${clean}/dew.toml"
+    }
+    return Fs.is_file!(p)
+}
+
+fn _abs_path!(path: str) -> str {
+    var clean = Str.trim(path)
+    while Str.starts_with(clean, "./") {
+        clean = Str.substr(clean, 2, len(clean) - 2)
+    }
+    if clean == "" || Str.starts_with(clean, "/") {
+        return clean
+    }
+    return "${oil.strip_trailing_slash(Os.cwd!())}/${clean}"
+}
+
+// Background worker: evaluate dew.toml [[rule]] checks for file_path and push gutter/inline diagnostics.
+pub fn spawn_check_file!(root_dir: str, file_path: str, bus: async_jobs.BgBus) -> void {
+    if file_path == "" {
+        return
+    }
+    let abs_fp = _abs_path!(file_path)
+    let eff_root = if has_dew_toml!(root_dir) || dew_script.has_dew_maza!(root_dir) {
+        root_dir
+    } else {
+        match find_dew_toml!(abs_fp) {
+            Option.Some(pair) => pair.1,
+            Option.None => match dew_script.find_dew_maza!(abs_fp) {
+                Option.Some(pair_s) => pair_s.1,
+                Option.None => match find_dew_toml!(root_dir) {
+                    Option.Some(pair2) => pair2.1,
+                    Option.None => match dew_script.find_dew_maza!(root_dir) {
+                        Option.Some(pair3) => pair3.1,
+                        Option.None => return,
+                    },
+                },
+            },
+        }
+    }
+    let _t = spawn || {
+        let rel = ast_db.rel_to_root(abs_fp, eff_root)
+        match run_rules!(eff_root, rel) {
+            Result.Ok(vs) => {
+                let diags = violations_to_diags(vs)
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.RuleDiagnostics((file_path, diags, "")))
+            },
+            Result.Err(e) => {
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.RuleDiagnostics((file_path, [], "dew.toml error: ${e}")))
+            },
+        }
+    }
+}
+
+fn test_dew_rules_end_to_end!() -> void {
+    match ts_client.find_sidecar_bin!() {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-rules-e2e-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let client = match ts_client.start!(tmp) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    defer {
+        ts_client.shutdown!(Option.Some(client))
+    }
+    let _ = Fs.mkdir_all!("${tmp}/src/core")
+    let _ = Fs.mkdir_all!("${tmp}/src/shell")
+    // Write a dew.toml with both Tier 1 and Tier 2 SQL rules!
+    let toml = "[[rule]]\nname = \"core-no-stdio\"\nfiles = \"src/core/**\"\nforbid_import = \"stdio.h\"\nmessage = \"Core C modules must not include stdio.h\"\n\n[[rule]]\nname = \"no-printf\"\nfiles = \"src/core/**\"\nforbid_call = \"printf\"\nseverity = \"warning\"\nmessage = \"Do not call printf in core\"\n\n[[rule]]\nname = \"max-3-lines\"\nfiles = \"src/**\"\nmax_fn_lines = 3\nseverity = \"warning\"\n\n[[rule]]\nname = \"sql-no-goto\"\nsql = \"\"\"\nSELECT f.path, n.start_line, 'avoid goto statement'\nFROM ts_nodes n JOIN ts_files f ON f.id = n.file_id\nWHERE n.kind = 'goto_statement'\n\"\"\"\n"
+    let _ = Fs.write_file!("${tmp}/dew.toml", toml)
+    if ts_client.has_parser!(client, "c") {
+        let core_c = "#include <stdio.h>\nvoid bad_core(void) {\n    printf(\"nope\");\n    goto end;\nend:\n    return;\n}\n"
+        let shell_c = "#include <stdio.h>\nvoid ok_shell(void) { printf(\"allowed\"); }\n"
+        let _ = Fs.write_file!("${tmp}/src/core/bad.c", core_c)
+        let _ = Fs.write_file!("${tmp}/src/shell/ok.c", shell_c)
+        let _ = ts_client.index_workspace_sync!(client, true)
+        match run_rules!(tmp, "") {
+            Result.Ok(vs) => {
+                // bad.c violates: core-no-stdio (import), no-printf (call), max-3-lines (6L fn), sql-no-goto (Tier 2 SQL)
+                // ok.c is in src/shell so core-no-stdio & no-printf must NOT fire on it!
+                Test.assert_eq_i64!(len(vs), 4, "expected exactly 4 violations in src/core/bad.c and 0 in src/shell/ok.c")
+                var saw_import = false
+                var saw_call = false
+                var saw_len = false
+                var saw_sql = false
+                for v in vs {
+                    Test.assert_eq_str!(v.path, "src/core/bad.c", "all violations should be in src/core/bad.c")
+                    if v.rule_name == "core-no-stdio" {
+                        saw_import = true
+                    } else if v.rule_name == "no-printf" {
+                        saw_call = true
+                    } else if v.rule_name == "max-3-lines" {
+                        saw_len = true
+                    } else if v.rule_name == "sql-no-goto" {
+                        saw_sql = true
+                    }
+                }
+                Test.assert_true!(saw_import, "forbid_import fired")
+                Test.assert_true!(saw_call, "forbid_call fired")
+                Test.assert_true!(saw_len, "max_fn_lines fired")
+                Test.assert_true!(saw_sql, "Tier 2 SQL rule fired")
+            },
+            Result.Err(e) => Test.fail!("run_rules! failed: ${e}"),
+        }
+    }
+}
+
+fn test_dew_rules_v2_cycles_unused_dupes!() -> void {
+    match ts_client.find_sidecar_bin!() {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-rules-v2-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let client = match ts_client.start!(tmp) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    defer {
+        ts_client.shutdown!(Option.Some(client))
+    }
+    if !ts_client.has_parser!(client, "c") {
+        return
+    }
+    let toml = "[[rule]]\nname = \"no-cycles\"\nforbid_cycles = true\n\n[[rule]]\nname = \"no-unused\"\nforbid_unused = true\nseverity = \"warning\"\n\n[[rule]]\nname = \"no-dupes\"\nforbid_dupes = true\nseverity = \"warning\"\n\n[[rule]]\nname = \"max-1-reassign\"\nmax_reassignments = 1\nseverity = \"warning\"\n"
+    let _ = Fs.write_file!("${tmp}/dew.toml", toml)
+    let a_c = "#include \"b.c\"\nint dup_a(int x) {\n    int r = x + 5;\n    return r * 2;\n}\nint main(void) {\n    int mut_v = 0;\n    mut_v = 1;\n    mut_v += 2;\n    return dup_a(mut_v);\n}\n"
+    let b_c = "#include \"a.c\"\nint dup_b(int x) {\n    int r = x + 5;\n    return r * 2;\n}\n"
+    let _ = Fs.write_file!("${tmp}/a.c", a_c)
+    let _ = Fs.write_file!("${tmp}/b.c", b_c)
+    let _ = ts_client.index_workspace_sync!(client, true)
+    match run_rules!(tmp, "") {
+        Result.Ok(vs) => {
+            var saw_cyc = false
+            var saw_unused = false
+            var saw_dupes = false
+            var saw_reassign = false
+            for v in vs {
+                if v.rule_name == "no-cycles" {
+                    saw_cyc = true
+                } else if v.rule_name == "no-unused" {
+                    saw_unused = true
+                } else if v.rule_name == "no-dupes" {
+                    saw_dupes = true
+                } else if v.rule_name == "max-1-reassign" {
+                    saw_reassign = true
+                }
+            }
+            Test.assert_true!(saw_cyc, "forbid_cycles detected a.c <-> b.c cycle")
+            Test.assert_true!(saw_unused, "forbid_unused detected unreferenced dup_b")
+            Test.assert_true!(saw_dupes, "forbid_dupes detected identical body_hash across dup_a/dup_b")
+            Test.assert_true!(saw_reassign, "max_reassignments detected mut_v with 2 writes (> 1)")
+        },
+        Result.Err(e) => Test.fail!("v2 run_rules! failed: ${e}"),
+    }
+}
+
+fn test_example_dew_toml_runs_cleanly!() -> void {
+    match ts_client.find_sidecar_bin!() {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-example-toml-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let client = match ts_client.start!(tmp) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    defer {
+        ts_client.shutdown!(Option.Some(client))
+    }
+    if !ts_client.has_parser!(client, "c") {
+        return
+    }
+    let _ = Fs.mkdir_all!("${tmp}/src/core")
+    let _ = Fs.write_file!("${tmp}/dew.toml", rules_parse.example_dew_toml())
+    let _ = Fs.write_file!("${tmp}/src/core/sample.c", "/* sample doc */\nint add(int a, int b) {\n    return a + b;\n}\nint main(void) {\n    return add(1, 2);\n}\n")
+    let _ = ts_client.index_workspace_sync!(client, true)
+    match run_rules!(tmp, "") {
+        Result.Ok(_) => {},
+        Result.Err(e) => Test.fail!("example_dew_toml failed to execute cleanly against .dew/index.db: ${e}"),
+    }
+}
+
+fn test_dew_rules_forbid_reaches_with_guard!() -> void {
+    match ts_client.find_sidecar_bin!() {
+        Option.None => return,
+        Option.Some(_) => {},
+    }
+    let tmp = match Fs.temp_dir!("dew-rules-reaches-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => { Test.fail!("temp_dir: ${e}"); return },
+    }
+    defer { let _ = Fs.remove_all!(tmp) }
+    let client = match ts_client.start!(tmp) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    defer { ts_client.shutdown!(Option.Some(client)) }
+    if !ts_client.has_parser!(client, "c") {
+        return
+    }
+    let toml = "[[rule]]\nname = \"auth-boundary\"\nfiles = \"src/routes/**\"\nsymbols = \"handle_*\"\nforbid_reaches = \"db_write_*\"\nunless_calls = \"require_auth\"\nmessage = \"route reaches DB write without auth\"\n"
+    let _ = Fs.mkdir_all!("${tmp}/src/routes")
+    let _ = Fs.write_file!("${tmp}/dew.toml", toml)
+    let routes_c = "void db_write_row(void) {}\nvoid require_auth(void) {}\nvoid save_helper(void) { db_write_row(); }\nvoid handle_bad(void) { save_helper(); }\nvoid handle_good(void) { require_auth(); save_helper(); }\n"
+    let _ = Fs.write_file!("${tmp}/src/routes/api.c", routes_c)
+    let _ = ts_client.index_workspace_sync!(client, true)
+    match run_rules!(tmp, "") {
+        Result.Ok(vs) => {
+            Test.assert_eq_i64!(len(vs), 1, "only handle_bad violates auth-boundary; handle_good is guarded by require_auth")
+            Test.assert_true!(Str.contains(vs[0].message, "handle_bad") && Str.contains(vs[0].message, "db_write_row"), "violation shows full call chain")
+        },
+        Result.Err(e) => Test.fail!("run_rules! forbid_reaches failed: ${e}"),
+    }
+}

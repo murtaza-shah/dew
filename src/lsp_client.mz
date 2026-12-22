@@ -1,0 +1,1473 @@
+import async_jobs
+import core.dew_script_parse
+import core.types
+import std.Conv
+import std.Crypto
+import std.Fs
+import std.Json
+import std.Map
+import std.Os
+import std.Str
+import std.Sync
+import std.Test
+
+struct _LspClientState {
+    next_id: i64,
+    pending: Map<i64, str>,
+    versions: Map<str, i64>,
+    pending_opens: [str],
+    ready: bool,
+    alive: bool,
+}
+
+pub struct LspClient {
+    lang_id: str,
+    server_name: str,
+    proc: Os.Proc,
+    state: Sync.Locked<_LspClientState>,
+    last_stderr: Sync.Locked<str>,
+}
+
+struct _LspMgrState {
+    clients: Map<str, LspClient>,
+    tried: Map<str, bool>,
+}
+
+pub struct LspManager {
+    state: Sync.Locked<_LspMgrState>,
+}
+
+pub fn manager_new!() -> LspManager {
+    let empty_c: Map<str, LspClient> = Map.new()
+    let empty_t: Map<str, bool> = Map.new()
+    return LspManager {
+        state: Sync.locked_new!(_LspMgrState {
+            clients: empty_c,
+            tried: empty_t,
+        }),
+    }
+}
+
+fn _client_new!(lang_id: str, server_name: str, proc: Os.Proc) -> LspClient {
+    let empty_p: Map<i64, str> = Map.new()
+    let empty_v: Map<str, i64> = Map.new()
+    let empty_o: [str] = []
+    return LspClient {
+        lang_id: lang_id,
+        server_name: server_name,
+        proc: proc,
+        state: Sync.locked_new!(_LspClientState {
+            next_id: 1,
+            pending: empty_p,
+            versions: empty_v,
+            pending_opens: empty_o,
+            ready: false,
+            alive: true,
+        }),
+        last_stderr: Sync.locked_new!(""),
+    }
+}
+
+fn _client_alive!(c: LspClient) -> bool {
+    return Sync.read_lock!(c.state, |st| st.alive)
+}
+
+fn _client_ready!(c: LspClient) -> bool {
+    return Sync.read_lock!(c.state, |st| st.ready)
+}
+
+fn _mgr_get_client!(mgr: LspManager, lang_id: str) -> Option<LspClient> {
+    return Sync.read_lock!(mgr.state, |st| Map.get(st.clients, lang_id))
+}
+
+pub fn abs_path!(path: str) -> str {
+    var clean = Str.trim(path)
+    while Str.starts_with(clean, "./") {
+        clean = Str.substr(clean, 2, len(clean) - 2)
+    }
+    if clean == "" || clean == "." {
+        return Os.cwd!()
+    }
+    if Str.starts_with(clean, "/") {
+        return clean
+    }
+    return "${Os.cwd!()}/${clean}"
+}
+
+pub fn path_to_uri(abs: str) -> str {
+    return "file://${abs}"
+}
+
+pub fn uri_to_path(uri: str) -> str {
+    if Str.starts_with(uri, "file://") {
+        return Str.substr(uri, 7, len(uri) - 7)
+    }
+    return uri
+}
+
+pub fn detect_language(path: str) -> str {
+    if Str.ends_with(path, ".mz") {
+        return "maza"
+    }
+    if Str.ends_with(path, ".py") || Str.ends_with(path, ".pyi") {
+        return "python"
+    }
+    if Str.ends_with(path, ".ts") || Str.ends_with(path, ".tsx") || Str.ends_with(path, ".mts") || Str.ends_with(path, ".cts") {
+        return "typescript"
+    }
+    if Str.ends_with(path, ".js") || Str.ends_with(path, ".jsx") || Str.ends_with(path, ".mjs") || Str.ends_with(path, ".cjs") {
+        return "javascript"
+    }
+    if Str.ends_with(path, ".rs") {
+        return "rust"
+    }
+    if Str.ends_with(path, ".go") {
+        return "go"
+    }
+    if Str.ends_with(path, ".odin") {
+        return "odin"
+    }
+    if Str.ends_with(path, ".c") || Str.ends_with(path, ".h") {
+        return "c"
+    }
+    if Str.ends_with(path, ".cpp") || Str.ends_with(path, ".cc") || Str.ends_with(path, ".hpp") {
+        return "cpp"
+    }
+    if Str.ends_with(path, ".lua") {
+        return "lua"
+    }
+    if Str.ends_with(path, ".zig") {
+        return "zig"
+    }
+    if Str.ends_with(path, ".sh") || Str.ends_with(path, ".bash") || Str.ends_with(path, ".zsh") {
+        return "sh"
+    }
+    if Str.ends_with(path, ".java") {
+        return "java"
+    }
+    if Str.ends_with(path, ".groovy") || Str.ends_with(path, ".gradle") {
+        return "groovy"
+    }
+    if Str.ends_with(path, ".clj") || Str.ends_with(path, ".cljs") || Str.ends_with(path, ".cljc") || Str.ends_with(path, ".edn") {
+        return "clojure"
+    }
+    if Str.ends_with(path, ".json") {
+        return "json"
+    }
+    if Str.ends_with(path, ".yaml") || Str.ends_with(path, ".yml") {
+        return "yaml"
+    }
+    if Str.ends_with(path, ".toml") {
+        return "toml"
+    }
+    return ""
+}
+
+fn _trim_slash(p: str) -> str {
+    var s = Str.trim(p)
+    while len(s) > 1 && Str.ends_with(s, "/") {
+        s = Str.substr(s, 0, len(s) - 1)
+    }
+    return s
+}
+
+fn _push_unique_dir(dirs: [str], cand: str) -> [str] {
+    let clean = _trim_slash(cand)
+    if clean == "" {
+        return dirs
+    }
+    for d in dirs {
+        if d == clean {
+            return dirs
+        }
+    }
+    return push(dirs, clean)
+}
+
+// Search order for managed & Neovim Mason LSP binaries (checked after system PATH).
+pub fn extra_lsp_bin_dirs!() -> [str] {
+    var dirs: [str] = []
+    let dew_env = _trim_slash(Os.env!("DEW_LSP_BIN"))
+    if dew_env != "" {
+        dirs = _push_unique_dir(dirs, dew_env)
+    }
+    let xdg = _trim_slash(Os.env!("XDG_DATA_HOME"))
+    if xdg != "" {
+        dirs = _push_unique_dir(dirs, "${xdg}/dew/lsp/bin")
+    }
+    match Os.home_dir!() {
+        Option.Some(home) => {
+            let h = _trim_slash(home)
+            dirs = _push_unique_dir(dirs, "${h}/.local/share/dew/lsp/bin")
+        },
+        Option.None => {},
+    }
+    let mason_env = _trim_slash(Os.env!("MASON"))
+    if mason_env != "" {
+        dirs = _push_unique_dir(dirs, "${mason_env}/bin")
+    }
+    if xdg != "" {
+        dirs = _push_unique_dir(dirs, "${xdg}/nvim/mason/bin")
+    }
+    match Os.home_dir!() {
+        Option.Some(home) => {
+            let h = _trim_slash(home)
+            dirs = _push_unique_dir(dirs, "${h}/.local/share/nvim/mason/bin")
+        },
+        Option.None => {},
+    }
+    return dirs
+}
+
+// Look up an LSP executable on system PATH first, then dew's managed dir and Neovim's Mason bin dir.
+pub fn find_lsp_bin!(bin_name: str) -> Option<str> {
+    match Os.which!(bin_name) {
+        Option.Some(p) => return Option.Some(p),
+        Option.None => {},
+    }
+    for dir in extra_lsp_bin_dirs!() {
+        let cand = "${dir}/${bin_name}"
+        if Fs.is_file!(cand) {
+            return Option.Some(cand)
+        }
+    }
+    return Option.None
+}
+
+fn _cache_base_dir!() -> str {
+    let xdg = Str.trim(Os.env!("XDG_CACHE_HOME"))
+    if xdg != "" {
+        return _trim_slash(xdg)
+    }
+    return match Os.home_dir!() {
+        Option.Some(home) => "${_trim_slash(home)}/.cache",
+        Option.None => "/tmp",
+    }
+}
+
+pub fn jdtls_workspace_dir!(root_dir: str) -> str {
+    let abs_root = abs_path!(root_dir)
+    let h = Crypto.sha256(abs_root)
+    let key = if len(h) >= 16 { Str.substr(h, 0, 16) } else { h }
+    let dir = "${_cache_base_dir!()}/dew/jdtls/${key}"
+    let _ = Fs.mkdir_all!(dir)
+    return dir
+}
+
+// Materialize the embedded `dew_sdk.mz` module into a content-addressed cache dir so `maza lsp`
+// resolves `import dew_sdk` when editing `dew.mz` in any repository.
+pub fn dew_sdk_lib_dir!() -> Option<str> {
+    let sdk_src = dew_script_parse.dew_sdk_source()
+    let h = Crypto.sha256(sdk_src)
+    let key = if len(h) >= 16 { Str.substr(h, 0, 16) } else { h }
+    let dir = "${_cache_base_dir!()}/dew/sdk/${key}"
+    let target = "${dir}/dew_sdk.mz"
+    if Fs.is_file!(target) {
+        return Option.Some(dir)
+    }
+    match Fs.mkdir_all!(dir) {
+        Result.Ok(_) => {},
+        Result.Err(_) => return Option.None,
+    }
+    let tmp = "${target}.tmp.${Os.pid!()}"
+    match Fs.write_file!(tmp, sdk_src) {
+        Result.Ok(_) => {},
+        Result.Err(_) => return Option.None,
+    }
+    match Fs.rename!(tmp, target) {
+        Result.Ok(_) => return Option.Some(dir),
+        Result.Err(_) => {
+            let _ = Fs.remove!(tmp)
+            if Fs.is_file!(target) {
+                return Option.Some(dir)
+            }
+            return Option.None
+        },
+    }
+}
+
+pub fn merge_maza_lib(existing: str, extra_dir: str) -> str {
+    let clean_extra = _trim_slash(extra_dir)
+    if clean_extra == "" {
+        return existing
+    }
+    let clean_existing = Str.trim(existing)
+    if clean_existing == "" {
+        return clean_extra
+    }
+    for part in Str.split(clean_existing, ":") {
+        if _trim_slash(part) == clean_extra {
+            return clean_existing
+        }
+    }
+    return "${clean_existing}:${clean_extra}"
+}
+
+fn _resolve_server_cmd!(lang_id: str, root_dir: str) -> Option<(str, [str], str)> {
+    // Optional user override: DEW_LSP_CMD="cmd arg1 arg2"
+    let override_cmd = Str.trim(Os.env!("DEW_LSP_CMD"))
+    if override_cmd != "" {
+        let parts = Str.split(override_cmd, " ")
+        if len(parts) > 0 && parts[0] != "" {
+            var argv: [str] = []
+            var i = 1
+            while i < len(parts) {
+                if parts[i] != "" {
+                    argv = push(argv, parts[i])
+                }
+                i += 1
+            }
+            return Option.Some((parts[0], argv, parts[0]))
+        }
+    }
+    if lang_id == "maza" {
+        let env_maza = Str.trim(Os.env!("MAZA_BIN"))
+        if env_maza != "" {
+            return Option.Some((env_maza, ["lsp"], "maza lsp"))
+        }
+        match find_lsp_bin!("maza") {
+            Option.Some(p) => return Option.Some((p, ["lsp"], "maza lsp")),
+            Option.None => {},
+        }
+        let env_vm = Str.trim(Os.env!("DEW_VM_BIN"))
+        if env_vm != "" && Fs.is_file!(env_vm) {
+            return Option.Some((env_vm, ["lsp"], "maza lsp"))
+        }
+        match find_lsp_bin!("dew-vm") {
+            Option.Some(p) => return Option.Some((p, ["lsp"], "maza lsp")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "python" {
+        match find_lsp_bin!("basedpyright-langserver") {
+            Option.Some(p) => return Option.Some((p, ["--stdio"], "basedpyright")),
+            Option.None => {},
+        }
+        match find_lsp_bin!("pyright-langserver") {
+            Option.Some(p) => return Option.Some((p, ["--stdio"], "pyright")),
+            Option.None => {},
+        }
+        match find_lsp_bin!("pylsp") {
+            Option.Some(p) => return Option.Some((p, [], "pylsp")),
+            Option.None => {},
+        }
+        match find_lsp_bin!("ruff") {
+            Option.Some(p) => return Option.Some((p, ["server"], "ruff")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "typescript" || lang_id == "javascript" {
+        match find_lsp_bin!("typescript-language-server") {
+            Option.Some(p) => return Option.Some((p, ["--stdio"], "tsserver")),
+            Option.None => {},
+        }
+        match find_lsp_bin!("vtsls") {
+            Option.Some(p) => return Option.Some((p, ["--stdio"], "vtsls")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "rust" {
+        match find_lsp_bin!("rust-analyzer") {
+            Option.Some(p) => return Option.Some((p, [], "rust-analyzer")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "go" {
+        match find_lsp_bin!("gopls") {
+            Option.Some(p) => return Option.Some((p, [], "gopls")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "odin" {
+        match find_lsp_bin!("ols") {
+            Option.Some(p) => return Option.Some((p, [], "ols")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "c" || lang_id == "cpp" {
+        match find_lsp_bin!("clangd") {
+            Option.Some(p) => return Option.Some((p, [], "clangd")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "lua" {
+        match find_lsp_bin!("lua-language-server") {
+            Option.Some(p) => return Option.Some((p, [], "lua_ls")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "zig" {
+        match find_lsp_bin!("zls") {
+            Option.Some(p) => return Option.Some((p, [], "zls")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "sh" {
+        match find_lsp_bin!("bash-language-server") {
+            Option.Some(p) => return Option.Some((p, ["start"], "bashls")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "java" {
+        match find_lsp_bin!("jdtls") {
+            Option.Some(p) => {
+                let ws_dir = jdtls_workspace_dir!(root_dir)
+                return Option.Some((p, ["-data", ws_dir], "jdtls"))
+            },
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "groovy" {
+        match find_lsp_bin!("groovy-language-server") {
+            Option.Some(p) => return Option.Some((p, [], "groovyls")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "clojure" {
+        match find_lsp_bin!("clojure-lsp") {
+            Option.Some(p) => return Option.Some((p, [], "clojure-lsp")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "json" {
+        match find_lsp_bin!("vscode-json-language-server") {
+            Option.Some(p) => return Option.Some((p, ["--stdio"], "jsonls")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "yaml" {
+        match find_lsp_bin!("yaml-language-server") {
+            Option.Some(p) => return Option.Some((p, ["--stdio"], "yamlls")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    if lang_id == "toml" {
+        match find_lsp_bin!("taplo") {
+            Option.Some(p) => return Option.Some((p, ["lsp", "stdio"], "taplo")),
+            Option.None => {},
+        }
+        return Option.None
+    }
+    return Option.None
+}
+
+fn _send_raw!(client: LspClient, json_body: str) -> void {
+    if !_client_alive!(client) {
+        return
+    }
+    let frame = "Content-Length: ${len(json_body)}\r\n\r\n${json_body}"
+    let _ = Os.proc_write!(client.proc, frame)
+}
+
+fn _send_notification!(client: LspClient, method: str, params_json: str) -> void {
+    let body = Json.object([Json.entry("jsonrpc", Json.encode_str("2.0")), Json.entry("method", Json.encode_str(method)), Json.entry("params", params_json)])
+    _send_raw!(client, body)
+}
+
+fn _encode_rpc_id(id_val: Json.Value) -> str {
+    return if Json.kind(id_val) == "string" {
+        Json.encode_str(Json.as_str(id_val))
+    } else {
+        Json.encode_i64(Json.as_i64(id_val))
+    }
+}
+
+fn _send_response!(client: LspClient, id_val: Json.Value, result_json: str) -> void {
+    let body = Json.object([Json.entry("jsonrpc", Json.encode_str("2.0")), Json.entry("id", _encode_rpc_id(id_val)), Json.entry("result", result_json)])
+    _send_raw!(client, body)
+}
+
+fn _send_request!(client: LspClient, tag: str, method: str, params_json: str) -> i64 {
+    let id = Sync.with_lock!(client.state, |st| {
+        let cur = st.next_id
+        (_LspClientState { ..st, next_id: cur + 1, pending: Map.set(st.pending, cur, tag) }, cur)
+    })
+    let body = Json.object([Json.entry("jsonrpc", Json.encode_str("2.0")), Json.entry("id", Json.encode_i64(id)), Json.entry("method", Json.encode_str(method)), Json.entry("params", params_json)])
+    _send_raw!(client, body)
+    return id
+}
+
+fn _extract_hover_text(res: Json.Value) -> str {
+    let contents = Json.get(res, "contents")
+    let k = Json.kind(contents)
+    if k == "string" {
+        return Json.as_str(contents)
+    }
+    if k == "object" {
+        return Json.str_or(contents, "value", "")
+    }
+    if k == "array" {
+        var parts: [str] = []
+        for it in Json.array_items(contents) {
+            let ik = Json.kind(it)
+            if ik == "string" {
+                parts = push(parts, Json.as_str(it))
+            } else if ik == "object" {
+                let v = Json.str_or(it, "value", "")
+                if v != "" {
+                    parts = push(parts, v)
+                }
+            }
+        }
+        return Str.join(parts, " | ")
+    }
+    return ""
+}
+
+fn _parse_location(v: Json.Value) -> Option<(str, i64, i64)> {
+    if Json.kind(v) != "object" {
+        return Option.None
+    }
+    let uri = if Json.has(v, "uri") {
+        Json.str_or(v, "uri", "")
+    } else {
+        Json.str_or(v, "targetUri", "")
+    }
+    if uri == "" {
+        return Option.None
+    }
+    let range = if Json.has(v, "range") {
+        Json.get(v, "range")
+    } else {
+        Json.get(v, "targetSelectionRange")
+    }
+    let start = Json.get(range, "start")
+    let line0 = Json.i64_or(start, "line", 0)
+    let col0 = Json.i64_or(start, "character", 0)
+    return Option.Some((uri_to_path(uri), line0, col0))
+}
+
+fn _completion_kind_label(k: i64) -> str {
+    if k == 2 || k == 3 || k == 4 {
+        return "fn"
+    }
+    if k == 5 || k == 10 {
+        return "fld"
+    }
+    if k == 6 {
+        return "var"
+    }
+    if k == 7 || k == 8 || k == 22 || k == 23 {
+        return "type"
+    }
+    if k == 9 {
+        return "mod"
+    }
+    if k == 13 || k == 20 {
+        return "enum"
+    }
+    if k == 14 {
+        return "kw"
+    }
+    if k == 15 {
+        return "snip"
+    }
+    if k == 21 {
+        return "const"
+    }
+    return ""
+}
+
+fn _parse_text_edit(fpath: str, ev: Json.Value) -> Option<types.FileTextEdit> {
+    if Json.kind(ev) != "object" || !Json.has(ev, "range") {
+        return Option.None
+    }
+    let range = Json.get(ev, "range")
+    let st = Json.get(range, "start")
+    let en = Json.get(range, "end")
+    return Option.Some(types.FileTextEdit {
+        path: fpath,
+        start_row: Json.i64_or(st, "line", 0),
+        start_col: Json.i64_or(st, "character", 0),
+        end_row: Json.i64_or(en, "line", 0),
+        end_col: Json.i64_or(en, "character", 0),
+        new_text: Json.str_or(ev, "newText", ""),
+    })
+}
+
+fn _parse_workspace_edit(res: Json.Value) -> [types.FileTextEdit] {
+    var out: [types.FileTextEdit] = []
+    if Json.kind(res) != "object" {
+        return out
+    }
+    if Json.has(res, "changes") {
+        let ch = Json.get(res, "changes")
+        if Json.kind(ch) == "object" {
+            for uri in Json.keys(ch) {
+                let fpath = uri_to_path(uri)
+                for ev in Json.array_items(Json.get(ch, uri)) {
+                    match _parse_text_edit(fpath, ev) {
+                        Option.Some(e) => {
+                            out = push(out, e)
+                        },
+                        Option.None => {},
+                    }
+                }
+            }
+        }
+    }
+    if len(out) == 0 && Json.has(res, "documentChanges") {
+        for dc in Json.array_items(Json.get(res, "documentChanges")) {
+            if Json.has(dc, "textDocument") && Json.has(dc, "edits") {
+                let uri = Json.path_str_or(dc, "textDocument.uri", "")
+                let fpath = uri_to_path(uri)
+                for ev in Json.array_items(Json.get(dc, "edits")) {
+                    match _parse_text_edit(fpath, ev) {
+                        Option.Some(e) => {
+                            out = push(out, e)
+                        },
+                        Option.None => {},
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn _handle_incoming!(client: LspClient, payload: str, bus: async_jobs.BgBus) -> void {
+    let doc = match Json.parse(payload) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return,
+    }
+    // Server-to-client request (both id and method: e.g. client/registerCapability, workspace/configuration, window/workDoneProgress/create)
+    if Json.has(doc, "method") && Json.has(doc, "id") {
+        let method = Json.str_or(doc, "method", "")
+        let req_id = Json.get(doc, "id")
+        if method == "workspace/configuration" {
+            let items = if Json.has(doc, "params") {
+                Json.array_items(Json.path(doc, "params.items"))
+            } else {
+                []
+            }
+            var res_items: [str] = []
+            for _it in items {
+                res_items = push(res_items, "{}")
+            }
+            _send_response!(client, req_id, Json.array(res_items))
+        } else {
+            _send_response!(client, req_id, Json.null())
+        }
+        return
+    }
+    // Notification from server (e.g. textDocument/publishDiagnostics, language/status)
+    if Json.has(doc, "method") && !Json.has(doc, "id") {
+        let method = Json.str_or(doc, "method", "")
+        if method == "textDocument/publishDiagnostics" {
+            let params = Json.get(doc, "params")
+            let uri = Json.str_or(params, "uri", "")
+            let fpath = uri_to_path(uri)
+            var out: [types.DiagItem] = []
+            for d in Json.array_items(Json.get(params, "diagnostics")) {
+                let start = Json.path(d, "range.start")
+                let ln = Json.i64_or(start, "line", 0) + 1
+                let col = Json.i64_or(start, "character", 0)
+                let sev = Json.i64_or(d, "severity", 1)
+                let msg = Str.replace(Json.str_or(d, "message", ""), "\n", " ")
+                out = push(out, types.DiagItem {
+                    line: ln,
+                    col: col,
+                    severity: sev,
+                    message: msg,
+                })
+            }
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDiagnostics((fpath, out)))
+        } else if method == "language/status" {
+            let msg = Json.path_str_or(doc, "params.message", "")
+            let typ = Json.path_str_or(doc, "params.type", "")
+            if msg != "" {
+                let lbl = if typ != "" && typ != msg { "${typ}: ${msg}" } else { msg }
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("${client.server_name}: ${lbl}"))
+            }
+        }
+        return
+    }
+    // Error response to one of our requests
+    if Json.has(doc, "id") && Json.has(doc, "error") {
+        let id = Json.i64_or(doc, "id", -1)
+        let tag_opt = Sync.with_lock!(client.state, |st| {
+            let found = Map.get(st.pending, id)
+            (_LspClientState { ..st, pending: Map.remove(st.pending, id) }, found)
+        })
+        let tag = match tag_opt {
+            Option.Some(t) => t,
+            Option.None => return,
+        }
+        let err_msg = Json.path_str_or(doc, "error.message", "request failed")
+        if Str.starts_with(tag, "def:") {
+            let sym = Str.substr(tag, 4, len(tag) - 4)
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinitionMiss((sym, "${client.server_name}: ${err_msg}")))
+        } else if Str.starts_with(tag, "refs:") {
+            let sym = Str.substr(tag, 5, len(tag) - 5)
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspReferencesMiss((sym, "${client.server_name}: ${err_msg}")))
+        } else {
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("${client.server_name}: ${err_msg}"))
+        }
+        return
+    }
+    // Response to one of our requests
+    if Json.has(doc, "id") && Json.has(doc, "result") {
+        let id = Json.i64_or(doc, "id", -1)
+        let tag_opt = Sync.with_lock!(client.state, |st| {
+            let found = Map.get(st.pending, id)
+            (_LspClientState { ..st, pending: Map.remove(st.pending, id) }, found)
+        })
+        let tag = match tag_opt {
+            Option.Some(t) => t,
+            Option.None => return,
+        }
+        let res = Json.get(doc, "result")
+        if tag == "init" {
+            _send_notification!(client, "initialized", "{}")
+            let queued = Sync.with_lock!(client.state, |st| {
+                let empty_q: [str] = []
+                (_LspClientState { ..st, ready: true, pending_opens: empty_q }, st.pending_opens)
+            })
+            for open_params in queued {
+                _send_notification!(client, "textDocument/didOpen", open_params)
+            }
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP ready: ${client.server_name}"))
+            return
+        }
+        if Json.is_null(res) {
+            if tag == "hover" {
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no hover info"))
+            } else if Str.starts_with(tag, "def:") {
+                let sym = Str.substr(tag, 4, len(tag) - 4)
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinitionMiss((sym, "LSP: definition not found")))
+            } else if tag == "comp" {
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspCompletions([]))
+            } else if Str.starts_with(tag, "rename:") {
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: rename returned no edits"))
+            } else if Str.starts_with(tag, "refs:") {
+                let sym = Str.substr(tag, 5, len(tag) - 5)
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspReferencesMiss((sym, "LSP: no references found")))
+            }
+            return
+        }
+        if tag == "hover" {
+            let raw_text = Str.trim(_extract_hover_text(res))
+            if raw_text != "" {
+                let lines = Str.lines(raw_text)
+                var clean: [str] = []
+                for l in lines {
+                    let t = Str.trim(l)
+                    if t != "" && !Str.starts_with(t, "```") && t != "---" {
+                        clean = push(clean, t)
+                    }
+                }
+                let title = if len(clean) > 0 {
+                    clean[0]
+                } else {
+                    raw_text
+                }
+                let body = if len(clean) > 1 {
+                    Str.join(clean, "  |  ")
+                } else {
+                    "${client.server_name}"
+                }
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspHover((title, body)))
+            } else {
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: no hover info"))
+            }
+            return
+        }
+        if Str.starts_with(tag, "def:") {
+            let sym = Str.substr(tag, 4, len(tag) - 4)
+            let k = Json.kind(res)
+            let loc_opt = if k == "object" {
+                _parse_location(res)
+            } else if k == "array" {
+                let arr = Json.array_items(res)
+                if len(arr) > 0 {
+                    _parse_location(arr[0])
+                } else {
+                    Option.None
+                }
+            } else {
+                Option.None
+            }
+            match loc_opt {
+                Option.Some(loc) => async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinition(loc)),
+                Option.None => async_jobs.bus_push!(bus, async_jobs.BgEvent.LspDefinitionMiss((sym, "LSP: definition not found"))),
+            }
+            return
+        }
+        if tag == "comp" {
+            let raw_items = if Json.kind(res) == "array" {
+                Json.array_items(res)
+            } else if Json.kind(res) == "object" && Json.has(res, "items") {
+                Json.array_items(Json.get(res, "items"))
+            } else {
+                []
+            }
+            var citems: [types.CompletionItem] = []
+            for ci in raw_items {
+                if len(citems) >= 32 {
+                    break
+                }
+                let label = Json.str_or(ci, "label", "")
+                if label != "" {
+                    let ins = Json.str_or(ci, "insertText", label)
+                    let det = Json.str_or(ci, "detail", "")
+                    let k = _completion_kind_label(Json.i64_or(ci, "kind", 0))
+                    citems = push(citems, types.CompletionItem {
+                        label: label,
+                        insert_text: ins,
+                        detail: det,
+                        kind: k,
+                    })
+                }
+            }
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspCompletions(citems))
+            return
+        }
+        if Str.starts_with(tag, "rename:") {
+            let new_name = Str.substr(tag, 7, len(tag) - 7)
+            let edits = _parse_workspace_edit(res)
+            if len(edits) > 0 {
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspRename((new_name, edits)))
+            } else {
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP: rename returned no edits"))
+            }
+            return
+        }
+        if Str.starts_with(tag, "refs:") {
+            let sym = Str.substr(tag, 5, len(tag) - 5)
+            var items: [types.PickerItem] = []
+            for loc_v in Json.array_items(res) {
+                match _parse_location(loc_v) {
+                    Option.Some(loc) => {
+                        items = push(items, types.PickerItem {
+                            title: "${loc.0}:${loc.1 + 1}",
+                            subtitle: "col ${loc.2 + 1}",
+                            path: loc.0,
+                            line: loc.1 + 1,
+                            col: loc.2,
+                        })
+                    },
+                    Option.None => {},
+                }
+            }
+            if len(items) > 0 {
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspReferences((sym, items)))
+            } else {
+                async_jobs.bus_push!(bus, async_jobs.BgEvent.LspReferencesMiss((sym, "LSP: no references for '${sym}'")))
+            }
+            return
+        }
+    }
+}
+
+fn _spawn_reader!(client: LspClient, bus: async_jobs.BgBus) -> void {
+    let _t = spawn || {
+        while _client_alive!(client) {
+            var content_len = -1
+            var eof = false
+            while true {
+                match Os.proc_read_line!(client.proc) {
+                    Result.Ok(opt) => match opt {
+                        Option.None => {
+                            eof = true
+                            break
+                        },
+                        Option.Some(line) => {
+                            if line == "" {
+                                break
+                            }
+                            let low = Str.lower(line)
+                            if Str.starts_with(low, "content-length:") {
+                                let val = Str.trim(Str.substr(line, 15, len(line) - 15))
+                                match Conv.parse_i64(val) {
+                                    Result.Ok(n) => {
+                                        content_len = n
+                                    },
+                                    Result.Err(_) => {},
+                                }
+                            }
+                        },
+                    },
+                    Result.Err(_) => {
+                        eof = true
+                        break
+                    },
+                }
+            }
+            if eof {
+                break
+            }
+            if content_len > 0 {
+                match Os.proc_read_exact!(client.proc, content_len) {
+                    Result.Ok(opt) => match opt {
+                        Option.Some(payload) => _handle_incoming!(client, payload, bus),
+                        Option.None => break,
+                    },
+                    Result.Err(_) => break,
+                }
+            }
+        }
+        let had_pending = Sync.with_lock!(client.state, |st| {
+            let n = len(Map.keys(st.pending))
+            let empty_p: Map<i64, str> = Map.new()
+            (_LspClientState { ..st, alive: false, pending: empty_p }, n > 0)
+        })
+        if had_pending {
+            let err_tail = Str.trim(Sync.get_lock!(client.last_stderr))
+            let detail = if err_tail != "" { " (${err_tail})" } else { "" }
+            async_jobs.bus_push!(bus, async_jobs.BgEvent.LspStatus("LSP exited unexpectedly: ${client.server_name}${detail}"))
+        }
+    }
+}
+
+fn _spawn_stderr_reader!(client: LspClient) -> void {
+    let _t = spawn || {
+        while true {
+            match Os.proc_read_err_line!(client.proc) {
+                Result.Ok(opt) => match opt {
+                    Option.Some(ln) => {
+                        let t = Str.trim(ln)
+                        if t != "" {
+                            let short = if len(t) > 120 { Str.substr(t, 0, 119) + "…" } else { t }
+                            Sync.set_lock!(client.last_stderr, short)
+                        }
+                    },
+                    Option.None => break,
+                },
+                Result.Err(_) => break,
+            }
+        }
+    }
+}
+
+fn _get_or_start!(mgr: LspManager, lang_id: str, root_dir: str, bus: async_jobs.BgBus) -> Option<LspClient> {
+    if lang_id == "" {
+        return Option.None
+    }
+    let existing = _mgr_get_client!(mgr, lang_id)
+    match existing {
+        Option.Some(c) => return Option.Some(c),
+        Option.None => {},
+    }
+    let already_tried = Sync.with_lock!(mgr.state, |st| {
+        if Map.get_or(st.tried, lang_id, false) {
+            (st, true)
+        } else {
+            (_LspMgrState { ..st, tried: Map.set(st.tried, lang_id, true) }, false)
+        }
+    })
+    if already_tried {
+        return Option.None
+    }
+    let (cmd, argv, sname) = match _resolve_server_cmd!(lang_id, root_dir) {
+        Option.Some(spec) => spec,
+        Option.None => return Option.None,
+    }
+    var base_spec = if root_dir != "" {
+        Os.cmd(cmd, argv) |> Os.with_cwd(root_dir)
+    } else {
+        Os.cmd(cmd, argv)
+    }
+    if lang_id == "maza" {
+        match dew_sdk_lib_dir!() {
+            Option.Some(sdk_dir) => {
+                let merged_lib = merge_maza_lib(Os.env!("MAZA_LIB"), sdk_dir)
+                base_spec = base_spec |> Os.with_env("MAZA_LIB", merged_lib)
+            },
+            Option.None => {},
+        }
+    }
+    let proc_spec = base_spec |> Os.with_piped_stderr
+    let proc = match Os.spawn_proc_with!(proc_spec) {
+        Result.Ok(p) => p,
+        Result.Err(_) => return Option.None,
+    }
+    let client = _client_new!(lang_id, sname, proc)
+    let _ = Sync.update_lock!(mgr.state, |st| _LspMgrState { ..st, clients: Map.set(st.clients, lang_id, client) })
+    _spawn_stderr_reader!(client)
+    _spawn_reader!(client, bus)
+    let abs_root = abs_path!(root_dir)
+    let root_uri = path_to_uri(abs_root)
+    let ws_folders = Json.array([Json.object([Json.entry("uri", Json.encode_str(root_uri)), Json.entry("name", Json.encode_str("workspace"))])])
+    let caps = Json.object([
+        Json.entry("workspace", Json.object([Json.entry("workspaceFolders", Json.encode_bool(true)), Json.entry("configuration", Json.encode_bool(true))])),
+        Json.entry("textDocument", Json.object([
+            Json.entry("synchronization", Json.object([Json.entry("didSave", Json.encode_bool(true))])),
+            Json.entry("definition", Json.object([Json.entry("linkSupport", Json.encode_bool(true))])),
+            Json.entry("references", Json.object([])),
+            Json.entry("hover", Json.object([])),
+            Json.entry("completion", Json.object([])),
+        ])),
+    ])
+    let init_params = Json.object([
+        Json.entry("processId", Json.null()),
+        Json.entry("rootUri", Json.encode_str(root_uri)),
+        Json.entry("workspaceFolders", ws_folders),
+        Json.entry("capabilities", caps),
+    ])
+    let _ = _send_request!(client, "init", "initialize", init_params)
+    return Option.Some(client)
+}
+
+pub fn ensure_open!(mgr: LspManager, file_path: str, text: str, root_dir: str, bus: async_jobs.BgBus) -> void {
+    let lang_id = detect_language(file_path)
+    let client = match _get_or_start!(mgr, lang_id, root_dir, bus) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    if !_client_alive!(client) {
+        return
+    }
+    let uri = path_to_uri(abs_path!(file_path))
+    let td = Json.object([Json.entry("uri", Json.encode_str(uri)), Json.entry("languageId", Json.encode_str(lang_id)), Json.entry("version", Json.encode_i64(1)), Json.entry("text", Json.encode_str(text))])
+    let open_params = Json.object([Json.entry("textDocument", td)])
+    let should_send_now = Sync.with_lock!(client.state, |st| {
+        if Map.has(st.versions, uri) {
+            (st, false)
+        } else {
+            let next_vs = Map.set(st.versions, uri, 1)
+            if !st.ready {
+                (_LspClientState { ..st, versions: next_vs, pending_opens: push(st.pending_opens, open_params) }, false)
+            } else {
+                (_LspClientState { ..st, versions: next_vs }, true)
+            }
+        }
+    })
+    if should_send_now {
+        _send_notification!(client, "textDocument/didOpen", open_params)
+    }
+}
+
+pub fn did_change!(mgr: LspManager, file_path: str, text: str) -> void {
+    let lang_id = detect_language(file_path)
+    if lang_id == "" {
+        return
+    }
+    let client = match _mgr_get_client!(mgr, lang_id) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    if !_client_alive!(client) || !_client_ready!(client) {
+        return
+    }
+    let uri = path_to_uri(abs_path!(file_path))
+    let ver = Sync.with_lock!(client.state, |st| {
+        let nxt = Map.get_or(st.versions, uri, 0) + 1
+        (_LspClientState { ..st, versions: Map.set(st.versions, uri, nxt) }, nxt)
+    })
+    let td = Json.object([Json.entry("uri", Json.encode_str(uri)), Json.entry("version", Json.encode_i64(ver))])
+    let change = Json.object([Json.entry("text", Json.encode_str(text))])
+    let params = Json.object([Json.entry("textDocument", td), Json.entry("contentChanges", Json.array([change]))])
+    _send_notification!(client, "textDocument/didChange", params)
+}
+
+pub fn did_save!(mgr: LspManager, file_path: str, text: str) -> void {
+    let lang_id = detect_language(file_path)
+    if lang_id == "" {
+        return
+    }
+    let client = match _mgr_get_client!(mgr, lang_id) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    if !_client_alive!(client) || !_client_ready!(client) {
+        return
+    }
+    let uri = path_to_uri(abs_path!(file_path))
+    let params = Json.object([Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(uri))])), Json.entry("text", Json.encode_str(text))])
+    _send_notification!(client, "textDocument/didSave", params)
+}
+
+pub fn did_close!(mgr: LspManager, file_path: str) -> void {
+    let lang_id = detect_language(file_path)
+    if lang_id == "" {
+        return
+    }
+    let client = match _mgr_get_client!(mgr, lang_id) {
+        Option.Some(c) => c,
+        Option.None => return,
+    }
+    let uri = path_to_uri(abs_path!(file_path))
+    let _ = Sync.update_lock!(client.state, |st| _LspClientState { ..st, versions: Map.remove(st.versions, uri) })
+    if !_client_alive!(client) || !_client_ready!(client) {
+        return
+    }
+    let params = Json.object([Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(uri))]))])
+    _send_notification!(client, "textDocument/didClose", params)
+}
+
+// Inspect LSP readiness for file_path: "ready", "initializing:<server>", or "none".
+pub fn client_state!(mgr: LspManager, file_path: str) -> str {
+    let lang_id = detect_language(file_path)
+    if lang_id == "" {
+        return "none"
+    }
+    let client = match _mgr_get_client!(mgr, lang_id) {
+        Option.Some(c) => c,
+        Option.None => return "none",
+    }
+    return Sync.read_lock!(client.state, |st| {
+        if !st.alive {
+            "none"
+        } else if st.ready {
+            "ready"
+        } else {
+            "initializing:${client.server_name}"
+        }
+    })
+}
+
+fn _ready_client!(mgr: LspManager, file_path: str) -> Option<LspClient> {
+    let lang_id = detect_language(file_path)
+    if lang_id == "" {
+        return Option.None
+    }
+    let client = match _mgr_get_client!(mgr, lang_id) {
+        Option.Some(c) => c,
+        Option.None => return Option.None,
+    }
+    let ok = Sync.read_lock!(client.state, |st| st.alive && st.ready)
+    if !ok {
+        return Option.None
+    }
+    return Option.Some(client)
+}
+
+fn _pos_params(uri: str, row0: i64, col0: i64) -> str {
+    return Json.object([Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(uri))])), Json.entry("position", Json.object([Json.entry("line", Json.encode_i64(row0)), Json.entry("character", Json.encode_i64(col0))]))])
+}
+
+pub fn request_hover!(mgr: LspManager, file_path: str, row0: i64, col0: i64) -> bool {
+    let client = match _ready_client!(mgr, file_path) {
+        Option.Some(c) => c,
+        Option.None => return false,
+    }
+    let _ = _send_request!(client, "hover", "textDocument/hover", _pos_params(path_to_uri(abs_path!(file_path)), row0, col0))
+    return true
+}
+
+pub fn request_definition!(mgr: LspManager, file_path: str, row0: i64, col0: i64, sym: str) -> bool {
+    let client = match _ready_client!(mgr, file_path) {
+        Option.Some(c) => c,
+        Option.None => return false,
+    }
+    let _ = _send_request!(client, "def:${sym}", "textDocument/definition", _pos_params(path_to_uri(abs_path!(file_path)), row0, col0))
+    return true
+}
+
+pub fn request_references!(mgr: LspManager, file_path: str, row0: i64, col0: i64, sym: str) -> bool {
+    let client = match _ready_client!(mgr, file_path) {
+        Option.Some(c) => c,
+        Option.None => return false,
+    }
+    let params = Json.object([Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(path_to_uri(abs_path!(file_path))))])), Json.entry("position", Json.object([Json.entry("line", Json.encode_i64(row0)), Json.entry("character", Json.encode_i64(col0))])), Json.entry("context", Json.object([Json.entry("includeDeclaration", Json.encode_bool(true))]))])
+    let _ = _send_request!(client, "refs:${sym}", "textDocument/references", params)
+    return true
+}
+
+pub fn request_completion!(mgr: LspManager, file_path: str, row0: i64, col0: i64) -> bool {
+    let client = match _ready_client!(mgr, file_path) {
+        Option.Some(c) => c,
+        Option.None => return false,
+    }
+    let _ = _send_request!(client, "comp", "textDocument/completion", _pos_params(path_to_uri(abs_path!(file_path)), row0, col0))
+    return true
+}
+
+pub fn request_rename!(mgr: LspManager, file_path: str, row0: i64, col0: i64, new_name: str) -> bool {
+    let client = match _ready_client!(mgr, file_path) {
+        Option.Some(c) => c,
+        Option.None => return false,
+    }
+    let params = Json.object([Json.entry("textDocument", Json.object([Json.entry("uri", Json.encode_str(path_to_uri(abs_path!(file_path))))])), Json.entry("position", Json.object([Json.entry("line", Json.encode_i64(row0)), Json.entry("character", Json.encode_i64(col0))])), Json.entry("newName", Json.encode_str(new_name))])
+    let _ = _send_request!(client, "rename:${new_name}", "textDocument/rename", params)
+    return true
+}
+
+pub fn status_summary!(mgr: LspManager) -> str {
+    let cs = Sync.read_lock!(mgr.state, |st| Map.values(st.clients))
+    var names: [str] = []
+    for c in cs {
+        let (is_alive, is_ready) = Sync.read_lock!(c.state, |st| (st.alive, st.ready))
+        if is_alive {
+            let st_tag = if is_ready { "" } else { " (starting)" }
+            names = push(names, "${c.lang_id}:${c.server_name}${st_tag}")
+        } else {
+            let err_tail = Str.trim(Sync.get_lock!(c.last_stderr))
+            if err_tail != "" {
+                names = push(names, "${c.lang_id}:${c.server_name} (exited: ${err_tail})")
+            }
+        }
+    }
+    var existing_dirs: [str] = []
+    for d in extra_lsp_bin_dirs!() {
+        if Fs.is_dir!(d) {
+            existing_dirs = push(existing_dirs, d)
+        }
+    }
+    let active = if len(names) > 0 {
+        Str.join(names, ", ")
+    } else {
+        "none"
+    }
+    let mason_part = if len(existing_dirs) > 0 {
+        " | search: ${Str.join(existing_dirs, ", ")}"
+    } else {
+        ""
+    }
+    return "LSP active: ${active}${mason_part}"
+}
+
+pub fn shutdown_all!(mgr: LspManager) -> void {
+    let cs = Sync.read_lock!(mgr.state, |st| Map.values(st.clients))
+    for c in cs {
+        let _ = Sync.update_lock!(c.state, |st| _LspClientState { ..st, alive: false })
+        let _ = _send_request!(c, "shutdown", "shutdown", Json.null())
+        _send_notification!(c, "exit", Json.null())
+        Os.proc_close_stdin!(c.proc)
+        Os.proc_kill!(c.proc)
+    }
+}
+
+fn test_mason_lsp_discovery!() -> void {
+    let tmp = match Fs.temp_dir!("dew-mason-test-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_all!(tmp)
+    }
+    let prev_mason = Os.env!("MASON")
+    defer {
+        if prev_mason == "" {
+            let _ = Os.unset_env!("MASON")
+        } else {
+            let _ = Os.set_env!("MASON", prev_mason)
+        }
+    }
+    let bin_dir = "${tmp}/bin"
+    let _ = Fs.mkdir_all!(bin_dir)
+    let fake_lsp = "${bin_dir}/dew-fake-mason-lsp"
+    let _ = Fs.write_file!(fake_lsp, "#!/bin/sh\nexit 0\n")
+    let _ = Os.set_env!("MASON", tmp)
+    match find_lsp_bin!("dew-fake-mason-lsp") {
+        Option.Some(found) => Test.assert_eq_str!(found, fake_lsp, "find_lsp_bin! should locate binaries inside $MASON/bin"),
+        Option.None => Test.fail!("expected find_lsp_bin! to find fake binary in $MASON/bin"),
+    }
+}
+
+fn test_jdtls_workspace_dir_and_lsp_handshake!() -> void {
+    let tmp = match Fs.temp_dir!("dew-lsp-handshake-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    let prev_xdg = Os.env!("XDG_CACHE_HOME")
+    defer {
+        if prev_xdg == "" {
+            let _ = Os.unset_env!("XDG_CACHE_HOME")
+        } else {
+            let _ = Os.set_env!("XDG_CACHE_HOME", prev_xdg)
+        }
+        let _ = Fs.remove_all!(tmp)
+    }
+    let _ = Os.set_env!("XDG_CACHE_HOME", "${tmp}/cache")
+
+    // 1. jdtls_workspace_dir! is deterministic per repo and creates the directory
+    let ws1 = jdtls_workspace_dir!("${tmp}/repo-a")
+    let ws2 = jdtls_workspace_dir!("${tmp}/repo-a")
+    let ws3 = jdtls_workspace_dir!("${tmp}/repo-b")
+    Test.assert_eq_str!(ws1, ws2, "jdtls workspace dir deterministic for same repo")
+    Test.assert_true!(ws1 != ws3, "distinct repos get distinct jdtls -data dirs")
+    Test.assert_true!(Fs.is_dir!(ws1), "jdtls -data dir created")
+
+    // 2. abs_path! strips leading ./
+    let ap = abs_path!("./foo/Bar.java")
+    Test.assert_true!(!Str.contains(ap, "/./"), "abs_path! normalizes ./ segments")
+
+    // 3. End-to-end mock LSP verifying: didOpen queued until initialized, server->client requests answered, def/refs & miss events!
+    let mock_py = "${tmp}/mock_lsp.py"
+    let log_file = "${tmp}/lsp.log"
+    let py_src = "import sys, json\nlog = open(sys.argv[1], 'w')\ndef read_msg():\n    cl = 0\n    while True:\n        line = sys.stdin.buffer.readline()\n        if not line: return None\n        if line in (b'\\r\\n', b'\\n'): break\n        if line.lower().startswith(b'content-length:'):\n            cl = int(line.split(b':',1)[1].strip())\n    return json.loads(sys.stdin.buffer.read(cl).decode())\ndef send_msg(obj):\n    b = json.dumps(obj).encode()\n    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n    sys.stdout.buffer.flush()\nwhile True:\n    m = read_msg()\n    if m is None: break\n    log.write(json.dumps(m) + '\\n'); log.flush()\n    meth = m.get('method')\n    if meth == 'initialize':\n        send_msg({'jsonrpc':'2.0','id':m['id'],'result':{'capabilities':{}}})\n        send_msg({'jsonrpc':'2.0','id':99,'method':'workspace/configuration','params':{'items':[{'section':'java'}]}})\n    elif meth == 'textDocument/definition':\n        send_msg({'jsonrpc':'2.0','id':m['id'],'result':None})\n    elif meth == 'textDocument/references':\n        send_msg({'jsonrpc':'2.0','id':m['id'],'result':[{'uri':'file:///repo/ClassA.java','range':{'start':{'line':9,'character':4},'end':{'line':9,'character':13}}}]})\n"
+    let _ = Fs.write_file!(mock_py, py_src)
+    let py_bin = match Os.which!("python3") {
+        Option.Some(p) => p,
+        Option.None => return,
+    }
+    let proc = match Os.spawn_proc_with!(Os.cmd(py_bin, [mock_py, log_file])) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { Test.fail!("spawn mock lsp: ${e}"); return },
+    }
+    let bus = async_jobs.bus_new!()
+    let mgr = manager_new!()
+    let client = _client_new!("java", "mock-jdtls", proc)
+    let _ = Sync.update_lock!(mgr.state, |st| _LspMgrState { ..st, clients: Map.set(st.clients, "java", client) })
+    _spawn_reader!(client, bus)
+    let _ = _send_request!(client, "init", "initialize", "{}")
+    // Open a Java file before ready -> should queue, then flush on initialize response!
+    ensure_open!(mgr, "${tmp}/Main.java", "class Main {}\n", tmp, bus)
+    // Wait briefly for mock server to reply to initialize & receive initialized + didOpen
+    var waited = 0
+    while !_client_ready!(client) && waited < 40 {
+        let _ = Os.exec!("sleep", ["0.02"])
+        waited += 1
+    }
+    Test.assert_true!(_client_ready!(client), "client transitioned to ready after initialize")
+    Test.assert_eq_str!(client_state!(mgr, "${tmp}/ClassA.java"), "ready", "client_state! is ready")
+
+    // Send definition (mock returns null -> LspDefinitionMiss) and references (mock returns ClassA.java:10 -> LspReferences)
+    Test.assert_true!(request_definition!(mgr, "${tmp}/ClassA.java", 0, 0, "functionX"), "request_definition! sent when ready")
+    Test.assert_true!(request_references!(mgr, "${tmp}/ClassA.java", 0, 0, "functionX"), "request_references! sent when ready")
+
+    var saw_def_miss = false
+    var saw_refs = false
+    var polls = 0
+    while (!saw_def_miss || !saw_refs) && polls < 40 {
+        let _ = Os.cmd("sh", ["-c", "sleep 0.05"]) |> Os.exec_with!
+        for ev in async_jobs.bus_drain!(bus) {
+            match ev {
+                async_jobs.BgEvent.LspDefinitionMiss(info) => {
+                    if info.0 == "functionX" { saw_def_miss = true }
+                },
+                async_jobs.BgEvent.LspReferences(info) => {
+                    if info.0 == "functionX" && len(info.1) == 1 { saw_refs = true }
+                },
+                _ => {},
+            }
+        }
+        polls += 1
+    }
+    shutdown_all!(mgr)
+    Test.assert_true!(saw_def_miss, "null LSP definition emits LspDefinitionMiss for AST fallback")
+    Test.assert_true!(saw_refs, "LSP references emits LspReferences")
+
+    // Verify log order: initialized came BEFORE didOpen, and workspace/configuration response (id: 99) was sent!
+    let log_txt = match Fs.read_file!(log_file) { Result.Ok(s) => s, Result.Err(_) => "" }
+    let idx_inited = Str.find(log_txt, "\"method\": \"initialized\"")
+    let idx_open = Str.find(log_txt, "\"method\": \"textDocument/didOpen\"")
+    Test.assert_true!(idx_inited >= 0 && idx_open > idx_inited, "queued didOpen flushed strictly AFTER initialized")
+    Test.assert_true!(Str.contains(log_txt, "\"id\": 99"), "server->client workspace/configuration request answered")
+}
+
+fn test_dew_sdk_lsp_resolution!() -> void {
+    Test.assert_eq_str!(merge_maza_lib("", "/tmp/sdk"), "/tmp/sdk", "merge_maza_lib with empty existing")
+    Test.assert_eq_str!(merge_maza_lib("/a/lib", "/tmp/sdk/"), "/a/lib:/tmp/sdk", "merge_maza_lib appends new dir")
+    Test.assert_eq_str!(merge_maza_lib("/a/lib:/tmp/sdk", "/tmp/sdk"), "/a/lib:/tmp/sdk", "merge_maza_lib deduplicates existing dir")
+
+    let tmp = match Fs.temp_dir!("dew-sdk-lsp-test-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir failed: ${e}")
+            return
+        },
+    }
+    let prev_xdg = Os.env!("XDG_CACHE_HOME")
+    defer {
+        if prev_xdg == "" {
+            let _ = Os.unset_env!("XDG_CACHE_HOME")
+        } else {
+            let _ = Os.set_env!("XDG_CACHE_HOME", prev_xdg)
+        }
+        let _ = Fs.remove_all!(tmp)
+    }
+    let _ = Os.set_env!("XDG_CACHE_HOME", "${tmp}/cache")
+
+    let sdk_dir = match dew_sdk_lib_dir!() {
+        Option.Some(d) => d,
+        Option.None => {
+            Test.fail!("dew_sdk_lib_dir! returned None")
+            return
+        },
+    }
+    let sdk_dir2 = match dew_sdk_lib_dir!() {
+        Option.Some(d) => d,
+        Option.None => "",
+    }
+    Test.assert_eq_str!(sdk_dir, sdk_dir2, "dew_sdk_lib_dir! is deterministic and idempotent")
+    let sdk_file = "${sdk_dir}/dew_sdk.mz"
+    Test.assert_true!(Fs.is_file!(sdk_file), "materialized dew_sdk.mz exists")
+    let written = match Fs.read_file!(sdk_file) { Result.Ok(s) => s, Result.Err(_) => "" }
+    Test.assert_eq_str!(written, dew_script_parse.dew_sdk_source(), "materialized dew_sdk.mz matches embedded source")
+
+    // End-to-end test against real `maza lsp` when available on PATH / MAZA_BIN.
+    let has_maza = match _resolve_server_cmd!("maza", tmp) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+    if !has_maza {
+        return
+    }
+    let repo = "${tmp}/repo"
+    let _ = Fs.mkdir_all!(repo)
+    let dew_path = "${repo}/dew.mz"
+    let valid_src = "import dew_sdk\n\npub fn check_ok(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {\n    match dew_sdk.file_text(ctx, \"README.md\") {\n        Option.Some(_) => return [],\n        Option.None => return [dew_sdk.error(\"readme\", \"README.md\", 1, \"missing\")],\n    }\n}\n"
+    let _ = Fs.write_file!(dew_path, valid_src)
+
+    let bus = async_jobs.bus_new!()
+    let mgr = manager_new!()
+    defer shutdown_all!(mgr)
+    ensure_open!(mgr, dew_path, valid_src, repo, bus)
+
+    var got_valid = false
+    var valid_diags: [types.DiagItem] = []
+    var polls = 0
+    while !got_valid && polls < 80 {
+        let _ = Os.exec!("sleep", ["0.05"])
+        for ev in async_jobs.bus_drain!(bus) {
+            match ev {
+                async_jobs.BgEvent.LspDiagnostics(info) => {
+                    if info.0 == dew_path {
+                        valid_diags = info.1
+                        got_valid = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        polls += 1
+    }
+    Test.assert_true!(got_valid, "maza lsp published diagnostics for dew.mz")
+    Test.assert_eq_i64!(len(valid_diags), 0, "valid dew.mz importing dew_sdk has zero LSP errors")
+
+    // Verify real errors in dew.mz are still reported!
+    let broken_src = "import dew_sdk\n\npub fn check_bad(ctx: dew_sdk.CheckCtx) -> [dew_sdk.Violation] {\n    return [dew_sdk.error(\"bad\", \"a.txt\", \"not-an-int\", \"oops\")]\n}\n"
+    did_change!(mgr, dew_path, broken_src)
+    var got_err = false
+    var err_count = 0
+    polls = 0
+    while !got_err && polls < 80 {
+        let _ = Os.exec!("sleep", ["0.05"])
+        for ev in async_jobs.bus_drain!(bus) {
+            match ev {
+                async_jobs.BgEvent.LspDiagnostics(info) => {
+                    if info.0 == dew_path && len(info.1) > 0 {
+                        err_count = len(info.1)
+                        got_err = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        polls += 1
+    }
+    Test.assert_true!(got_err && err_count > 0, "maza lsp reports real type errors in dew.mz")
+}

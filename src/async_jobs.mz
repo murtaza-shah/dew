@@ -1,0 +1,170 @@
+import core.highlight
+import core.types
+import std.Fs
+import std.Map
+import std.Regex
+import std.Str
+import std.Term
+import maza_db
+
+// Background worker events delivered thread-safely to the main TUI loop via non-blocking Chan<BgEvent> + Term.wake!().
+pub enum BgEvent {
+    FilesFound([types.PickerItem]),
+    GrepHits((i64, [types.PickerItem])),
+    MazaRefreshed((str, Map<i64, str>, [types.DiagItem], str)),
+    LspDiagnostics((str, [types.DiagItem])),
+    LspHover((str, str)),
+    LspDefinition((str, i64, i64)),
+    LspDefinitionMiss((str, str)),
+    LspReferences((str, [types.PickerItem])),
+    LspReferencesMiss((str, str)),
+    LspCompletions([types.CompletionItem]),
+    LspRename((str, [types.FileTextEdit])),
+    LspStatus(str),
+    TsHighlights((str, Map<i64, [highlight.TokenSpan]>)),
+    TsStatus(str),
+    RuleDiagnostics((str, [types.DiagItem], str)),
+}
+
+// Thread-safe non-blocking event mailbox backed by Chan<BgEvent> + Term.wake!().
+pub struct BgBus {
+    ch: Chan<BgEvent>,
+}
+
+pub fn bus_new!() -> BgBus {
+    let ch: Chan<BgEvent> = chan_new!(256)
+    return BgBus {
+        ch: ch,
+    }
+}
+
+pub fn bus_push!(bus: BgBus, ev: BgEvent) -> void {
+    let _ = chan_try_send!(bus.ch, ev)
+    Term.wake!()
+}
+
+pub fn bus_drain!(bus: BgBus) -> [BgEvent] {
+    var out: [BgEvent] = []
+    while true {
+        match chan_try_recv!(bus.ch) {
+            Option.Some(ev) => {
+                out = push(out, ev)
+            },
+            Option.None => break,
+        }
+    }
+    return out
+}
+
+fn _walk_project_files!(root: str, limit: i64) -> [str] {
+    let opts = Fs.walk_options()
+        |> Fs.walk_respect_gitignore(true)
+        |> Fs.walk_ignore_dirs([".git", ".maza", ".dew", "node_modules", "target", ".cache", "__pycache__", "dist", "build"])
+        |> Fs.walk_max_entries(limit * 2)
+        |> Fs.walk_skip_errors(true)
+    let entries = match Fs.walk_with!(root, opts) {
+        Result.Ok(es) => es,
+        Result.Err(_) => return [],
+    }
+    var out: [str] = []
+    for e in entries {
+        if len(out) >= limit {
+            break
+        }
+        if e.kind == Fs.EntryKind.File {
+            out = push(out, e.rel_path)
+        }
+    }
+    return out
+}
+
+// Spawn a background worker to walk project files (.gitignore-aware!) for Ctrl+P / <Space>f fuzzy finder.
+pub fn spawn_file_walk!(root: str, bus: BgBus) -> void {
+    let _t = spawn || {
+        let rels = _walk_project_files!(root, 1500)
+        var items: [types.PickerItem] = []
+        for rel in rels {
+            items = push(items, types.PickerItem {
+                title: rel,
+                subtitle: "",
+                path: "${root}/${rel}",
+                line: 1,
+                col: 0,
+            })
+        }
+        bus_push!(bus, BgEvent.FilesFound(items))
+    }
+}
+
+fn _is_searchable_text(path: str) -> bool {
+    return !Str.ends_with(path, ".png") && !Str.ends_with(path, ".jpg") && !Str.ends_with(path, ".db") && !Str.ends_with(path, ".db-wal") && !Str.ends_with(path, ".db-shm") && !Str.ends_with(path, ".o") && !Str.ends_with(path, ".a") && !Str.ends_with(path, ".so") && !Str.ends_with(path, ".zip") && !Str.ends_with(path, ".pdf")
+}
+
+// Spawn a background worker to regex-grep across project files (.gitignore-aware!) for <Space>/ live grep.
+pub fn spawn_project_grep!(root: str, query: str, req_id: i64, bus: BgBus) -> void {
+    let _t = spawn || {
+        let re = match Regex.compile_icase(query) {
+            Result.Ok(r) => r,
+            Result.Err(_) => match Regex.compile_icase(Regex.escape(query)) {
+                Result.Ok(r2) => r2,
+                Result.Err(_) => {
+                    bus_push!(bus, BgEvent.GrepHits((req_id, [])))
+                    return
+                },
+            },
+        }
+        let rels = _walk_project_files!(root, 600)
+        var hits: [types.PickerItem] = []
+        for rel in rels {
+            if len(hits) >= 120 {
+                break
+            }
+            if !_is_searchable_text(rel) {
+                continue
+            }
+            let full = "${root}/${rel}"
+            match Fs.size!(full) {
+                Result.Ok(sz) if sz > 262144 => continue,
+                _ => {},
+            }
+            match Fs.read_file!(full) {
+                Result.Ok(content) => {
+                    let lines = Str.lines(content)
+                    var ln = 0
+                    while ln < len(lines) && len(hits) < 120 {
+                        let text = lines[ln]
+                        match Regex.find(re, text) {
+                            Option.Some(m) => {
+                                let preview = Str.trim(text)
+                                let short = if len(preview) > 56 {
+                                    Str.substr(preview, 0, 55) + "…"
+                                } else {
+                                    preview
+                                }
+                                hits = push(hits, types.PickerItem {
+                                    title: short,
+                                    subtitle: "${rel}:${ln + 1}",
+                                    path: full,
+                                    line: ln + 1,
+                                    col: m.start,
+                                })
+                            },
+                            Option.None => {},
+                        }
+                        ln += 1
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        }
+        bus_push!(bus, BgEvent.GrepHits((req_id, hits)))
+    }
+}
+
+// Spawn a background worker to run `maza sync` + `maza check` after saving a .mz file.
+pub fn spawn_maza_refresh!(file_path: str, bus: BgBus) -> void {
+    let _t = spawn || {
+        let (authors, diags, summary) = maza_db.refresh_file_state!(file_path)
+        bus_push!(bus, BgEvent.MazaRefreshed((file_path, authors, diags, summary)))
+    }
+}

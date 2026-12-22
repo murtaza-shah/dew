@@ -1,36 +1,36 @@
 [tasks]
-check = "taza run build.taza -- verify"
-build = "taza run build.taza -- build --link"
-sync-taza = "taza run build.taza -- sync-taza"
+check = "maza run build.mz -- verify"
+build = "maza run build.mz -- build --link"
+sync-maza = "maza run build.mz -- sync-maza"
 
 [flows.release]
-rollback = "taza run build.taza -- revert"
+rollback = "maza run build.mz -- revert"
 
 [[flows.release.step]]
 name = "check-working-tree"
-cmd = "taza run build.taza -- check-clean"
+cmd = "maza run build.mz -- check-clean"
 on_fail = "dirty"
 
 [[flows.release.step]]
 name = "get-tag"
-cmd = "taza run build.taza -- next-tag"
+cmd = "maza run build.mz -- next-tag"
 capture = "next_tag"
 
 [[flows.release.step]]
-name = "sync-taza"
-cmd = "taza run build.taza -- sync-taza"
+name = "sync-maza"
+cmd = "maza run build.mz -- sync-maza"
 
 [[flows.release.step]]
 name = "bump-version"
-cmd = "taza run build.taza -- bump \"$next_tag\""
+cmd = "maza run build.mz -- bump \"$next_tag\""
 
 [[flows.release.step]]
 name = "verify"
-cmd = "taza run build.taza -- verify"
+cmd = "maza run build.mz -- verify"
 
 [[flows.release.step]]
 name = "preview-diff"
-cmd = "git diff --stat && git diff taza.toml src/main.taza .github/workflows/release.yml"
+cmd = "git diff --stat && git diff maza.toml src/main.mz .github/workflows/release.yml"
 
 [[flows.release.step]]
 name = "confirm"
@@ -40,12 +40,12 @@ on_reject = "abort"
 
 [[flows.release.step]]
 name = "tag-and-ship"
-cmd = "taza run build.taza -- ship \"$next_tag\""
+cmd = "maza run build.mz -- ship \"$next_tag\""
 next = "Done"
 
 [[flows.release.step]]
 name = "abort"
-cmd = "taza run build.taza -- revert"
+cmd = "maza run build.mz -- revert"
 next = "Cancelled"
 
 [[flows.release.step]]

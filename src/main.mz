@@ -1,0 +1,3285 @@
+import apply
+import ast_db
+import async_jobs
+import clipboard
+import concept
+import core.apply_parse
+import core.ast_diff
+import core.ast_textobj
+import core.buffer
+import core.config
+import core.dew_script_parse
+import core.highlight
+import core.modal
+import core.mutate
+import core.oil
+import core.pbt_spec
+import core.render
+import core.rules_parse
+import core.sym_locks
+import core.tape
+import core.types
+import dew_script
+import diff
+import lsp_client
+import mcp
+import mutate_runner
+import pbt_runner
+import pbt_store
+import query
+import rules
+import sem_hash
+import session_store
+import slice
+import std.Array
+import std.Cli
+import std.Conv
+import std.Fs
+import std.Io
+import std.Map
+import std.Os
+import std.Str
+import std.Sync
+import std.Term
+import std.Time
+import sym_locks_store
+import tape_store
+import maza_db
+import trust_store
+import ts_client
+
+const DEW_VERSION = "0.0.29"
+
+fn _normalize_dir!(raw: str) -> str {
+    let abs = if raw == "." || raw == "./" || raw == "" {
+        Os.cwd!()
+    } else {
+        lsp_client.abs_path!(raw)
+    }
+    return oil.strip_trailing_slash(abs)
+}
+
+fn _load_dir_buffer!(raw_dir: str) -> (buffer.Buffer, str) {
+    let norm = _normalize_dir!(raw_dir)
+    return match Fs.read_dir!(norm) {
+        Result.Ok(names) => {
+            var dirs: [str] = []
+            var files: [str] = []
+            for name in names {
+                let full = if norm == "/" {
+                    "/${name}"
+                } else {
+                    "${norm}/${name}"
+                }
+                if Fs.is_dir!(full) {
+                    dirs = push(dirs, "${name}/")
+                } else {
+                    files = push(files, name)
+                }
+            }
+            let entries = Array.sort_str(dirs) + Array.sort_str(files)
+            let b = buffer.from_dir(norm, entries)
+            (b, "oil: ${norm} (${len(dirs)} dirs, ${len(files)} files) — Enter open, - up, :w apply")
+        },
+        Result.Err(e) => (buffer.from_dir(norm, []), "dir open error: ${e}"),
+    }
+}
+
+fn _apply_oil_ops!(buf: buffer.Buffer) -> Result<(buffer.Buffer, str), str> {
+    let ops = oil.diff_dir_buffer(buf.dir_orig, buf.lines)?
+    let base = oil.strip_trailing_slash(buf.path)
+    if len(ops) == 0 {
+        let (reloaded, _) = _load_dir_buffer!(base)
+        return Result.Ok((reloaded, "oil: no changes"))
+    }
+    var created = 0
+    var renamed = 0
+    var deleted = 0
+    for op in ops {
+        match op {
+            oil.DirOp.CreateDir(rel) => {
+                let full = if base == "/" {
+                    "/${rel}"
+                } else {
+                    "${base}/${rel}"
+                }
+                let _ = Fs.mkdir_all!(full)?
+                created += 1
+            },
+            oil.DirOp.CreateFile(rel) => {
+                let full = if base == "/" {
+                    "/${rel}"
+                } else {
+                    "${base}/${rel}"
+                }
+                let par = _parent_of(full)
+                if par != "" && par != "." && !Fs.is_dir!(par) {
+                    let _ = Fs.mkdir_all!(par)?
+                }
+                if !Fs.exists!(full) {
+                    let _ = Fs.write_file!(full, "")?
+                }
+                created += 1
+            },
+            oil.DirOp.Rename(pair) => {
+                let old_full = if base == "/" {
+                    "/${pair.0}"
+                } else {
+                    "${base}/${pair.0}"
+                }
+                let new_full = if base == "/" {
+                    "/${pair.1}"
+                } else {
+                    "${base}/${pair.1}"
+                }
+                let par = _parent_of(new_full)
+                if par != "" && par != "." && !Fs.is_dir!(par) {
+                    let _ = Fs.mkdir_all!(par)?
+                }
+                let _ = Fs.rename!(old_full, new_full)?
+                renamed += 1
+            },
+            oil.DirOp.DeleteDir(rel) => {
+                let full = if base == "/" {
+                    "/${rel}"
+                } else {
+                    "${base}/${rel}"
+                }
+                let _ = Fs.remove_all!(full)?
+                deleted += 1
+            },
+            oil.DirOp.DeleteFile(rel) => {
+                let full = if base == "/" {
+                    "/${rel}"
+                } else {
+                    "${base}/${rel}"
+                }
+                let _ = Fs.remove!(full)?
+                deleted += 1
+            },
+        }
+    }
+    var summary_parts: [str] = []
+    if created > 0 {
+        summary_parts = push(summary_parts, "+${created} created")
+    }
+    if renamed > 0 {
+        summary_parts = push(summary_parts, "~${renamed} renamed")
+    }
+    if deleted > 0 {
+        summary_parts = push(summary_parts, "-${deleted} deleted")
+    }
+    let (reloaded, _) = _load_dir_buffer!(base)
+    return Result.Ok((reloaded, "oil: " + Str.join(summary_parts, ", ")))
+}
+
+fn _load_file_buffer!(path: str) -> (buffer.Buffer, str) {
+    if path == "" {
+        return (buffer.empty(""), "new buffer — <Space>? help  |  <Space>u undo-tree  |  Ctrl+P files")
+    }
+    if Fs.is_dir!(path) {
+        return _load_dir_buffer!(path)
+    }
+    if !Fs.exists!(path) {
+        return (buffer.empty(path), "\"${path}\" [New File]")
+    }
+    return match Fs.read_file!(path) {
+        Result.Ok(content) => {
+            let b = buffer.from_text(path, content)
+            (b, "\"${path}\" ${buffer.line_count(b)}L")
+        },
+        Result.Err(e) => (buffer.empty(path), "open error: ${e}"),
+    }
+}
+
+fn _send_or_keep(ed: modal.Editor, ev: modal.EditorEvent) -> modal.Editor {
+    return match modal.Editor.send(ed, ev) {
+        Result.Ok(next) => next,
+        Result.Err(_) => ed,
+    }
+}
+
+fn _same_file(a: str, b: str) -> bool {
+    if a == "" || b == "" {
+        return false
+    }
+    return a == b || Str.ends_with(a, "/${b}") || Str.ends_with(b, "/${a}")
+}
+
+struct _DiagState {
+    base_by_file: Map<str, [types.DiagItem]>,
+    rule_by_file: Map<str, [types.DiagItem]>,
+}
+
+struct DiagStore {
+    state: Sync.Locked<_DiagState>,
+}
+
+fn _diag_store_new!() -> DiagStore {
+    let empty_a: Map<str, [types.DiagItem]> = Map.new()
+    let empty_b: Map<str, [types.DiagItem]> = Map.new()
+    return DiagStore {
+        state: Sync.locked_new!(_DiagState {
+            base_by_file: empty_a,
+            rule_by_file: empty_b,
+        }),
+    }
+}
+
+fn _diag_key!(path: str) -> str {
+    if path == "" {
+        return ""
+    }
+    return oil.strip_trailing_slash(lsp_client.abs_path!(path))
+}
+
+fn _diag_merge(base: [types.DiagItem], rule_ds: [types.DiagItem]) -> [types.DiagItem] {
+    if len(base) == 0 {
+        return rule_ds
+    }
+    if len(rule_ds) == 0 {
+        return base
+    }
+    var out: [types.DiagItem] = base
+    for rd in rule_ds {
+        var dup = false
+        for bd in base {
+            if bd.line == rd.line && bd.col == rd.col && bd.message == rd.message {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out = push(out, rd)
+        }
+    }
+    return out
+}
+
+fn _diag_set_base!(ds: DiagStore, path: str, items: [types.DiagItem]) -> [types.DiagItem] {
+    let k = _diag_key!(path)
+    if k == "" {
+        return items
+    }
+    return Sync.with_lock!(ds.state, |st| {
+        let next_base = Map.set(st.base_by_file, k, items)
+        let rds = Map.get_or(st.rule_by_file, k, [])
+        (_DiagState {
+            ..st,
+            base_by_file: next_base,
+        }, _diag_merge(items, rds))
+    })
+}
+
+fn _diag_set_rules!(ds: DiagStore, path: str, items: [types.DiagItem]) -> [types.DiagItem] {
+    let k = _diag_key!(path)
+    if k == "" {
+        return items
+    }
+    return Sync.with_lock!(ds.state, |st| {
+        let next_rules = Map.set(st.rule_by_file, k, items)
+        let bds = Map.get_or(st.base_by_file, k, [])
+        (_DiagState {
+            ..st,
+            rule_by_file: next_rules,
+        }, _diag_merge(bds, items))
+    })
+}
+
+fn _diag_get_merged!(ds: DiagStore, path: str) -> [types.DiagItem] {
+    let k = _diag_key!(path)
+    if k == "" {
+        return []
+    }
+    return Sync.read_lock!(ds.state, |st| {
+        let bds = Map.get_or(st.base_by_file, k, [])
+        let rds = Map.get_or(st.rule_by_file, k, [])
+        _diag_merge(bds, rds)
+    })
+}
+
+fn _fallback_ast_goto_def!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, sym: str, suffix: str, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, bus: async_jobs.BgBus, diag_store: DiagStore) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
+    let empty_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
+    return match ast_db.lookup_definition_for_file!(root_dir, ed.ctx.buf.path, sym) {
+        Option.Some(loc) => {
+            let target_row = if loc.line > 0 {
+                loc.line - 1
+            } else {
+                0
+            }
+            let note = if suffix != "" {
+                " (${suffix})"
+            } else {
+                ""
+            }
+            if _same_file(loc.path, ed.ctx.buf.path) {
+                (_send_or_keep(ed, modal.EditorEvent.JumpTo(target_row, 0, "AST def ${loc.name} @ line ${loc.line}${note}")), authors, ts_hl)
+            } else {
+                let (nb, _) = _load_file_buffer!(loc.path)
+                let txt = buffer.to_text(nb)
+                var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, target_row, 0, "AST def ${loc.name} @ ${loc.path}:${loc.line}${note}"))
+                next_ed = modal.set_diagnostics(next_ed, _diag_get_merged!(diag_store, loc.path))
+                lsp_client.ensure_open!(lsp_mgr, loc.path, txt, root_dir, bus)
+                _trigger_ts_parse!(ts_opt, loc.path, txt, bus)
+                rules.spawn_check_file!(root_dir, loc.path, bus)
+                (next_ed, Map.new(), empty_hl)
+            }
+        },
+        Option.None => {
+            let msg = if suffix != "" {
+                "definition not found: '${sym}' (${suffix})"
+            } else {
+                "definition not found: '${sym}'"
+            }
+            (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
+        },
+    }
+}
+
+fn _fallback_ast_find_refs!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, sym: str, suffix: str) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
+    let note = if suffix != "" {
+        " [${suffix}]"
+    } else {
+        ""
+    }
+    let ast_cc = ast_db.lookup_callers_and_callees_for_file!(root_dir, ed.ctx.buf.path, sym)
+    if len(ast_cc) > 0 {
+        return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees: ${sym}${note}", ast_cc, false)), authors, ts_hl)
+    }
+    let ast_refs = ast_db.lookup_references!(root_dir, sym)
+    if len(ast_refs) > 0 {
+        return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.References, "AST References: ${sym}${note}", ast_refs, false)), authors, ts_hl)
+    }
+    let msg = if suffix != "" {
+        "no callers/references found for '${sym}' (${suffix})"
+    } else {
+        "no callers/references found for '${sym}'"
+    }
+    return (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
+}
+
+fn _trigger_ts_parse!(ts_opt: Option<ts_client.TsClient>, path: str, text: str, bus: async_jobs.BgBus) -> void {
+    if path == "" {
+        return
+    }
+    match ts_opt {
+        Option.Some(tc) => ts_client.spawn_parse_buffer!(tc, path, text, bus),
+        Option.None => {},
+    }
+}
+
+fn _lookup_breadcrumb!(root_dir: str, file_path: str, row0: i64, is_dir: bool) -> str {
+    if is_dir || file_path == "" {
+        return ""
+    }
+    let line1 = row0 + 1
+    if Str.ends_with(file_path, ".mz") {
+        return maza_db.lookup_breadcrumb!(file_path, line1)
+    }
+    let bc = ast_db.lookup_breadcrumb!(root_dir, file_path, line1)
+    if bc != "" {
+        match ast_db.find_enclosing_decl!(root_dir, file_path, line1) {
+            Option.Some(enc) => match sym_locks_store.check_symbol_locked!(root_dir, enc.path, enc.name, Time.now_ms!()) {
+                Option.Some(lk) => return if lk.sig_only {
+                    "${bc} [LOCKED:sig]"
+                } else {
+                    "${bc} [LOCKED]"
+                },
+                Option.None => {},
+            },
+            Option.None => {},
+        }
+    }
+    return bc
+}
+
+fn _lookup_sticky_context!(root_dir: str, file_path: str, scroll_row0: i64, buf_lines: [str], is_dir: bool) -> [types.StickyLine] {
+    if is_dir || file_path == "" || scroll_row0 <= 0 {
+        return []
+    }
+    if Str.ends_with(file_path, ".mz") {
+        return maza_db.lookup_sticky_context!(file_path, scroll_row0, buf_lines)
+    }
+    return ast_db.lookup_sticky_context!(root_dir, file_path, scroll_row0, buf_lines)
+}
+
+// Load git HEAD baseline lines once per file open/switch so gitsigns gutter updates live with zero git calls while typing!
+fn _load_git_base_lines!(root_dir: str, file_path: str, is_dir: bool) -> Option<[str]> {
+    if is_dir || file_path == "" || root_dir == "" {
+        return Option.None
+    }
+    let rel = ast_db.rel_to_root(file_path, root_dir)
+    if rel == "" || Str.starts_with(rel, "/") || Str.starts_with(rel, "[") {
+        return Option.None
+    }
+    match Os.exec!("git", ["-C", root_dir, "show", "HEAD:${rel}"]) {
+        Result.Ok(res) if res.status == 0 => {
+            let b = buffer.from_text(file_path, res.stdout)
+            return Option.Some(b.lines)
+        },
+        _ => return Option.None,
+    }
+}
+
+struct ApplyScratchMeta {
+    decl: apply_parse.DeclSpan,
+    full_path: str,
+    include_doc: bool,
+    force: bool,
+}
+
+fn _open_buffers_map(ed: modal.Editor) -> Map<str, buffer.Buffer> {
+    var m: Map<str, buffer.Buffer> = Map.new()
+    for tab in modal.synced_tabs(ed) {
+        if tab.buf.path != "" && !tab.buf.is_dir {
+            m = Map.set(m, tab.buf.path, tab.buf)
+        }
+    }
+    if ed.ctx.buf.path != "" && !ed.ctx.buf.is_dir {
+        m = Map.set(m, ed.ctx.buf.path, ed.ctx.buf)
+    }
+    return m
+}
+
+fn _is_likely_binary(raw: str) -> bool {
+    let lim = if len(raw) > 256 {
+        256
+    } else {
+        len(raw)
+    }
+    var i = 0
+    while i < lim {
+        if Str.byte_at(raw, i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Load a compact context window around a hovered picker item's (path, line) for the live preview pane.
+// Checks open buffer tabs first so unsaved edits preview live; skips dirs and huge/binary files gracefully.
+fn _load_picker_preview!(ed: modal.Editor, root_dir: str, item: types.PickerItem) -> Option<types.PickerPreview> {
+    let fpath = item.path
+    if fpath == "" {
+        return Option.None
+    }
+    var all_lines: [str] = []
+    var found_open = false
+    for tab in modal.synced_tabs(ed) {
+        if !tab.buf.is_dir && _same_file(tab.buf.path, fpath) {
+            all_lines = tab.buf.lines
+            found_open = true
+            break
+        }
+    }
+    if !found_open {
+        if !Fs.is_file!(fpath) {
+            return Option.None
+        }
+        let sz = match Fs.size!(fpath) {
+            Result.Ok(n) => n,
+            Result.Err(_) => return Option.None,
+        }
+        if sz > 524288 {
+            return Option.None
+        }
+        let raw = match Fs.read_file!(fpath) {
+            Result.Ok(s) => s,
+            Result.Err(_) => return Option.None,
+        }
+        if _is_likely_binary(raw) {
+            return Option.None
+        }
+        let fb = buffer.from_text(fpath, raw)
+        all_lines = fb.lines
+    }
+    let total = len(all_lines)
+    if total == 0 {
+        return Option.None
+    }
+    let tgt1 = if item.line > 0 {
+        item.line
+    } else {
+        1
+    }
+    let clamped_tgt = if tgt1 > total {
+        total
+    } else {
+        tgt1
+    }
+    let start1 = if clamped_tgt > 60 {
+        clamped_tgt - 60
+    } else {
+        1
+    }
+    let end1 = if clamped_tgt + 80 < total {
+        clamped_tgt + 80
+    } else {
+        total
+    }
+    var slice: [str] = []
+    var ln = start1
+    while ln <= end1 {
+        slice = push(slice, all_lines[ln - 1])
+        ln += 1
+    }
+    return Option.Some(types.PickerPreview {
+        path: fpath,
+        display_path: ast_db.rel_to_root(fpath, root_dir),
+        target_line: clamped_tgt,
+        start_line: start1,
+        lines: slice,
+    })
+}
+
+fn _apply_workspace_edits_with_label!(ed: modal.Editor, label: str, edits: [types.FileTextEdit], root_dir: str, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, bus: async_jobs.BgBus) -> modal.Editor {
+    if len(edits) == 0 {
+        return _send_or_keep(ed, modal.EditorEvent.SetStatus("${label}: no edits to apply", false))
+    }
+    var by_file: Map<str, [(buffer.Span, str)]> = Map.new()
+    for e in edits {
+        let sp = buffer.Span {
+            start: buffer.Pos {
+                row: e.start_row,
+                col: e.start_col,
+            },
+            end: buffer.Pos {
+                row: e.end_row,
+                col: e.end_col,
+            },
+        }
+        let cur = match Map.get(by_file, e.path) {
+            Option.Some(arr) => arr,
+            Option.None => [],
+        }
+        by_file = Map.set(by_file, e.path, push(cur, (sp, e.new_text)))
+    }
+    var cur_ed = ed
+    for kv in Map.entries(by_file) {
+        let fpath = kv.0
+        let fedits = kv.1
+        if _same_file(fpath, cur_ed.ctx.buf.path) {
+            let updated = buffer.apply_text_edits(cur_ed.ctx.buf, fedits)
+            cur_ed = _send_or_keep(cur_ed, modal.EditorEvent.ApplyEdits(updated, label))
+            let txt = buffer.to_text(updated)
+            lsp_client.did_change!(lsp_mgr, fpath, txt)
+            _trigger_ts_parse!(ts_opt, fpath, txt, bus)
+        } else {
+            // Check if fpath is open in a non-active tab first
+            var updated_open = false
+            for tab in modal.synced_tabs(cur_ed) {
+                if !tab.buf.is_dir && _same_file(tab.buf.path, fpath) {
+                    let updated = buffer.apply_text_edits(tab.buf, fedits)
+                    let (ned, ok) = modal.replace_tab_buffer(cur_ed, tab.buf.path, updated, label)
+                    if ok {
+                        cur_ed = ned
+                        updated_open = true
+                        let txt = buffer.to_text(updated)
+                        lsp_client.did_change!(lsp_mgr, fpath, txt)
+                        _trigger_ts_parse!(ts_opt, fpath, txt, bus)
+                    }
+                    break
+                }
+            }
+            if !updated_open {
+                let fb = if Fs.is_file!(fpath) {
+                    match Fs.read_file!(fpath) {
+                        Result.Ok(raw) => buffer.from_text(fpath, raw),
+                        Result.Err(_) => buffer.empty(fpath),
+                    }
+                } else {
+                    buffer.empty(fpath)
+                }
+                let updated = buffer.apply_text_edits(fb, fedits)
+                let txt = buffer.to_text(updated)
+                let _ = Fs.write_file!(fpath, txt)
+                lsp_client.did_save!(lsp_mgr, fpath, txt)
+                _trigger_ts_parse!(ts_opt, fpath, txt, bus)
+            }
+        }
+    }
+    return _send_or_keep(cur_ed, modal.EditorEvent.SetStatus(label, false))
+}
+
+fn _apply_workspace_edits!(ed: modal.Editor, new_name: str, edits: [types.FileTextEdit], root_dir: str, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, bus: async_jobs.BgBus) -> modal.Editor {
+    if len(edits) == 0 {
+        return _send_or_keep(ed, modal.EditorEvent.SetStatus("rename: no edits to apply", false))
+    }
+    var files: Map<str, i64> = Map.new()
+    for e in edits {
+        files = Map.set(files, e.path, 1)
+    }
+    let lbl = "renamed → '${new_name}' (${len(edits)} edit(s) across ${len(Map.entries(files))} file(s))"
+    return _apply_workspace_edits_with_label!(ed, lbl, edits, root_dir, lsp_mgr, ts_opt, bus)
+}
+
+fn _ast_range_to_visual(buf: buffer.Buffer, r: types.AstRange) -> (buffer.Pos, buffer.Pos) {
+    let sr = if r.start_line > 0 {
+        r.start_line - 1
+    } else {
+        0
+    }
+    let er = if r.end_line > 0 {
+        r.end_line - 1
+    } else {
+        sr
+    }
+    // Tree-sitter end_col is exclusive; Visual mode selection end is inclusive
+    let ec = if r.end_col > 0 {
+        r.end_col - 1
+    } else {
+        0
+    }
+    return (buffer.clamp_pos(buf, buffer.Pos {
+        row: sr,
+        col: r.start_col,
+    }, false), buffer.clamp_pos(buf, buffer.Pos {
+        row: er,
+        col: ec,
+    }, false))
+}
+
+fn _span_strictly_larger(inner_a: buffer.Pos, inner_b: buffer.Pos, outer_a: buffer.Pos, outer_b: buffer.Pos) -> bool {
+    let c_start = buffer.pos_cmp(outer_a, inner_a)
+    let c_end = buffer.pos_cmp(outer_b, inner_b)
+    return c_start <= 0 && c_end >= 0 && (c_start < 0 || c_end > 0)
+}
+
+fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, bus: async_jobs.BgBus, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, grep_seq: Cell<i64>, ast_sel_stack: Cell<[(buffer.Pos, buffer.Pos, str)]>, apply_scratches: Cell<Map<str, ApplyScratchMeta>>, diag_store: DiagStore) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
+    let empty_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
+    return match ed.ctx.pending_action {
+        modal.ShellAction.None => (ed, authors, ts_hl),
+        modal.ShellAction.Save(target) => {
+            // Check if saving an interactive `:apply edit` scratch buffer!
+            let scratches = cell_get!(apply_scratches)
+            match Map.get(scratches, ed.ctx.buf.path) {
+                Option.Some(meta) => {
+                    let edited_code = buffer.to_text(ed.ctx.buf)
+                    let actx = apply.ApplyContext {
+                        root_dir: root_dir,
+                        cur_file: meta.full_path,
+                        cur_line1: meta.decl.start_line,
+                        cur_word: meta.decl.name,
+                        open_buffers: _open_buffers_map(ed),
+                        in_editor: true,
+                    }
+                    let rep_cmd = apply_parse.ApplyCmd {
+                        op: apply_parse.ApplyOp.Replace,
+                        target: apply_parse.ApplyTarget {
+                            file: meta.decl.path,
+                            symbol: meta.decl.name,
+                        },
+                        payload: edited_code,
+                        after_sym: "",
+                        keep_doc: !meta.include_doc,
+                        force: meta.force,
+                        dry_run: false,
+                        file_only: false,
+                    }
+                    // If include_doc was true, patch from doc_start_line; plan_apply replaces decl span, so handle directly with syntax gate
+                    match apply.plan_apply!(actx, ts_opt, rep_cmd) {
+                        Result.Ok(plan) => {
+                            let vtag = if plan.verified {
+                                " [syntax ok]"
+                            } else {
+                                ""
+                            }
+                            let lbl = "apply edit: ${plan.summary}${vtag}"
+                            var next_ed = _apply_workspace_edits_with_label!(ed, lbl, plan.edits, root_dir, lsp_mgr, ts_opt, bus)
+                            next_ed = _send_or_keep(next_ed, modal.EditorEvent.MarkSaved(ed.ctx.buf.path, lbl))
+                            return (next_ed, authors, ts_hl)
+                        },
+                        Result.Err(e) => {
+                            return (_send_or_keep(ed, modal.EditorEvent.SetStatus("apply edit: ${e}", true)), authors, ts_hl)
+                        },
+                    }
+                },
+                Option.None => {},
+            }
+            if ed.ctx.buf.is_dir {
+                match _apply_oil_ops!(ed.ctx.buf) {
+                    Result.Ok(res) => (_send_or_keep(ed, modal.EditorEvent.RefreshDirBuffer(res.0, res.1)), authors, empty_hl),
+                    Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("oil error: ${e}", true)), authors, ts_hl),
+                }
+            } else if target == "" {
+                (_send_or_keep(ed, modal.EditorEvent.SetStatus("no file name (use :w <path>)", true)), authors, ts_hl)
+            } else {
+                let text = buffer.to_text(ed.ctx.buf)
+                match Fs.write_file!(target, text) {
+                    Result.Ok(bytes) => {
+                        let msg = "\"${target}\" ${buffer.line_count(ed.ctx.buf)}L, ${bytes}B written"
+                        let next_ed = _send_or_keep(ed, modal.EditorEvent.MarkSaved(target, msg))
+                        lsp_client.did_save!(lsp_mgr, target, text)
+                        _trigger_ts_parse!(ts_opt, target, text, bus)
+                        rules.spawn_check_file!(root_dir, target, bus)
+                        let is_dew_script = target == "dew.mz" || Str.ends_with(target, "/dew.mz")
+                        if Str.ends_with(target, ".mz") && !is_dew_script {
+                            async_jobs.spawn_maza_refresh!(target, bus)
+                        }
+                        (next_ed, authors, ts_hl)
+                    },
+                    Result.Err(e) => {
+                        (_send_or_keep(ed, modal.EditorEvent.SetStatus("write failed: ${e}", true)), authors, ts_hl)
+                    },
+                }
+            }
+        },
+        modal.ShellAction.SaveAndQuit(target) => {
+            if ed.ctx.buf.is_dir {
+                match _apply_oil_ops!(ed.ctx.buf) {
+                    Result.Ok(_) => (_send_or_keep(ed, modal.EditorEvent.ForceQuit), authors, empty_hl),
+                    Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("oil error: ${e}", true)), authors, ts_hl),
+                }
+            } else if target == "" {
+                (_send_or_keep(ed, modal.EditorEvent.SetStatus("no file name (use :w <path>)", true)), authors, ts_hl)
+            } else {
+                let text = buffer.to_text(ed.ctx.buf)
+                match Fs.write_file!(target, text) {
+                    Result.Ok(_) => {
+                        lsp_client.did_save!(lsp_mgr, target, text)
+                        (_send_or_keep(ed, modal.EditorEvent.ForceQuit), authors, ts_hl)
+                    },
+                    Result.Err(e) => {
+                        (_send_or_keep(ed, modal.EditorEvent.SetStatus("write failed: ${e}", true)), authors, ts_hl)
+                    },
+                }
+            }
+        },
+        modal.ShellAction.OpenFile(req) => {
+            let (target, row0, col0) = req
+            let (nb, msg) = _load_file_buffer!(target)
+            var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, row0, col0, msg))
+            let new_authors = if nb.is_dir {
+                Map.new()
+            } else {
+                maza_db.load_line_authors!(target)
+            }
+            let new_diags = if nb.is_dir {
+                []
+            } else {
+                let tz_ds = maza_db.load_diagnostics!(target)
+                if len(tz_ds) > 0 {
+                    _diag_set_base!(diag_store, target, tz_ds)
+                } else {
+                    _diag_get_merged!(diag_store, target)
+                }
+            }
+            next_ed = modal.set_diagnostics(next_ed, new_diags)
+            if !nb.is_dir {
+                let txt = buffer.to_text(nb)
+                lsp_client.ensure_open!(lsp_mgr, target, txt, root_dir, bus)
+                _trigger_ts_parse!(ts_opt, target, txt, bus)
+                rules.spawn_check_file!(root_dir, target, bus)
+            }
+            (next_ed, new_authors, empty_hl)
+        },
+        modal.ShellAction.OpenParentDir => {
+            let cur_abs = if ed.ctx.buf.path == "" {
+                Os.cwd!()
+            } else {
+                oil.strip_trailing_slash(lsp_client.abs_path!(ed.ctx.buf.path))
+            }
+            let parent_dir = if cur_abs == "/" {
+                "/"
+            } else {
+                _parent_of(cur_abs)
+            }
+            let child_parts = Str.split(cur_abs, "/")
+            let child_base = Array.last_or(child_parts, "")
+            let want_entry = if ed.ctx.buf.is_dir && child_base != "" {
+                "${child_base}/"
+            } else {
+                child_base
+            }
+            let (nb, msg) = _load_dir_buffer!(parent_dir)
+            var target_row = 0
+            var ri = 0
+            while ri < len(nb.lines) {
+                if nb.lines[ri] == want_entry {
+                    target_row = ri
+                    break
+                }
+                ri += 1
+            }
+            var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, target_row, 0, msg))
+            next_ed = modal.set_diagnostics(next_ed, [])
+            (next_ed, Map.new(), empty_hl)
+        },
+        modal.ShellAction.HoverSymbol(sym) => {
+            if Str.ends_with(ed.ctx.buf.path, ".mz") {
+                match maza_db.lookup_hover!(ed.ctx.buf.path, sym) {
+                    Option.Some(info) => return (_send_or_keep(ed, modal.EditorEvent.ShowHover(info.title, info.body)), authors, ts_hl),
+                    Option.None => {},
+                }
+            }
+            if lsp_client.request_hover!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col) {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("hovering '${sym}'...", false)), authors, ts_hl)
+            }
+            match ast_db.lookup_hover!(root_dir, sym) {
+                Option.Some(info) => (_send_or_keep(ed, modal.EditorEvent.ShowHover(info.title, info.body)), authors, ts_hl),
+                Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus("no hover info for '${sym}'", false)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.GotoDef(sym) => {
+            if Str.ends_with(ed.ctx.buf.path, ".mz") {
+                match maza_db.lookup_definition!(ed.ctx.buf.path, sym) {
+                    Option.Some(loc) => {
+                        let target_row = if loc.line > 0 {
+                            loc.line - 1
+                        } else {
+                            0
+                        }
+                        if _same_file(loc.path, ed.ctx.buf.path) {
+                            return (_send_or_keep(ed, modal.EditorEvent.JumpTo(target_row, 0, "def ${loc.name} @ line ${loc.line}")), authors, ts_hl)
+                        }
+                        let (nb, _) = _load_file_buffer!(loc.path)
+                        var next_ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, target_row, 0, "def ${loc.name} @ ${loc.path}:${loc.line}"))
+                        let new_authors = maza_db.load_line_authors!(loc.path)
+                        let new_diags = _diag_set_base!(diag_store, loc.path, maza_db.load_diagnostics!(loc.path))
+                        next_ed = modal.set_diagnostics(next_ed, new_diags)
+                        lsp_client.ensure_open!(lsp_mgr, loc.path, buffer.to_text(nb), root_dir, bus)
+                        rules.spawn_check_file!(root_dir, loc.path, bus)
+                        return (next_ed, new_authors, empty_hl)
+                    },
+                    Option.None => {},
+                }
+            }
+            if lsp_client.request_definition!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col, sym) {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("finding definition of '${sym}'...", false)), authors, ts_hl)
+            }
+            let lsp_st = lsp_client.client_state!(lsp_mgr, ed.ctx.buf.path)
+            let suffix = if Str.starts_with(lsp_st, "initializing:") {
+                "${Str.substr(lsp_st, 13, len(lsp_st) - 13)} starting"
+            } else {
+                ""
+            }
+            _fallback_ast_goto_def!(ed, authors, ts_hl, root_dir, sym, suffix, lsp_mgr, ts_opt, bus, diag_store)
+        },
+        modal.ShellAction.FindCallers(sym) => {
+            if Str.ends_with(ed.ctx.buf.path, ".mz") {
+                let items = maza_db.lookup_callers_and_callees!(ed.ctx.buf.path, sym)
+                if len(items) > 0 {
+                    return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees: ${sym}", items, false)), authors, ts_hl)
+                }
+            }
+            if lsp_client.request_references!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col, sym) {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("finding references for '${sym}'...", false)), authors, ts_hl)
+            }
+            let lsp_st = lsp_client.client_state!(lsp_mgr, ed.ctx.buf.path)
+            let suffix = if Str.starts_with(lsp_st, "initializing:") {
+                "${Str.substr(lsp_st, 13, len(lsp_st) - 13)} starting"
+            } else {
+                ""
+            }
+            _fallback_ast_find_refs!(ed, authors, ts_hl, root_dir, sym, suffix)
+        },
+        modal.ShellAction.InspectVarLifecycle(sym) => {
+            let events = if Str.ends_with(ed.ctx.buf.path, ".mz") {
+                maza_db.lookup_var_lifecycle!(ed.ctx.buf.path, sym)
+            } else {
+                ast_db.lookup_var_lifecycle!(root_dir, ed.ctx.buf.path, sym, ed.ctx.buf.cursor.row + 1)
+            }
+            if len(events) == 0 {
+                (_send_or_keep(ed, modal.EditorEvent.SetStatus("no var lifecycle events for '${sym}'", false)), authors, ts_hl)
+            } else {
+                let msg = "var '${sym}': ${len(events)} lifecycle event(s) (n/N jump, Esc clear)"
+                (_send_or_keep(ed, modal.EditorEvent.ShowVarLifecycle(events, msg)), authors, ts_hl)
+            }
+        },
+        modal.ShellAction.StartFileFinder => {
+            async_jobs.spawn_file_walk!(root_dir, bus)
+            (ed, authors, ts_hl)
+        },
+        modal.ShellAction.RunGrep(q) => {
+            let next_seq = cell_get!(grep_seq) + 1
+            cell_set!(grep_seq, next_seq)
+            async_jobs.spawn_project_grep!(root_dir, q, next_seq, bus)
+            (ed, authors, ts_hl)
+        },
+        modal.ShellAction.BufferClosed(closed_path) => {
+            if closed_path != "" {
+                lsp_client.did_close!(lsp_mgr, closed_path)
+            }
+            let new_authors = maza_db.load_line_authors!(ed.ctx.buf.path)
+            let tz_ds = maza_db.load_diagnostics!(ed.ctx.buf.path)
+            let new_diags = if len(tz_ds) > 0 {
+                _diag_set_base!(diag_store, ed.ctx.buf.path, tz_ds)
+            } else {
+                _diag_get_merged!(diag_store, ed.ctx.buf.path)
+            }
+            (modal.set_diagnostics(ed, new_diags), new_authors, empty_hl)
+        },
+        modal.ShellAction.OpenSymbolPicker => {
+            var items: [types.PickerItem] = []
+            if Str.ends_with(ed.ctx.buf.path, ".mz") {
+                items = ast_db.lookup_maza_symbols!(ed.ctx.buf.path)
+            }
+            let ts_items = ast_db.lookup_symbols!(root_dir, "")
+            if len(items) == 0 {
+                items = ts_items
+            } else if len(ts_items) > 0 {
+                items = items + ts_items
+            }
+            if len(items) == 0 {
+                items = ast_db.lookup_maza_symbols!(root_dir)
+            }
+            if len(items) == 0 {
+                (_send_or_keep(ed, modal.EditorEvent.SetStatus("no AST symbols indexed yet (try :ts or :reindex)", false)), authors, ts_hl)
+            } else {
+                (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Symbols, "AST Symbols (${len(items)})", items, false)), authors, ts_hl)
+            }
+        },
+        modal.ShellAction.ReindexAst => {
+            match ts_opt {
+                Option.Some(tc) => {
+                    ts_client.spawn_index_workspace!(tc, bus, true)
+                    (_send_or_keep(ed, modal.EditorEvent.SetStatus("re-indexing workspace AST → .dew/index.db...", false)), authors, ts_hl)
+                },
+                Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus(ts_client.status_summary!(ts_opt, root_dir), false)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.ShowTsStatus => {
+            (_send_or_keep(ed, modal.EditorEvent.SetStatus(ts_client.status_summary!(ts_opt, root_dir), false)), authors, ts_hl)
+        },
+        modal.ShellAction.ShowLspStatus => {
+            (_send_or_keep(ed, modal.EditorEvent.SetStatus(lsp_client.status_summary!(lsp_mgr), false)), authors, ts_hl)
+        },
+        modal.ShellAction.RunArchRules => {
+            if !rules.has_dew_toml!(root_dir) && !dew_script.has_dew_maza!(root_dir) {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("no dew.toml or dew.mz found in ${root_dir}", false)), authors, ts_hl)
+            }
+            match rules.run_rules!(root_dir, "") {
+                Result.Ok(vs) => {
+                    let rel_cur = ast_db.rel_to_root(lsp_client.abs_path!(ed.ctx.buf.path), root_dir)
+                    var cur_vs: [rules.RuleViolation] = []
+                    for v in vs {
+                        if v.path == rel_cur {
+                            cur_vs = push(cur_vs, v)
+                        }
+                    }
+                    let merged = _diag_set_rules!(diag_store, ed.ctx.buf.path, rules.violations_to_diags(cur_vs))
+                    var next_ed = modal.set_diagnostics(ed, merged)
+                    if len(vs) == 0 {
+                        let loaded_rs = match rules.load_rules!(root_dir) {
+                            Result.Ok(rs) => len(rs),
+                            Result.Err(_) => 0,
+                        }
+                        return (_send_or_keep(next_ed, modal.EditorEvent.SetStatus("dew check: ok (${loaded_rs} toml rule(s), 0 violations)", false)), authors, ts_hl)
+                    }
+                    let items = rules.violations_to_picker(root_dir, vs)
+                    (_send_or_keep(next_ed, modal.EditorEvent.OpenPicker(types.PickerMode.Diagnostics, "dew Rules (${len(vs)} violation(s))", items, false)), authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew check error: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.OpenTaskRunner => {
+            let eff_root = if dew_script.has_dew_maza!(root_dir) {
+                root_dir
+            } else {
+                match dew_script.find_dew_maza!(root_dir) {
+                    Option.Some(pair) => pair.1,
+                    Option.None => return (_send_or_keep(ed, modal.EditorEvent.SetStatus("no dew.mz found in ${root_dir}", false)), authors, ts_hl),
+                }
+            }
+            let dpath = "${oil.strip_trailing_slash(eff_root)}/dew.mz"
+            match Fs.read_file!(dpath) {
+                Result.Ok(src) => match dew_script_parse.parse_dew_script(src) {
+                    Result.Ok(spec) => {
+                        let items = dew_script_parse.tasks_to_picker(dpath, spec)
+                        if len(items) == 0 {
+                            return (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew.mz: no pub fn task_*! exports found", false)), authors, ts_hl)
+                        }
+                        (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Symbols, "dew.mz Tasks (${len(items)}) — Enter jump, :run <name>", items, false)), authors, ts_hl)
+                    },
+                    Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew.mz parse error: ${e}", true)), authors, ts_hl),
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew.mz read error: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.RunDewTask(raw_cmd) => {
+            let parts = Str.split(Str.trim(raw_cmd), " ")
+            var clean_parts: [str] = []
+            for p in parts {
+                if Str.trim(p) != "" {
+                    clean_parts = push(clean_parts, Str.trim(p))
+                }
+            }
+            if len(clean_parts) == 0 {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("usage: :run <task> [args...]", true)), authors, ts_hl)
+            }
+            let tname = clean_parts[0]
+            let targs = Array.drop(clean_parts, 1)
+            let opts = dew_script.TaskRunOptions {
+                ..dew_script.default_task_run_options(),
+                summary_mode: true,
+                yes: false,
+            }
+            match dew_script.run_dew_task!(root_dir, tname, targs, opts) {
+                Result.Ok(code) => {
+                    let msg = if code == 0 {
+                        "dew run ${tname}: ok"
+                    } else {
+                        "dew run ${tname}: exit ${code}"
+                    }
+                    (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, code != 0)), authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew run error: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.JumpFunc(forward) => {
+            let cur1 = ed.ctx.buf.cursor.row + 1
+            let found = if Str.starts_with(ed.ctx.buf.path, "[slice] ") {
+                slice.next_slice_section(ed.ctx.buf, ed.ctx.buf.cursor.row, forward)
+            } else if Str.ends_with(ed.ctx.buf.path, ".mz") {
+                maza_db.lookup_next_decl!(ed.ctx.buf.path, cur1, forward)
+            } else {
+                ast_db.lookup_next_decl!(root_dir, ed.ctx.buf.path, cur1, forward)
+            }
+            match found {
+                Option.Some(pair) => {
+                    let target_row = if pair.0 > 0 {
+                        pair.0 - 1
+                    } else {
+                        0
+                    }
+                    let arrow = if forward {
+                        "]f"
+                    } else {
+                        "[f"
+                    }
+                    (_send_or_keep(ed, modal.EditorEvent.JumpTo(target_row, 0, "${arrow} ${pair.1} @ line ${pair.0}")), authors, ts_hl)
+                },
+                Option.None => {
+                    let dir_s = if forward {
+                        "next"
+                    } else {
+                        "previous"
+                    }
+                    (_send_or_keep(ed, modal.EditorEvent.SetStatus("no ${dir_s} declaration found", false)), authors, ts_hl)
+                },
+            }
+        },
+        modal.ShellAction.AstExpandSelection => {
+            match ts_opt {
+                Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus("AST expand requires dew-ts sidecar", false)), authors, ts_hl),
+                Option.Some(tc) => {
+                    let (cur_a, cur_b, in_vis) = match ed.state {
+                        modal.EditorState.Visual(anc) => {
+                            let sp = buffer.normalize_span(anc, ed.ctx.buf.cursor)
+                            (sp.start, sp.end, true)
+                        },
+                        _ => (ed.ctx.buf.cursor, ed.ctx.buf.cursor, false),
+                    }
+                    let chain = ts_client.query_node_at!(tc, ed.ctx.buf.path, buffer.to_text(ed.ctx.buf), cur_a.row, cur_a.col)
+                    if len(chain) == 0 {
+                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("no Tree-sitter parser for this file", false)), authors, ts_hl)
+                    }
+                    // Walk from leaf (end of chain) up toward root (index 0) to find next larger node
+                    var picked: Option<(buffer.Pos, buffer.Pos, str)> = Option.None
+                    var i = len(chain) - 1
+                    while i >= 0 {
+                        let r = chain[i]
+                        let (na, nb) = _ast_range_to_visual(ed.ctx.buf, r)
+                        let ok = if in_vis {
+                            _span_strictly_larger(cur_a, cur_b, na, nb)
+                        } else {
+                            true
+                        }
+                        if ok {
+                            let lbl = if r.name != "" {
+                                "AST: ${r.kind} (${r.name})"
+                            } else {
+                                "AST: ${r.kind}"
+                            }
+                            picked = Option.Some((na, nb, lbl))
+                            break
+                        }
+                        i -= 1
+                    }
+                    match picked {
+                        Option.Some(sel) => {
+                            if in_vis {
+                                let stk = cell_get!(ast_sel_stack)
+                                cell_set!(ast_sel_stack, push(stk, (cur_a, cur_b, ed.ctx.status)))
+                            } else {
+                                cell_set!(ast_sel_stack, [])
+                            }
+                            (_send_or_keep(ed, modal.EditorEvent.SelectSpan(sel.0, sel.1, sel.2)), authors, ts_hl)
+                        },
+                        Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus("AST: already at root node", false)), authors, ts_hl),
+                    }
+                },
+            }
+        },
+        modal.ShellAction.AstShrinkSelection => {
+            let stk = cell_get!(ast_sel_stack)
+            if len(stk) == 0 {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("AST selection cleared", false)), authors, ts_hl)
+            }
+            let prev = stk[len(stk) - 1]
+            cell_set!(ast_sel_stack, Array.take(stk, len(stk) - 1))
+            (_send_or_keep(ed, modal.EditorEvent.SelectSpan(prev.0, prev.1, prev.2)), authors, ts_hl)
+        },
+        modal.ShellAction.RequestCompletion => {
+            if lsp_client.request_completion!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col) {
+                return (ed, authors, ts_hl)
+            }
+            // Zero-LSP fallback: prefix-match symbols from .maza/maza.db or .dew/index.db!
+            let (_, prefix) = buffer.ident_prefix_before_cursor(ed.ctx.buf)
+            let items = if Str.ends_with(ed.ctx.buf.path, ".mz") {
+                maza_db.lookup_completion_symbols!(ed.ctx.buf.path, prefix)
+            } else {
+                ast_db.lookup_completion_symbols!(root_dir, prefix)
+            }
+            (_send_or_keep(ed, modal.EditorEvent.ShowCompletions(items)), authors, ts_hl)
+        },
+        modal.ShellAction.RenameSymbol(new_name) => {
+            if lsp_client.request_rename!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col, new_name) {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("LSP renaming → '${new_name}'...", false)), authors, ts_hl)
+            }
+            let sym = buffer.word_under_cursor(ed.ctx.buf)
+            if sym == "" {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("no symbol under cursor to rename", true)), authors, ts_hl)
+            }
+            let ast_edits = ast_db.lookup_file_ident_edits!(root_dir, ed.ctx.buf.path, sym, new_name)
+            if len(ast_edits) > 0 {
+                let next_ed = _apply_workspace_edits!(ed, new_name, ast_edits, root_dir, lsp_mgr, ts_opt, bus)
+                return (next_ed, authors, ts_hl)
+            }
+            (_send_or_keep(ed, modal.EditorEvent.SetStatus("rename requires active LSP or indexed AST for '${sym}'", true)), authors, ts_hl)
+        },
+        modal.ShellAction.RunQuery(qcmd) => {
+            if qcmd.reindex {
+                match ts_opt {
+                    Option.Some(tc) => {
+                        let _ = ts_client.index_workspace_sync!(tc, true)
+                    },
+                    Option.None => {},
+                }
+            }
+            match query.run_query!(root_dir, qcmd) {
+                Result.Ok(rows) => {
+                    let pname = apply_parse.preset_name(qcmd.preset)
+                    let arg_s = if qcmd.arg != "" {
+                        " ${qcmd.arg}"
+                    } else {
+                        ""
+                    }
+                    if len(rows) == 0 {
+                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("query ${pname}${arg_s}: 0 results", false)), authors, ts_hl)
+                    }
+                    let items = query.rows_to_picker(rows)
+                    (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Query, "Query: ${pname}${arg_s}", items, false)), authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("query error: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.RunApply(acmd) => {
+            let actx = apply.ApplyContext {
+                root_dir: root_dir,
+                cur_file: ed.ctx.buf.path,
+                cur_line1: ed.ctx.buf.cursor.row + 1,
+                cur_word: buffer.word_under_cursor(ed.ctx.buf),
+                open_buffers: _open_buffers_map(ed),
+                in_editor: true,
+            }
+            if acmd.op == apply_parse.ApplyOp.Edit {
+                match apply.prepare_edit_scratch!(actx, ts_opt, acmd.target, false) {
+                    Result.Ok(res) => {
+                        let decl = res.0
+                        let fpath = res.1
+                        let snippet = res.2
+                        let scratch_name = "[apply] ${decl.path}::${decl.name}"
+                        let sb = buffer.from_text(scratch_name, snippet)
+                        let cur_m = cell_get!(apply_scratches)
+                        cell_set!(apply_scratches, Map.set(cur_m, scratch_name, ApplyScratchMeta {
+                            decl: decl,
+                            full_path: fpath,
+                            include_doc: false,
+                            force: acmd.force,
+                        }))
+                        let msg = "editing ${decl.path}::${decl.name} — :w to syntax-verify & patch back"
+                        return (_send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(sb, 0, 0, msg)), authors, empty_hl)
+                    },
+                    Result.Err(e) => {
+                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("apply edit: ${e}", true)), authors, ts_hl)
+                    },
+                }
+            }
+            match apply.plan_apply!(actx, ts_opt, acmd) {
+                Result.Ok(plan) => {
+                    let vtag = if plan.verified {
+                        " [syntax ok]"
+                    } else {
+                        ""
+                    }
+                    if acmd.dry_run {
+                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("[dry-run] ${plan.summary} (${len(plan.edits)} edit(s))${vtag}", false)), authors, ts_hl)
+                    }
+                    let lbl = "apply: ${plan.summary}${vtag}"
+                    let next_ed = _apply_workspace_edits_with_label!(ed, lbl, plan.edits, root_dir, lsp_mgr, ts_opt, bus)
+                    (next_ed, authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("apply: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.RunDiff(dcmd) => {
+            match diff.run_diff!(root_dir, ts_opt, dcmd, _open_buffers_map(ed)) {
+                Result.Ok(res) => {
+                    if len(res.items) == 0 {
+                        let skip_s = if res.files_skipped > 0 {
+                            ", ${res.files_skipped} skipped"
+                        } else {
+                            ""
+                        }
+                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("diff (${res.ref_label}): no semantic AST changes (${res.files_checked} file(s)${skip_s})", false)), authors, ts_hl)
+                    }
+                    let items = diff.diff_to_picker(root_dir, res.items)
+                    (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Query, "Semantic Diff (${res.ref_label})", items, false)), authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("diff: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.RunSlice(scmd) => {
+            if scmd.reindex {
+                match ts_opt {
+                    Option.Some(tc) => {
+                        let _ = ts_client.index_workspace_sync!(tc, true)
+                    },
+                    Option.None => {},
+                }
+            }
+            match slice.run_slice!(root_dir, scmd, _open_buffers_map(ed)) {
+                Result.Ok(chunks) => {
+                    let body = slice.format_slice_text(chunks)
+                    let tab_name = "[slice] ${scmd.symbol} (d${scmd.depth})"
+                    let sb = buffer.from_text(tab_name, body)
+                    let msg = "slice ${scmd.symbol}: ${len(chunks)} symbol(s) (depth ≤ ${scmd.depth}) — ]f/[f sections · gd source · :bd close"
+                    (_send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(sb, 0, 0, msg)), authors, empty_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("slice: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.RunReview(dcmd) => {
+            match diff.run_review!(root_dir, ts_opt, dcmd, _open_buffers_map(ed)) {
+                Result.Ok(res) => {
+                    let entries = res.0
+                    let nfiles = res.1
+                    let nskip = res.2
+                    let rlbl = res.3
+                    if len(entries) == 0 {
+                        let skip_s = if nskip > 0 {
+                            ", ${nskip} skipped"
+                        } else {
+                            ""
+                        }
+                        return (_send_or_keep(ed, modal.EditorEvent.SetStatus("review (${rlbl}): no semantic AST changes (${nfiles} file(s)${skip_s})", false)), authors, ts_hl)
+                    }
+                    let items = diff.review_to_picker(root_dir, entries)
+                    (_send_or_keep(ed, modal.EditorEvent.SetReviewQueue("Review (${rlbl} · ]r/[r step)", items)), authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("review: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.ApplyAstTextObj(req) => {
+            let (op, obj, around) = req
+            let lbl = ast_textobj.ast_obj_label(obj, around)
+            match ts_opt {
+                Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus("AST text object '${lbl}' requires dew-ts sidecar", false)), authors, ts_hl),
+                Option.Some(tc) => {
+                    let chain = ts_client.query_node_at!(tc, ed.ctx.buf.path, buffer.to_text(ed.ctx.buf), ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col)
+                    match ast_textobj.find_ast_text_object(ed.ctx.buf, chain, obj, around) {
+                        Option.Some(sp) => (_send_or_keep(ed, modal.EditorEvent.ApplyAstOpResult(op, sp, lbl)), authors, ts_hl),
+                        Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus("no enclosing AST '${lbl}' at cursor", false)), authors, ts_hl),
+                    }
+                },
+            }
+        },
+        modal.ShellAction.RunLock(lc) => {
+            let now = Time.now_ms!()
+            if lc.sub == "list" || lc.sub == "verify" {
+                let items = sym_locks_store.locks_to_picker!(root_dir, now)
+                if len(items) == 0 {
+                    return (_send_or_keep(ed, modal.EditorEvent.SetStatus("no AST symbol locks (run :lock [sym] [--sig-only])", false)), authors, ts_hl)
+                }
+                return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Query, "AST Symbol Locks (${len(items)})", items, false)), authors, ts_hl)
+            }
+            if lc.sub == "relock" {
+                let rel = sym_locks_store.relock_expired!(root_dir, now)
+                let msg = if len(rel) == 0 {
+                    "locks: no expired temporary unlocks"
+                } else {
+                    "locks: relocked ${Str.join(rel, ", ")}"
+                }
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
+            }
+            // Refresh active buffer AST before sealing so hashes reflect live buffer
+            match ts_opt {
+                Option.Some(tc) => {
+                    if !ed.ctx.buf.is_dir && ed.ctx.buf.path != "" {
+                        let _ = ts_client.parse_and_index!(tc, ed.ctx.buf.path, buffer.to_text(ed.ctx.buf), false)
+                    }
+                },
+                Option.None => {},
+            }
+            match sym_locks_store.lock_symbol!(root_dir, ed.ctx.buf.path, ed.ctx.buf.cursor.row + 1, lc.target, lc.sig_only, lc.reason) {
+                Result.Ok(lk) => {
+                    let kind_s = if lk.sig_only {
+                        " [sig-only]"
+                    } else {
+                        ""
+                    }
+                    (_send_or_keep(ed, modal.EditorEvent.SetStatus("locked ${lk.rel_path}::${lk.symbol}${kind_s}", false)), authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("lock: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.RunUnlock(uc) => {
+            match sym_locks_store.unlock_symbol!(root_dir, ed.ctx.buf.path, ed.ctx.buf.cursor.row + 1, uc.target, uc.for_ms) {
+                Result.Ok(pair) => {
+                    let lk = pair.0
+                    let msg = if pair.1 {
+                        "temporarily unlocked ${lk.rel_path}::${lk.symbol} for ${sym_locks.format_duration_short(uc.for_ms)}"
+                    } else {
+                        "unlocked ${lk.rel_path}::${lk.symbol}"
+                    }
+                    (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("unlock: ${e}", true)), authors, ts_hl),
+            }
+        },
+    }
+}
+
+fn _drain_bg_events!(ed_in: modal.Editor, authors_in: Map<i64, str>, ts_hl_in: Map<i64, [highlight.TokenSpan]>, root_dir: str, bus: async_jobs.BgBus, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, grep_seq: Cell<i64>, diag_store: DiagStore) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
+    let bg_evs = async_jobs.bus_drain!(bus)
+    var ed = ed_in
+    var authors = authors_in
+    var ts_hl = ts_hl_in
+    for bev in bg_evs {
+        match bev {
+            async_jobs.BgEvent.FilesFound(items) => {
+                ed = _send_or_keep(ed, modal.EditorEvent.UpdatePickerItems(items, false))
+            },
+            async_jobs.BgEvent.GrepHits(res) => {
+                if res.0 == cell_get!(grep_seq) {
+                    ed = _send_or_keep(ed, modal.EditorEvent.UpdatePickerItems(res.1, false))
+                }
+            },
+            async_jobs.BgEvent.MazaRefreshed(info) => {
+                let merged = _diag_set_base!(diag_store, info.0, info.2)
+                if _same_file(info.0, ed.ctx.buf.path) {
+                    authors = info.1
+                    ed = modal.set_diagnostics(ed, merged)
+                    if info.3 != "" {
+                        ed = _send_or_keep(ed, modal.EditorEvent.SetStatus(info.3, len(info.2) > 0))
+                    }
+                }
+            },
+            async_jobs.BgEvent.LspDiagnostics(info) => {
+                let merged = _diag_set_base!(diag_store, info.0, info.1)
+                if _same_file(info.0, ed.ctx.buf.path) {
+                    ed = modal.set_diagnostics(ed, merged)
+                }
+            },
+            async_jobs.BgEvent.LspHover(info) => {
+                ed = _send_or_keep(ed, modal.EditorEvent.ShowHover(info.0, info.1))
+            },
+            async_jobs.BgEvent.LspDefinition(loc) => {
+                if _same_file(loc.0, ed.ctx.buf.path) {
+                    ed = _send_or_keep(ed, modal.EditorEvent.JumpTo(loc.1, loc.2, "LSP def @ line ${loc.1 + 1}"))
+                } else {
+                    let (nb, _) = _load_file_buffer!(loc.0)
+                    let txt = buffer.to_text(nb)
+                    ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, loc.1, loc.2, "LSP def @ ${loc.0}:${loc.1 + 1}"))
+                    ed = modal.set_diagnostics(ed, _diag_get_merged!(diag_store, loc.0))
+                    lsp_client.ensure_open!(lsp_mgr, loc.0, txt, root_dir, bus)
+                    ts_hl = Map.new()
+                    _trigger_ts_parse!(ts_opt, loc.0, txt, bus)
+                    rules.spawn_check_file!(root_dir, loc.0, bus)
+                }
+            },
+            async_jobs.BgEvent.LspDefinitionMiss(info) => {
+                let (ed2, au2, hl2) = _fallback_ast_goto_def!(ed, authors, ts_hl, root_dir, info.0, info.1, lsp_mgr, ts_opt, bus, diag_store)
+                ed = ed2
+                authors = au2
+                ts_hl = hl2
+            },
+            async_jobs.BgEvent.LspReferences(info) => {
+                ed = _send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.References, "References: ${info.0}", info.1, false))
+            },
+            async_jobs.BgEvent.LspReferencesMiss(info) => {
+                let (ed2, au2, hl2) = _fallback_ast_find_refs!(ed, authors, ts_hl, root_dir, info.0, info.1)
+                ed = ed2
+                authors = au2
+                ts_hl = hl2
+            },
+            async_jobs.BgEvent.LspCompletions(items) => {
+                ed = _send_or_keep(ed, modal.EditorEvent.ShowCompletions(items))
+            },
+            async_jobs.BgEvent.LspRename(info) => {
+                ed = _apply_workspace_edits!(ed, info.0, info.1, root_dir, lsp_mgr, ts_opt, bus)
+            },
+            async_jobs.BgEvent.LspStatus(msg) => {
+                ed = _send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false))
+            },
+            async_jobs.BgEvent.TsHighlights(info) => {
+                if _same_file(info.0, ed.ctx.buf.path) {
+                    if len(info.1) > 0 {
+                        ts_hl = info.1
+                    }
+                    rules.spawn_check_file!(root_dir, ed.ctx.buf.path, bus)
+                }
+            },
+            async_jobs.BgEvent.TsStatus(msg) => {
+                ed = _send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false))
+                if !ed.ctx.buf.is_dir && ed.ctx.buf.path != "" {
+                    rules.spawn_check_file!(root_dir, ed.ctx.buf.path, bus)
+                }
+            },
+            async_jobs.BgEvent.RuleDiagnostics(info) => {
+                let merged = _diag_set_rules!(diag_store, info.0, info.1)
+                if _same_file(info.0, ed.ctx.buf.path) {
+                    ed = modal.set_diagnostics(ed, merged)
+                }
+                if info.2 != "" {
+                    ed = _send_or_keep(ed, modal.EditorEvent.SetStatus(info.2, true))
+                }
+            },
+        }
+    }
+    return (ed, authors, ts_hl)
+}
+
+fn _parent_of(p: str) -> str {
+    let n = len(p)
+    var i = n - 1
+    while i > 0 && Str.byte_at(p, i) == 47 {
+        i -= 1
+    }
+    while i > 0 && Str.byte_at(p, i) != 47 {
+        i -= 1
+    }
+    if i <= 0 {
+        return if Str.starts_with(p, "/") {
+            "/"
+        } else {
+            "."
+        }
+    }
+    return Str.substr(p, 0, i)
+}
+
+fn _run_dew_check_cli!(args: [str]) -> Result<i64, str> {
+    var target = ""
+    var force_reindex = false
+    var run_pbt_flag = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "--reindex" || a == "-r" {
+            force_reindex = true
+        } else if a == "--pbt" {
+            run_pbt_flag = true
+        } else if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew check [dir] [--reindex] [--pbt]\n\nIndexes source files via dew-ts into .dew/index.db and enforces all [[rule]] blocks in dew.toml.\nPass --pbt to also run [[pbt]] and [[mbt]] suites defined in dew.toml.")
+            return Result.Ok(0)
+        } else if target == "" {
+            target = a
+        }
+        i += 1
+    }
+    let base_dir = if target == "" {
+        Os.cwd!()
+    } else {
+        lsp_client.abs_path!(target)
+    }
+    let root_dir = match rules.find_dew_toml!(base_dir) {
+        Option.Some(pair) => pair.1,
+        Option.None => match dew_script.find_dew_maza!(base_dir) {
+            Option.Some(pair2) => pair2.1,
+            Option.None => oil.strip_trailing_slash(base_dir),
+        },
+    }
+    let has_locks = len(sym_locks_store.load_locks!(root_dir)) > 0
+    let has_script = dew_script.has_dew_maza!(root_dir)
+    if !rules.has_dew_toml!(root_dir) && !has_locks && !has_script {
+        return Result.Err("no dew.toml, dew.mz, or symbol locks found in ${root_dir} (run 'dew example' to generate example.dew.toml)")
+    }
+    let loaded_rules = rules.load_rules!(root_dir)?
+    var script_needs_graph = false
+    if has_script {
+        match Fs.read_file!("${root_dir}/dew.mz") {
+            Result.Ok(src) => match dew_script_parse.parse_dew_script(src) {
+                Result.Ok(sp) => {
+                    script_needs_graph = dew_script_parse.check_needs_graph(sp)
+                },
+                Result.Err(_) => {},
+            },
+            Result.Err(_) => {},
+        }
+    }
+    // Refresh .dew/index.db via dew-ts sidecar before checking rules (when dew.toml/locks/Graph checks exist)
+    if len(loaded_rules) > 0 || has_locks || script_needs_graph {
+        match ts_client.start!(root_dir) {
+            Option.Some(tc) => {
+                defer ts_client.shutdown!(Option.Some(tc))
+                let _ = ts_client.index_workspace_sync!(tc, force_reindex)
+            },
+            Option.None => {
+                if !Fs.is_file!(ast_db.index_db_path(root_dir)) {
+                    return Result.Err("dew-ts sidecar not found and no .dew/index.db exists")
+                }
+            },
+        }
+    }
+    let violations = rules.run_rules!(root_dir, "")?
+    var errs = 0
+    var warns = 0
+    for v in violations {
+        Io.eprintln!(rules.format_violation(v))
+        if v.severity == 1 {
+            errs += 1
+        } else if v.severity == 2 {
+            warns += 1
+        }
+    }
+    if run_pbt_flag && rules.has_dew_toml!(root_dir) {
+        let suite = _load_test_suite!(root_dir)?
+        if len(suite.pbts) > 0 || len(suite.mbts) > 0 {
+            let store = pbt_store.open!(root_dir)?
+            for sp in suite.pbts {
+                let rep = pbt_runner.run_pbt_spec!(store, sp, 0, 0)
+                _print_pbt_report!(rep)
+                if !rep.passed {
+                    errs += 1
+                }
+            }
+            for sp in suite.mbts {
+                let rep = pbt_runner.run_mbt_spec!(store, sp, 0, 0)
+                _print_pbt_report!(rep)
+                if !rep.passed {
+                    errs += 1
+                }
+            }
+        }
+    }
+    var script_checks = 0
+    if has_script {
+        match Fs.read_file!("${root_dir}/dew.mz") {
+            Result.Ok(src) => match dew_script_parse.parse_dew_script(src) {
+                Result.Ok(sp) => {
+                    for c in dew_script_parse.list_checks(sp) {
+                        if !c.is_impure {
+                            script_checks += 1
+                        }
+                    }
+                },
+                Result.Err(_) => {},
+            },
+            Result.Err(_) => {},
+        }
+    }
+    let total_rules = len(loaded_rules) + script_checks
+    let st = ast_db.stats!(root_dir)
+    if errs == 0 && warns == 0 {
+        Io.println!("dew check: ok (${total_rules} rule(s), ${st.0} file(s), ${st.1} AST nodes)")
+        return Result.Ok(0)
+    }
+    Io.eprintln!("dew check: ${errs} error(s), ${warns} warning(s) across ${st.0} file(s)")
+    return Result.Ok(if errs > 0 {
+        1
+    } else {
+        0
+    })
+}
+
+fn _run_dew_query_cli!(args: [str]) -> Result<i64, str> {
+    var toks: [str] = []
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew query <callers|callees|impact|dupes|unused|imports|decls|mutations> [arg] [--depth N] [--json] [--reindex]\n\nQueries the polyglot Tree-sitter AST & call graph in .dew/index.db (and .maza/maza.db for Maza projects).")
+            return Result.Ok(0)
+        }
+        toks = push(toks, a)
+        i += 1
+    }
+    let cmd = apply_parse.parse_query_tokens(toks, false)?
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let root_dir = match maza_db.find_project_db!(cwd) {
+        Option.Some(p) => p.1,
+        Option.None => match rules.find_dew_toml!(cwd) {
+            Option.Some(p) => p.1,
+            Option.None => cwd,
+        },
+    }
+    match ts_client.start!(root_dir) {
+        Option.Some(tc) => {
+            defer ts_client.shutdown!(Option.Some(tc))
+            let _ = ts_client.index_workspace_sync!(tc, cmd.reindex)
+        },
+        Option.None => {},
+    }
+    let rows = query.run_query!(root_dir, cmd)?
+    if cmd.json_out {
+        Io.println!(query.format_rows_json(rows))
+        return Result.Ok(0)
+    }
+    if len(rows) == 0 {
+        Io.println!("dew query ${apply_parse.preset_name(cmd.preset)}: 0 results")
+        return Result.Ok(0)
+    }
+    Io.println!(query.format_rows_text(rows))
+    return Result.Ok(0)
+}
+
+fn _run_dew_apply_cli!(args: [str]) -> Result<i64, str> {
+    var toks: [str] = []
+    var force_reindex = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage:\n  dew apply replace <target> <code|@file|-> [--force] [--dry-run] [--reindex]\n  dew apply delete  <target> [--keep-doc] [--force] [--dry-run] [--reindex]\n  dew apply rename  <target> <new_name> [--file-only] [--force] [--dry-run] [--reindex]\n  dew apply add     <file> <code|@file|-> [--after <sym>] [--force] [--dry-run] [--reindex]\n  dew apply move    <target> <dest_file> [--keep-doc] [--after <sym>] [--force] [--dry-run] [--reindex]\n\nPerforms syntax-verified structural AST edits across any Tree-sitter language.")
+            return Result.Ok(0)
+        }
+        if a == "--reindex" || a == "-r" {
+            force_reindex = true
+        } else {
+            toks = push(toks, a)
+        }
+        i += 1
+    }
+    let cmd = apply_parse.parse_apply_tokens(toks, false, false)?
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let root_dir = match rules.find_dew_toml!(cwd) {
+        Option.Some(p) => p.1,
+        Option.None => cwd,
+    }
+    let ts_opt = ts_client.start!(root_dir)
+    defer ts_client.shutdown!(ts_opt)
+    match ts_opt {
+        Option.Some(tc) => {
+            let _ = ts_client.index_workspace_sync!(tc, force_reindex)
+        },
+        Option.None => {},
+    }
+    let ctx = apply.ApplyContext {
+        root_dir: root_dir,
+        cur_file: "",
+        cur_line1: 1,
+        cur_word: "",
+        open_buffers: Map.new(),
+        in_editor: false,
+    }
+    let plan = apply.plan_apply!(ctx, ts_opt, cmd)?
+    let vtag = if plan.verified {
+        " [syntax ok]"
+    } else {
+        ""
+    }
+    if cmd.dry_run {
+        Io.println!("dew apply [dry-run]: ${plan.summary} (${len(plan.edits)} edit(s), ${plan.files_touched} file(s))${vtag}")
+        return Result.Ok(0)
+    }
+    let written = apply.write_plan_to_disk!(root_dir, ts_opt, plan)?
+    Io.println!("dew apply: ${plan.summary} (${written} file(s) written)${vtag}")
+    return Result.Ok(0)
+}
+
+fn _run_dew_diff_cli!(args: [str]) -> Result<i64, str> {
+    var toks: [str] = []
+    var smart = false
+    var compact = false
+    var goal = ""
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew diff [git-ref | a..b] [--staged] [--sig-only] [--smart] [--compact] [--goal <text>] [--json]\n\nComputes a semantic AST diff (SIG, BODY, MOVED, ADD, DEL) ignoring whitespace & comment-only changes.\nWith --smart (or --compact), ranks changes by F32x4 Masked Diff Autoencoder surprise and lists possibly forgotten companions.")
+            return Result.Ok(0)
+        } else if a == "--smart" {
+            smart = true
+            i += 1
+        } else if a == "--compact" {
+            smart = true
+            compact = true
+            i += 1
+        } else if (a == "--goal" || a == "-g") && i + 1 < len(args) {
+            goal = args[i + 1]
+            smart = true
+            i += 2
+        } else {
+            toks = push(toks, a)
+            i += 1
+        }
+    }
+    let cmd = ast_diff.parse_diff_tokens(toks)?
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let ts_opt = ts_client.start!(cwd)
+    defer ts_client.shutdown!(ts_opt)
+    let res = diff.run_diff!(cwd, ts_opt, cmd, Map.new())?
+    if smart {
+        let cb = concept.build_brain!(cwd)
+        let (j, txt) = concept.format_smart_diff!(cb, cwd, res.ref_label, goal, compact, res.items)
+        if cmd.json_out {
+            Io.println!(j)
+        } else {
+            Io.println!(txt)
+        }
+    } else if cmd.json_out {
+        Io.println!(diff.format_diff_json(res))
+    } else {
+        Io.println!(diff.format_diff_text(res))
+    }
+    return Result.Ok(0)
+}
+
+fn _run_dew_slice_cli!(args: [str]) -> Result<i64, str> {
+    var toks: [str] = []
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew slice <symbol> [--depth N] [--no-doc] [--json] [--reindex]\n\nExtracts a surgical N-hop dependency slice (root symbol + leading doc + transitive callees across files).")
+            return Result.Ok(0)
+        }
+        toks = push(toks, a)
+        i += 1
+    }
+    let cmd = ast_diff.parse_slice_tokens(toks, false)?
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let root_dir = match maza_db.find_project_db!(cwd) {
+        Option.Some(p) => p.1,
+        Option.None => match rules.find_dew_toml!(cwd) {
+            Option.Some(p) => p.1,
+            Option.None => cwd,
+        },
+    }
+    match ts_client.start!(root_dir) {
+        Option.Some(tc) => {
+            defer ts_client.shutdown!(Option.Some(tc))
+            let _ = ts_client.index_workspace_sync!(tc, cmd.reindex)
+        },
+        Option.None => {},
+    }
+    let chunks = slice.run_slice!(root_dir, cmd, Map.new())?
+    if cmd.json_out {
+        Io.println!(slice.format_slice_json(chunks))
+    } else {
+        Io.print!(slice.format_slice_text(chunks))
+    }
+    return Result.Ok(0)
+}
+
+fn _run_dew_review_cli!(args: [str]) -> Result<i64, str> {
+    var toks: [str] = []
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew review [git-ref | a..b] [--staged] [--sig-only] [--json]\n\nRanks semantic AST changes by risk & transitive call-graph impact (for reviewing agent PRs/lanes).")
+            return Result.Ok(0)
+        }
+        toks = push(toks, a)
+        i += 1
+    }
+    let cmd = ast_diff.parse_diff_tokens(toks)?
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let ts_opt = ts_client.start!(cwd)
+    defer ts_client.shutdown!(ts_opt)
+    match ts_opt {
+        Option.Some(tc) => {
+            let _ = ts_client.index_workspace_sync!(tc, false)
+        },
+        Option.None => {},
+    }
+    let (entries, nfiles, nskip, rlbl) = diff.run_review!(cwd, ts_opt, cmd, Map.new())?
+    if cmd.json_out {
+        Io.println!(diff.format_review_json(entries))
+    } else {
+        Io.println!(diff.format_review_text(entries, nfiles, nskip, rlbl))
+    }
+    return Result.Ok(0)
+}
+
+fn _run_dew_lock_cli!(args: [str]) -> Result<i64, str> {
+    let verb = args[1]
+    var toks: [str] = []
+    var force_reindex = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage:\n  dew lock <file::symbol | symbol> [--sig-only] [--reason \"...\"] [--reindex]\n  dew lock verify [--reindex]\n  dew locks\n  dew unlock <file::symbol | symbol> [--for 15m]\n\nSeals individual AST symbols by normalized (sig_hash, body_hash) in ~/.local/share/dew/locks/.")
+            return Result.Ok(0)
+        }
+        if a == "--reindex" || a == "-r" {
+            force_reindex = true
+        } else {
+            toks = push(toks, a)
+        }
+        i += 1
+    }
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let root_dir = match rules.find_dew_toml!(cwd) {
+        Option.Some(p) => p.1,
+        Option.None => cwd,
+    }
+    match ts_client.start!(root_dir) {
+        Option.Some(tc) => {
+            defer ts_client.shutdown!(Option.Some(tc))
+            let _ = ts_client.index_workspace_sync!(tc, force_reindex)
+        },
+        Option.None => {},
+    }
+    let now = Time.now_ms!()
+    if verb == "unlock" {
+        let uc = sym_locks.parse_unlock_tokens(toks, false)?
+        let (lk, is_temp) = sym_locks_store.unlock_symbol!(root_dir, "", 1, uc.target, uc.for_ms)?
+        if is_temp {
+            Io.println!("dew unlock: temporarily unlocked ${lk.rel_path}::${lk.symbol} for ${sym_locks.format_duration_short(uc.for_ms)}")
+        } else {
+            Io.println!("dew unlock: unlocked ${lk.rel_path}::${lk.symbol}")
+        }
+        return Result.Ok(0)
+    }
+    let lc = if verb == "locks" {
+        sym_locks.LockCmd {
+            sub: "list",
+            target: apply_parse.ApplyTarget {
+                file: "",
+                symbol: "",
+            },
+            sig_only: false,
+            reason: "",
+        }
+    } else {
+        sym_locks.parse_lock_tokens(toks, false)?
+    }
+    if lc.sub == "relock" {
+        let rel = sym_locks_store.relock_expired!(root_dir, now)
+        if len(rel) == 0 {
+            Io.println!("dew lock relock: no expired temporary unlocks")
+        } else {
+            Io.println!("dew lock relock: relocked ${Str.join(rel, ", ")}")
+        }
+        return Result.Ok(0)
+    }
+    if lc.sub == "list" || lc.sub == "verify" {
+        let reps = sym_locks_store.verify_all!(root_dir, now)
+        if len(reps) == 0 {
+            Io.println!("dew locks: 0 symbol locks")
+            return Result.Ok(0)
+        }
+        var bad = 0
+        for rep in reps {
+            let lk = rep.lock
+            let why = if lk.reason != "" {
+                "  (${lk.reason})"
+            } else {
+                ""
+            }
+            let mode_s = if lk.sig_only {
+                " sig-only"
+            } else {
+                ""
+            }
+            match rep.state {
+                sym_locks.SymVerifyState.Ok => Io.println!("[OK${mode_s}]        ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}"),
+                sym_locks.SymVerifyState.Relocked => Io.println!("[RELOCKED]   ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}"),
+                sym_locks.SymVerifyState.TempUnlocked(rem) => Io.println!("[UNLOCKED ${sym_locks.format_duration_short(rem)}]  ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}"),
+                sym_locks.SymVerifyState.SigTampered => {
+                    bad += 1
+                    Io.eprintln!("[SIG TAMPERED]  ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}")
+                },
+                sym_locks.SymVerifyState.BodyTampered => {
+                    bad += 1
+                    Io.eprintln!("[BODY TAMPERED] ${lk.rel_path}:${rep.cur_line}  ${lk.symbol}${why}")
+                },
+                sym_locks.SymVerifyState.Missing => {
+                    bad += 1
+                    Io.eprintln!("[MISSING]       ${lk.rel_path}  ${lk.symbol}${why}")
+                },
+            }
+        }
+        return Result.Ok(if bad > 0 && lc.sub == "verify" {
+            1
+        } else {
+            0
+        })
+    }
+    let lk = sym_locks_store.lock_symbol!(root_dir, "", 1, lc.target, lc.sig_only, lc.reason)?
+    let mode_s = if lk.sig_only {
+        " [sig-only]"
+    } else {
+        ""
+    }
+    Io.println!("dew lock: sealed ${lk.rel_path}::${lk.symbol}${mode_s}")
+    return Result.Ok(0)
+}
+
+fn _run_dew_maza_init_cli!(args: [str]) -> Result<i64, str> {
+    var target = ""
+    var force = false
+    var to_stdout = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew --maza-init [path] [--force] [--stdout]\n\nGenerates a runnable dew.mz walkthrough showcasing Tier 1 sandboxed pure checks,\nTier 2 trusted tasks, @depends/@depends_post/@confirm/@files attributes, kernel\nsandboxing, and std.Store caching (runs via dew's zero-clang VM).\n\nOptions:\n  [path]          Output file or directory (default: dew.mz)\n  -f, --force     Overwrite output file if it already exists\n  --stdout        Print template to stdout instead of writing a file\n  -h, --help      Show this help message")
+            return Result.Ok(0)
+        } else if a == "-f" || a == "--force" {
+            force = true
+        } else if a == "--stdout" {
+            to_stdout = true
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("unknown option '${a}' (try 'dew --maza-init --help')")
+        } else if target == "" {
+            target = a
+        } else {
+            return Result.Err("unexpected argument '${a}' (try 'dew --maza-init --help')")
+        }
+        i += 1
+    }
+    let content = dew_script_parse.example_dew_maza()
+    if to_stdout {
+        Io.print!(content)
+        return Result.Ok(0)
+    }
+    let out_path = if target == "" {
+        "dew.mz"
+    } else if Fs.is_dir!(target) {
+        let clean = oil.strip_trailing_slash(target)
+        if clean == "" || clean == "/" {
+            "/dew.mz"
+        } else {
+            "${clean}/dew.mz"
+        }
+    } else {
+        target
+    }
+    if Fs.exists!(out_path) && !force {
+        return Result.Err("${out_path} already exists (pass --force to overwrite)")
+    }
+    let _ = Fs.write_file!(out_path, content)?
+    Io.println!("dew --maza-init: wrote ${out_path}")
+    Io.println!("Next steps:")
+    Io.println!("  dew run --list               # inspect tasks & checks (zero compile)")
+    Io.println!("  dew check                    # run Tier 1 pure checks in kernel sandbox")
+    Io.println!("  dew trust                    # approve Tier 2 tasks for this repo")
+    Io.println!("  dew run hello world --loud   # run a typed task via zero-clang VM")
+    return Result.Ok(0)
+}
+
+fn _run_dew_example_cli!(args: [str]) -> Result<i64, str> {
+    var target = ""
+    var force = false
+    var to_stdout = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew example [path] [--force] [--stdout]\n\nGenerates an example.dew.toml showcasing all dew.toml [[rule]] keywords,\nglob/string/comment syntax, Tier 1 declarative checks, and Tier 2 SQL rules.\n\nOptions:\n  [path]          Output file or directory (default: example.dew.toml)\n  -f, --force     Overwrite output file if it already exists\n  --stdout        Print template to stdout instead of writing a file\n  -h, --help      Show this help message")
+            return Result.Ok(0)
+        } else if a == "-f" || a == "--force" {
+            force = true
+        } else if a == "--stdout" {
+            to_stdout = true
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("unknown option '${a}' (try 'dew example --help')")
+        } else if target == "" {
+            target = a
+        } else {
+            return Result.Err("unexpected argument '${a}' (try 'dew example --help')")
+        }
+        i += 1
+    }
+    let content = rules_parse.example_dew_toml() + "\n" + pbt_spec.example_pbt_toml_section() + "\n" + mutate.example_mutate_toml_section()
+    if to_stdout {
+        Io.print!(content)
+        return Result.Ok(0)
+    }
+    let out_path = if target == "" {
+        "example.dew.toml"
+    } else if Fs.is_dir!(target) {
+        let clean = oil.strip_trailing_slash(target)
+        if clean == "" || clean == "/" {
+            "/example.dew.toml"
+        } else {
+            "${clean}/example.dew.toml"
+        }
+    } else {
+        target
+    }
+    if Fs.exists!(out_path) && !force {
+        return Result.Err("${out_path} already exists (pass --force to overwrite)")
+    }
+    let _ = Fs.write_file!(out_path, content)?
+    Io.println!("dew example: wrote ${out_path} (copy or rename to dew.toml, then run 'dew check')")
+    return Result.Ok(0)
+}
+
+fn _load_test_suite!(root_dir: str) -> Result<pbt_spec.DewTestSuite, str> {
+    let clean = oil.strip_trailing_slash(root_dir)
+    let toml_path = if clean == "" || clean == "/" {
+        "/dew.toml"
+    } else {
+        "${clean}/dew.toml"
+    }
+    if !Fs.is_file!(toml_path) {
+        return Result.Err("no dew.toml found in ${root_dir} (run 'dew example' or 'dew pbt init <file>::<sym>')")
+    }
+    let raw = Fs.read_file!(toml_path)?
+    return pbt_spec.parse_dew_test_suite(raw)
+}
+
+fn _print_pbt_report!(rep: pbt_runner.TargetReport) -> void {
+    let reg_note = if rep.regressions_ok > 0 {
+        if rep.regressions_fixed > 0 {
+            ", ${rep.regressions_ok} regression(s) ok, ${rep.regressions_fixed} fixed"
+        } else {
+            ", ${rep.regressions_ok} regression(s) ok"
+        }
+    } else {
+        ""
+    }
+    if rep.passed {
+        let extra = if rep.kind == "fuzz" {
+            ", corpus=${rep.corpus_size}, edges=${rep.cov_edges}"
+        } else {
+            ""
+        }
+        Io.println!("PASS [${rep.kind}] ${rep.name} (${rep.cases_run} runs, ${rep.duration_ms}ms${reg_note}${extra})")
+        return
+    }
+    Io.eprintln!("FAIL [${rep.kind}] ${rep.name} (seed=${rep.seed}, shrinks=${rep.shrinks}, id=#${rep.failure_id}, ${rep.duration_ms}ms)")
+    Io.eprintln!("  reason: ${rep.message}")
+    if rep.counterexample != "" {
+        if Str.contains(rep.counterexample, "\n") {
+            Io.eprintln!("  minimal trace:\n${rep.counterexample}")
+        } else {
+            Io.eprintln!("  counterexample: ${rep.counterexample}")
+        }
+    }
+    if rep.failure_id > 0 {
+        Io.eprintln!("  replay: dew ${rep.kind} --replay ${rep.failure_id}")
+    }
+}
+
+fn _parse_duration_s(raw: str) -> Result<i64, str> {
+    let s = Str.trim(raw)
+    if Str.ends_with(s, "s") && len(s) > 1 {
+        return Conv.parse_i64(Str.substr(s, 0, len(s) - 1))
+    }
+    if Str.ends_with(s, "m") && len(s) > 1 {
+        let m = Conv.parse_i64(Str.substr(s, 0, len(s) - 1))?
+        return Result.Ok(m * 60)
+    }
+    return Conv.parse_i64(s)
+}
+
+fn _run_dew_pbt_mbt_cli!(args: [str], is_mbt: bool) -> Result<i64, str> {
+    let verb = if is_mbt {
+        "mbt"
+    } else {
+        "pbt"
+    }
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let root_dir = match rules.find_dew_toml!(cwd) {
+        Option.Some(p) => p.1,
+        Option.None => cwd,
+    }
+    // Subcommand: `dew pbt init <file::sym>` / `dew mbt init <file::sym>`
+    if len(args) >= 3 && args[2] == "init" {
+        var tgt = ""
+        var tape_mode = false
+        var to_stdout = false
+        var force = false
+        var j = 3
+        while j < len(args) {
+            let a = args[j]
+            if a == "-h" || a == "--help" {
+                Io.println!("Usage: dew ${verb} init <file::symbol> [--tape] [--stdout] [--force]\n\nInspects .dew/index.db to scaffold a [[${verb}]] block in dew.toml and a worker stub.")
+                return Result.Ok(0)
+            } else if a == "--tape" {
+                tape_mode = true
+            } else if a == "--stdout" {
+                to_stdout = true
+            } else if a == "--force" || a == "-f" {
+                force = true
+            } else if tgt == "" {
+                tgt = a
+            }
+            j += 1
+        }
+        if tgt == "" {
+            return Result.Err("usage: dew ${verb} init <file::symbol> [--tape] [--stdout] [--force]")
+        }
+        let msg = pbt_runner.run_init_scaffold!(root_dir, is_mbt, tgt, tape_mode, to_stdout, force)?
+        if to_stdout {
+            Io.print!(msg)
+        } else {
+            Io.println!(msg)
+        }
+        return Result.Ok(0)
+    }
+    var name_filter = ""
+    var cases_override = 0
+    var seed_override = 0
+    var only_changed = false
+    var replay_id = 0
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage:\n  dew ${verb} [name] [--cases N] [--seed N] [--changed] [--replay <id>]\n  dew ${verb} init <file::symbol> [--tape] [--stdout] [--force]\n\nRuns language-agnostic [[${verb}]] suites from dew.toml using Maza's Tape-based generator & shrinker,\nand persists shrunk regressions in .dew/pbt.db.")
+            return Result.Ok(0)
+        } else if a == "--cases" && i + 1 < len(args) {
+            cases_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--seed" && i + 1 < len(args) {
+            seed_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--replay" && i + 1 < len(args) {
+            replay_id = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--changed" {
+            only_changed = true
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("unknown option '${a}' (try 'dew ${verb} --help')")
+        } else if name_filter == "" {
+            name_filter = a
+        }
+        i += 1
+    }
+    let suite = _load_test_suite!(root_dir)?
+    let store = pbt_store.open!(root_dir)?
+    if replay_id > 0 {
+        let rep = pbt_runner.replay_saved_failure!(store, suite, replay_id)?
+        _print_pbt_report!(rep)
+        return Result.Ok(if rep.passed {
+            0
+        } else {
+            1
+        })
+    }
+    let changed_files = if only_changed {
+        pbt_runner.find_changed_files!(root_dir)
+    } else {
+        []
+    }
+    var ran = 0
+    var failed = 0
+    if is_mbt {
+        for sp in suite.mbts {
+            if name_filter != "" && sp.name != name_filter {
+                continue
+            }
+            if only_changed && !pbt_runner.spec_matches_changed(sp.files, changed_files) {
+                continue
+            }
+            ran += 1
+            let rep = pbt_runner.run_mbt_spec!(store, sp, cases_override, seed_override)
+            _print_pbt_report!(rep)
+            if !rep.passed {
+                failed += 1
+            }
+        }
+    } else {
+        for sp in suite.pbts {
+            if name_filter != "" && sp.name != name_filter {
+                continue
+            }
+            if only_changed && !pbt_runner.spec_matches_changed(sp.files, changed_files) {
+                continue
+            }
+            ran += 1
+            let rep = pbt_runner.run_pbt_spec!(store, sp, cases_override, seed_override)
+            _print_pbt_report!(rep)
+            if !rep.passed {
+                failed += 1
+            }
+        }
+    }
+    if ran == 0 {
+        if only_changed {
+            Io.println!("dew ${verb}: 0 matching targets affected by current changes")
+            return Result.Ok(0)
+        }
+        if name_filter != "" {
+            return Result.Err("no [[${verb}]] target named '${name_filter}' in dew.toml")
+        }
+        Io.println!("dew ${verb}: 0 [[${verb}]] targets defined in dew.toml (run 'dew ${verb} init <file::sym>')")
+        return Result.Ok(0)
+    }
+    if failed > 0 {
+        Io.eprintln!("dew ${verb}: ${failed}/${ran} target(s) failed")
+        return Result.Ok(1)
+    }
+    Io.println!("dew ${verb}: all ${ran} target(s) passed")
+    return Result.Ok(0)
+}
+
+fn _run_dew_fuzz_cli!(args: [str]) -> Result<i64, str> {
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let root_dir = match rules.find_dew_toml!(cwd) {
+        Option.Some(p) => p.1,
+        Option.None => cwd,
+    }
+    var name_filter = ""
+    var dur_override = 0
+    var runs_override = 0
+    var seed_override = 0
+    var replay_id = 0
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew fuzz [name] [--time 30s] [--runs N] [--seed N] [--replay <id>]\n\nRuns language-agnostic raw, schema-guided JSON, or tape-mode [[fuzz]] targets from dew.toml\nwith persistent SQLite corpus & crash shrinking in .dew/pbt.db.")
+            return Result.Ok(0)
+        } else if (a == "--time" || a == "-t") && i + 1 < len(args) {
+            dur_override = _parse_duration_s(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--runs" && i + 1 < len(args) {
+            runs_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--seed" && i + 1 < len(args) {
+            seed_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--replay" && i + 1 < len(args) {
+            replay_id = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("unknown option '${a}' (try 'dew fuzz --help')")
+        } else if name_filter == "" {
+            name_filter = a
+        }
+        i += 1
+    }
+    let suite = _load_test_suite!(root_dir)?
+    let store = pbt_store.open!(root_dir)?
+    if replay_id > 0 {
+        let rep = pbt_runner.replay_saved_failure!(store, suite, replay_id)?
+        _print_pbt_report!(rep)
+        return Result.Ok(if rep.passed {
+            0
+        } else {
+            1
+        })
+    }
+    var ran = 0
+    var failed = 0
+    for sp in suite.fuzzes {
+        if name_filter != "" && sp.name != name_filter {
+            continue
+        }
+        ran += 1
+        let rep = pbt_runner.run_fuzz_spec!(store, sp, dur_override, runs_override, seed_override)
+        _print_pbt_report!(rep)
+        if !rep.passed {
+            failed += 1
+        }
+    }
+    if ran == 0 {
+        if name_filter != "" {
+            return Result.Err("no [[fuzz]] target named '${name_filter}' in dew.toml")
+        }
+        Io.println!("dew fuzz: 0 [[fuzz]] targets defined in dew.toml")
+        return Result.Ok(0)
+    }
+    return Result.Ok(if failed > 0 {
+        1
+    } else {
+        0
+    })
+}
+
+fn _run_dew_mutate_cli!(args: [str]) -> Result<i64, str> {
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let root_dir = match rules.find_dew_toml!(cwd) {
+        Option.Some(p) => p.1,
+        Option.None => cwd,
+    }
+    // Subcommand: `dew mutate init [--cmd "..."] [--stdout] [--force]`
+    if len(args) >= 3 && args[2] == "init" {
+        var init_cmd = ""
+        var to_stdout = false
+        var force = false
+        var j = 3
+        while j < len(args) {
+            let a = args[j]
+            if a == "-h" || a == "--help" {
+                Io.println!("Usage: dew mutate init [--cmd \"...\"] [--stdout] [--force]\n\nAuto-detects test runner, source layout, and baseline timing, then adds a [mutate] section to dew.toml.")
+                return Result.Ok(0)
+            } else if a == "--cmd" && j + 1 < len(args) {
+                init_cmd = args[j + 1]
+                j += 2
+                continue
+            } else if a == "--stdout" {
+                to_stdout = true
+            } else if a == "--force" || a == "-f" {
+                force = true
+            } else {
+                return Result.Err("unknown option '${a}' (try 'dew mutate init --help')")
+            }
+            j += 1
+        }
+        let out_s = mutate_runner.run_mutate_init!(root_dir, init_cmd, to_stdout, force)?
+        if to_stdout {
+            Io.print!(out_s)
+        } else {
+            Io.println!(out_s)
+        }
+        return Result.Ok(0)
+    }
+    var targets: [str] = []
+    var cmd_override = ""
+    var base_ref = "HEAD"
+    var all_files = false
+    var jobs_override = 0
+    var max_override = -1
+    var timeout_override = 0
+    var min_kill_override = -1
+    var dry_run = false
+    var json_out = false
+    var strict = false
+    var no_sandbox = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage:\n  dew mutate [dir|file|file::symbol ...] [options]\n  dew mutate init [--cmd \"...\"] [--stdout] [--force]\n\nPolyglot mutation testing in isolated workspaces (never modifies your working tree).\nAudits changed lines vs HEAD by default, or pass --all / directories / files / symbols.\n\nOptions:\n  --cmd \"...\"           Test command to run (auto-detected or read from [mutate].cmd in dew.toml)\n  --changed [ref]       Mutate git diff against ref (default: HEAD)\n  --all                 Audit all non-test source files matching [mutate].files (unlimited by default)\n  -j, --jobs N          Parallel isolated workers (default: 4)\n  --max N               Cap mutants to evaluate (0 = unlimited; default: unlimited)\n  --timeout MS          Per-mutant timeout in ms (default: max(5000, 4*baseline))\n  --min-kill-rate PCT   Exit 1 if kill rate percentage is below PCT (0-100)\n  --strict              Exit 1 if any mutant survives\n  --dry-run             List generated mutants without running tests\n  --json                Emit machine-readable JSON report (includes per-file kill rates)\n  -h, --help            Show this help message")
+            return Result.Ok(0)
+        } else if a == "--cmd" && i + 1 < len(args) {
+            cmd_override = args[i + 1]
+            i += 2
+            continue
+        } else if a == "--changed" {
+            if i + 1 < len(args) && !Str.starts_with(args[i + 1], "-") {
+                base_ref = args[i + 1]
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        } else if a == "--all" {
+            all_files = true
+        } else if a == "--no-sandbox" {
+            no_sandbox = true
+        } else if (a == "--jobs" || a == "-j") && i + 1 < len(args) {
+            jobs_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--max" && i + 1 < len(args) {
+            max_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--timeout" && i + 1 < len(args) {
+            timeout_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--min-kill-rate" && i + 1 < len(args) {
+            min_kill_override = Conv.parse_i64(args[i + 1])?
+            i += 2
+            continue
+        } else if a == "--dry-run" {
+            dry_run = true
+        } else if a == "--json" {
+            json_out = true
+        } else if a == "--strict" {
+            strict = true
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("unknown option '${a}' (try 'dew mutate --help')")
+        } else {
+            targets = push(targets, a)
+        }
+        i += 1
+    }
+    let clean = oil.strip_trailing_slash(root_dir)
+    let toml_path = if clean == "" || clean == "/" {
+        "/dew.toml"
+    } else {
+        "${clean}/dew.toml"
+    }
+    let cfg = if Fs.is_file!(toml_path) {
+        let raw = Fs.read_file!(toml_path)?
+        mutate.parse_mutate_config(raw)?
+    } else {
+        mutate.default_mutate_config()
+    }
+    let mutants = mutate_runner.collect_mutants!(root_dir, cfg, targets, base_ref, all_files, max_override)?
+    if len(mutants) == 0 {
+        if json_out {
+            Io.println!(mutate.format_results_json([], 100, 0))
+        } else {
+            Io.println!("dew mutate: 0 mutants found in scope (edit a file, pass a dir/file/symbol, or pass --all)")
+        }
+        return Result.Ok(0)
+    }
+    if dry_run {
+        Io.println!("dew mutate --dry-run: ${len(mutants)} mutant(s)")
+        for m in mutants {
+            Io.println!("  #${m.id} ${mutate.format_mutant_short(m)}")
+            Io.println!("       - ${m.orig_line}")
+            Io.println!("       + ${m.mutated_line}")
+        }
+        return Result.Ok(0)
+    }
+    let test_cmd = mutate_runner.detect_test_cmd!(root_dir, cfg, cmd_override)?
+    let eff_jobs = if jobs_override > 0 {
+        jobs_override
+    } else if cfg.jobs > 0 {
+        cfg.jobs
+    } else {
+        4
+    }
+    let eff_timeout = if timeout_override > 0 {
+        timeout_override
+    } else {
+        cfg.timeout_ms
+    }
+    let min_kr = if min_kill_override >= 0 {
+        min_kill_override
+    } else {
+        cfg.min_kill_rate
+    }
+    if !json_out {
+        Io.println!("dew mutate: running ${len(mutants)} mutant(s) with '${test_cmd}' (${eff_jobs} worker(s))...")
+    }
+    let started_ms = Time.now_ms!()
+    let eff_sandbox = if no_sandbox {
+        false
+    } else {
+        cfg.sandbox
+    }
+    let rep = mutate_runner.run_mutation_suite_with!(root_dir, test_cmd, mutants, eff_timeout, eff_jobs, eff_sandbox, cfg.allow_net)?
+    let scope_label = if len(targets) > 0 {
+        Str.join(targets, ",")
+    } else if all_files {
+        "--all"
+    } else {
+        "diff:${base_ref}"
+    }
+    match pbt_store.open!(root_dir) {
+        Result.Ok(st) => {
+            let _ = pbt_store.record_mutate_run!(st, scope_label, test_cmd, started_ms, rep.total_ms, rep.baseline_ms, rep.killed, rep.timeouts, rep.survived, rep.errors, rep.kill_rate, rep.results)
+        },
+        Result.Err(_) => {},
+    }
+    if json_out {
+        Io.println!(mutate.format_results_json(rep.results, rep.kill_rate, rep.baseline_ms))
+    } else {
+        for r in rep.results {
+            match r.outcome {
+                mutate.MutantOutcome.Survived => {
+                    Io.eprintln!("SURVIVED #${r.mutant.id} ${mutate.format_mutant_short(r.mutant)} (${r.duration_ms}ms)")
+                    Io.eprintln!("  - ${r.mutant.orig_line}")
+                    Io.eprintln!("  + ${r.mutant.mutated_line}")
+                },
+                mutate.MutantOutcome.Error => {
+                    Io.eprintln!("ERROR    #${r.mutant.id} ${mutate.format_mutant_short(r.mutant)}")
+                },
+                _ => {},
+            }
+        }
+        let file_sums = mutate.summarize_by_file(rep.results)
+        if len(file_sums) > 1 {
+            Io.println!(mutate.format_file_summaries(file_sums))
+        }
+        let caught = rep.killed + rep.timeouts
+        let evaluated = caught + rep.survived
+        Io.println!("dew mutate: ${caught}/${evaluated} caught (${rep.kill_rate}% kill rate: ${rep.killed} killed, ${rep.timeouts} timeout, ${rep.survived} survived, baseline ${rep.baseline_ms}ms, total ${rep.total_ms}ms)")
+    }
+    if strict && rep.survived > 0 {
+        return Result.Ok(1)
+    }
+    if min_kr > 0 && rep.kill_rate < min_kr {
+        if !json_out {
+            Io.eprintln!("dew mutate: kill rate ${rep.kill_rate}% is below required threshold ${min_kr}%")
+        }
+        return Result.Ok(1)
+    }
+    return Result.Ok(0)
+}
+
+fn _run_dew_hash_cli!(raw_args: [str]) -> Result<i64, str> {
+    if len(raw_args) < 3 || raw_args[2] == "-h" || raw_args[2] == "--help" || raw_args[2] == "help" {
+        Io.println!("usage: dew hash [--root <dir>] [--depth N] [--ignore <dir,glob,...>] [--verbose] [--symbols <sym1,sym2>] [paths_or_globs...]")
+        Io.println!("")
+        Io.println!("Compute a formatting- and comment-insensitive semantic AST SHA-256 hash.")
+        Io.println!("With --symbols \"file::fn,...\", hashes only those symbols and their transitive callees.")
+        Io.println!("Extra skip dirs/globs can also be set via DEW_HASH_IGNORE or [hash].ignore in dew.toml.")
+        return Result.Ok(0)
+    }
+    var root_dir = oil.strip_trailing_slash(Os.cwd!())
+    var symbols: [str] = []
+    var patterns: [str] = []
+    var extra_ignore: [str] = []
+    var depth = 6
+    var verbose = false
+    var i = 2
+    while i < len(raw_args) {
+        let a = raw_args[i]
+        if a == "--root" && i + 1 < len(raw_args) {
+            root_dir = oil.strip_trailing_slash(raw_args[i + 1])
+            i += 2
+        } else if a == "--depth" && i + 1 < len(raw_args) {
+            match Conv.parse_i64(raw_args[i + 1]) {
+                Result.Ok(n) if n > 0 => {
+                    depth = n
+                },
+                _ => {},
+            }
+            i += 2
+        } else if (a == "--ignore" || a == "--skip") && i + 1 < len(raw_args) {
+            for seg in Str.split(raw_args[i + 1], ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    extra_ignore = push(extra_ignore, t)
+                }
+            }
+            i += 2
+        } else if Str.starts_with(a, "--ignore=") {
+            for seg in Str.split(Str.substr(a, 9, len(a) - 9), ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    extra_ignore = push(extra_ignore, t)
+                }
+            }
+            i += 1
+        } else if Str.starts_with(a, "--skip=") {
+            for seg in Str.split(Str.substr(a, 7, len(a) - 7), ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    extra_ignore = push(extra_ignore, t)
+                }
+            }
+            i += 1
+        } else if (a == "--symbols" || a == "-s") && i + 1 < len(raw_args) {
+            for seg in Str.split(raw_args[i + 1], ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    symbols = push(symbols, t)
+                }
+            }
+            i += 2
+        } else if Str.starts_with(a, "--symbols=") {
+            for seg in Str.split(Str.substr(a, 10, len(a) - 10), ",") {
+                let t = Str.trim(seg)
+                if t != "" {
+                    symbols = push(symbols, t)
+                }
+            }
+            i += 1
+        } else if a == "--verbose" || a == "-v" {
+            verbose = true
+            i += 1
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("unknown `dew hash` flag '${a}'")
+        } else {
+            patterns = push(patterns, a)
+            i += 1
+        }
+    }
+    let res = if len(symbols) > 0 {
+        sem_hash.hash_symbols!(root_dir, symbols, depth)?
+    } else if len(patterns) > 0 {
+        sem_hash.hash_paths_with_ignore!(root_dir, patterns, extra_ignore)?
+    } else {
+        return Result.Err("dew hash requires file/glob paths or --symbols")
+    }
+    if verbose {
+        Io.println!("${res.hash}  decls=${res.decl_count} raw=${res.raw_file_count}")
+    } else {
+        Io.println!(res.hash)
+    }
+    return Result.Ok(0)
+}
+
+fn _run_dew_ts_cli!(raw_args: [str]) -> Result<i64, str> {
+    if len(raw_args) < 3 || raw_args[2] == "-h" || raw_args[2] == "--help" || raw_args[2] == "help" {
+        Io.println!("usage: dew ts <status | install <name> <sha256> [--url <cache_url>]>")
+        Io.println!("")
+        Io.println!("Install SHA-256-verified Tree-sitter grammar .tree bundles via std.Store (MAZA_CACHE_URL / --url).")
+        return Result.Ok(0)
+    }
+    let sub = raw_args[2]
+    if sub == "status" {
+        let cwd = oil.strip_trailing_slash(Os.cwd!())
+        let ts_opt = ts_client.start!(cwd)
+        defer ts_client.shutdown!(ts_opt)
+        Io.println!(ts_client.status_summary!(ts_opt, cwd))
+        return Result.Ok(0)
+    }
+    if sub == "install" {
+        if len(raw_args) < 5 {
+            return Result.Err("usage: dew ts install <name> <sha256> [--url <cache_url>]")
+        }
+        let name = raw_args[3]
+        let sha = raw_args[4]
+        var url = ""
+        var i = 5
+        while i < len(raw_args) {
+            if raw_args[i] == "--url" && i + 1 < len(raw_args) {
+                url = raw_args[i + 1]
+                i += 2
+            } else if Str.starts_with(raw_args[i], "--url=") {
+                url = Str.substr(raw_args[i], 6, len(raw_args[i]) - 6)
+                i += 1
+            } else {
+                return Result.Err("unknown flag '${raw_args[i]}'")
+            }
+        }
+        let (store_path, count) = ts_client.install_grammar!(name, sha, url)?
+        Io.println!("installed grammar pack '${name}' (${count} parser(s)) -> ${store_path}")
+        return Result.Ok(0)
+    }
+    return Result.Err("unknown `dew ts` subcommand '${sub}' (expected status or install)")
+}
+
+fn _run_dew_trust_cli!(args: [str]) -> Result<i64, str> {
+    var revoke = false
+    var status_only = false
+    var target = ""
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("Usage: dew trust [dir] [--status | --revoke]\n\nApproves (or checks/revokes) the current SHA-256 closure of dew.mz + local imports\nfor Tier 2 effectful task execution. Stored strictly outside the repo.")
+            return Result.Ok(0)
+        } else if a == "--revoke" || a == "--deny" {
+            revoke = true
+        } else if a == "--status" {
+            status_only = true
+        } else if target == "" {
+            target = a
+        }
+        i += 1
+    }
+    let base_dir = if target == "" {
+        Os.cwd!()
+    } else {
+        lsp_client.abs_path!(target)
+    }
+    let root_dir = match dew_script.find_dew_maza!(base_dir) {
+        Option.Some(pair) => pair.1,
+        Option.None => return Result.Err("no dew.mz found in ${base_dir}"),
+    }
+    if revoke {
+        let removed = trust_store.revoke_trust!(root_dir)?
+        if removed {
+            Io.println!("dew trust: revoked approval for ${root_dir}")
+        } else {
+            Io.println!("dew trust: no existing approval for ${root_dir}")
+        }
+        return Result.Ok(0)
+    }
+    if status_only {
+        let cl = trust_store.load_closure!(root_dir)?
+        match trust_store.check_trust!(cl) {
+            trust_store.TrustStatus.Trusted => {
+                Io.println!("trusted: ${cl.repo_realpath} (sha256:${Str.substr(cl.closure_hash, 0, 12)}, ${len(cl.file_order)} file(s))")
+                return Result.Ok(0)
+            },
+            trust_store.TrustStatus.Untrusted => {
+                Io.println!("untrusted: ${cl.repo_realpath} (sha256:${Str.substr(cl.closure_hash, 0, 12)})")
+                return Result.Ok(1)
+            },
+            trust_store.TrustStatus.Changed(changes) => {
+                Io.println!("changed (re-approval required): ${cl.repo_realpath} (sha256:${Str.substr(cl.closure_hash, 0, 12)})")
+                for c in changes {
+                    Io.println!("  ${c}")
+                }
+                return Result.Ok(1)
+            },
+        }
+    }
+    let rec = trust_store.approve_trust!(root_dir)?
+    Io.println!("dew trust: approved ${rec.repo_realpath} (sha256:${Str.substr(rec.closure_hash, 0, 12)}, ${len(rec.files)} file(s))")
+    return Result.Ok(0)
+}
+
+fn _run_dew_run_cli!(args: [str]) -> Result<i64, str> {
+    var list_only = false
+    var json_out = false
+    var opts = dew_script.default_task_run_options()
+    var task_name = ""
+    var task_args: [str] = []
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if task_name == "" {
+            if a == "-h" || a == "--help" {
+                Io.println!("Usage: dew run [flags] [<task> [args...]]\n\nRuns tasks defined in dew.mz using the zero-clang cached Maza VM.\n\nFlags:\n  --list, -l     List discovered tasks and Tier 3 pure checks (zero compile)\n  --json         Emit discovered tasks & params as JSON (zero compile)\n  --dry-run, -n  Print task DAG order without executing\n  --yes, -y      Skip @confirm prompts\n  --summary      Agent/CI output mode (1-line pass, full buffered output on failure)")
+                return Result.Ok(0)
+            } else if a == "--list" || a == "-l" {
+                list_only = true
+            } else if a == "--json" {
+                json_out = true
+            } else if a == "--dry-run" || a == "-n" {
+                opts = dew_script.TaskRunOptions {
+                    ..opts,
+                    dry_run: true,
+                }
+            } else if a == "--yes" || a == "-y" {
+                opts = dew_script.TaskRunOptions {
+                    ..opts,
+                    yes: true,
+                }
+            } else if a == "--summary" {
+                opts = dew_script.TaskRunOptions {
+                    ..opts,
+                    summary_mode: true,
+                }
+            } else if a == "--" {
+                i += 1
+                while i < len(args) {
+                    if task_name == "" {
+                        task_name = args[i]
+                    } else {
+                        task_args = push(task_args, args[i])
+                    }
+                    i += 1
+                }
+                break
+            } else if !Str.starts_with(a, "-") {
+                task_name = a
+            } else {
+                return Result.Err("unknown `dew run` flag '${a}' (run `dew run --help`)")
+            }
+        } else {
+            if a == "--" {
+                i += 1
+                while i < len(args) {
+                    task_args = push(task_args, args[i])
+                    i += 1
+                }
+                break
+            }
+            task_args = push(task_args, a)
+        }
+        i += 1
+    }
+    let cwd = Os.cwd!()
+    let root_dir = match dew_script.find_dew_maza!(cwd) {
+        Option.Some(pair) => pair.1,
+        Option.None => return Result.Err("no dew.mz found in ${cwd} or parent directories"),
+    }
+    let src = Fs.read_file!("${root_dir}/dew.mz")?
+    let spec = dew_script_parse.parse_dew_script(src)?
+    if json_out {
+        Io.println!(dew_script_parse.format_task_json(spec))
+        return Result.Ok(0)
+    }
+    if list_only || task_name == "" {
+        if !list_only && task_name == "" {
+            match dew_script_parse.find_default_task(spec) {
+                Option.Some(def_t) => {
+                    return dew_script.run_dew_task!(root_dir, def_t.cli_name, [], opts)
+                },
+                Option.None => {},
+            }
+        }
+        Io.println!(dew_script_parse.format_task_list(spec))
+        return Result.Ok(0)
+    }
+    return dew_script.run_dew_task!(root_dir, task_name, task_args, opts)
+}
+
+fn run!() -> Result<i64, str> {
+    let raw_args = Os.args!()
+    if len(raw_args) >= 2 && raw_args[1] == "mcp" && !Fs.is_file!("mcp") {
+        return mcp.run_mcp_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && (raw_args[1] == "--maza-init" || raw_args[1] == "maza-init") && !Fs.is_file!(raw_args[1]) {
+        return _run_dew_maza_init_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "run" && !Fs.is_file!("run") {
+        return _run_dew_run_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "trust" && !Fs.is_file!("trust") {
+        return _run_dew_trust_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "hash" && !Fs.is_file!("hash") {
+        return _run_dew_hash_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "ts" && !Fs.is_file!("ts") {
+        return _run_dew_ts_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "check" && !Fs.is_file!("check") {
+        return _run_dew_check_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "pbt" && !Fs.is_file!("pbt") {
+        return _run_dew_pbt_mbt_cli!(raw_args, false)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "mbt" && !Fs.is_file!("mbt") {
+        return _run_dew_pbt_mbt_cli!(raw_args, true)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "fuzz" && !Fs.is_file!("fuzz") {
+        return _run_dew_fuzz_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "mutate" && !Fs.is_file!("mutate") {
+        return _run_dew_mutate_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "query" && !Fs.is_file!("query") {
+        return _run_dew_query_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "apply" && !Fs.is_file!("apply") {
+        return _run_dew_apply_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "diff" && !Fs.is_file!("diff") {
+        return _run_dew_diff_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "review" && !Fs.is_file!("review") {
+        return _run_dew_review_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "slice" && !Fs.is_file!("slice") {
+        return _run_dew_slice_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && (raw_args[1] == "lock" || raw_args[1] == "unlock" || raw_args[1] == "locks") && !Fs.is_file!(raw_args[1]) {
+        return _run_dew_lock_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "example" && !Fs.is_file!("example") {
+        return _run_dew_example_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "brief" && !Fs.is_file!("brief") {
+        return concept.run_brief_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "surprise" && !Fs.is_file!("surprise") {
+        return concept.run_surprise_cli!(raw_args)
+    }
+    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Maza (subcommands: mcp, check, run, trust, hash, ts, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, brief, surprise, --maza-init)")
+        |> Cli.version(DEW_VERSION)
+        |> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
+        |> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")
+        |> Cli.flag("delete", "d", "Delete this directory's persistent session & replay tape (combine with -a for all)")
+        |> Cli.flag("all", "a", "With -c: pick from all directories' sessions; with -d: delete all saved sessions")
+        |> Cli.flag("no-mouse", "M", "Disable SGR mouse support")
+        |> Cli.flag("no-syntax", "S", "Disable syntax highlighting")
+        |> Cli.flag("no-lsp", "L", "Disable language server integration")
+        |> Cli.flag("no-ts", "T", "Disable Tree-sitter sidecar & AST indexing")
+        |> Cli.arg("path", "File or directory path to open")
+    let parsed = Cli.parse_os!(cli)?
+    if parsed.help_requested {
+        Io.println!(Cli.usage(cli))
+        return Result.Ok(0)
+    }
+    if parsed.version_requested {
+        Io.println!("dew ${DEW_VERSION}")
+        return Result.Ok(0)
+    }
+    let cwd = oil.strip_trailing_slash(Os.cwd!())
+    let all_flag = Cli.get_bool(parsed, "all")
+    let delete_flag = Cli.get_bool(parsed, "delete")
+    if delete_flag {
+        if all_flag {
+            let n = session_store.delete_all!()?
+            if n > 0 {
+                Io.println!("dew: deleted ${n} persistent session(s)")
+            } else {
+                Io.println!("dew: no persistent sessions to delete")
+            }
+            return Result.Ok(0)
+        }
+        let cur_paths = session_store.paths_for_dir!(cwd)
+        if session_store.delete_slot!(cur_paths)? {
+            Io.println!("dew: deleted persistent session & replay tape for ${cwd}")
+        } else {
+            Io.println!("dew: no persistent session for ${cwd} (use 'dew -d -a' to delete all)")
+        }
+        return Result.Ok(0)
+    }
+    let continue_flag = Cli.get_bool(parsed, "continue")
+    let durable_flag = Cli.get_bool(parsed, "persistent") || continue_flag
+    let path = if len(parsed.positionals) > 0 {
+        parsed.positionals[0]
+    } else {
+        ""
+    }
+    let no_mouse = Cli.get_bool(parsed, "no-mouse")
+    let no_syntax = Cli.get_bool(parsed, "no-syntax")
+    let no_lsp = Cli.get_bool(parsed, "no-lsp")
+    let no_ts = Cli.get_bool(parsed, "no-ts")
+    var session_dir = cwd
+    var spaths = session_store.paths_for_dir!(session_dir)
+    // Resolve which persistent session to continue:
+    // - If cwd has a saved session (and -a not passed), resume it immediately.
+    // - Otherwise list all saved sessions and open the interactive session picker!
+    var resumed_opt: Option<modal.Editor> = Option.None
+    if continue_flag {
+        let has_local = Fs.is_file!(spaths.session_file)
+        if !all_flag && has_local {
+            let raw = Fs.read_file!(spaths.session_file)?
+            match modal.load_session(raw, 80, 24) {
+                Result.Ok(loaded) => {
+                    resumed_opt = Option.Some(loaded)
+                },
+                Result.Err(e) => {
+                    return Result.Err("failed to continue persistent session (${e}); run 'dew -d' to delete it")
+                },
+            }
+        } else {
+            let all_recs = session_store.list_all!()
+            if len(all_recs) == 0 {
+                return Result.Err("no persistent sessions found (start one first with 'dew -p [path]')")
+            }
+            if !Term.is_tty!() {
+                Io.eprintln!("dew: no persistent session for ${cwd}; saved sessions:")
+                for rec in all_recs {
+                    Io.eprintln!("  ${rec.meta.dir}  (${Str.join(rec.meta.buffers, ", ")})")
+                }
+                return Result.Err("run 'dew -c' inside one of those directories or in a TTY to pick interactively")
+            }
+            match session_store.pick_session_tui!(all_recs, cwd)? {
+                Option.None => return Result.Ok(0),
+                Option.Some(chosen) => {
+                    session_dir = chosen.meta.dir
+                    spaths = chosen.paths
+                    let raw = Fs.read_file!(spaths.session_file)?
+                    match modal.load_session(raw, 80, 24) {
+                        Result.Ok(loaded) => {
+                            resumed_opt = Option.Some(loaded)
+                        },
+                        Result.Err(e) => {
+                            return Result.Err("failed to continue session for ${session_dir} (${e})")
+                        },
+                    }
+                },
+            }
+        }
+    }
+    let effective_path = match resumed_opt {
+        Option.Some(loaded) => if path != "" {
+            path
+        } else {
+            loaded.ctx.buf.path
+        },
+        Option.None => path,
+    }
+    let root_dir = match maza_db.find_project_db!(effective_path) {
+        Option.Some(pair) => pair.1,
+        Option.None => match rules.find_dew_toml!(if effective_path != "" {
+            lsp_client.abs_path!(effective_path)
+        } else {
+            session_dir
+        }) {
+            Option.Some(pair) => pair.1,
+            Option.None => session_dir,
+        },
+    }
+    let bus = async_jobs.bus_new!()
+    let lsp_mgr = lsp_client.manager_new!()
+    defer lsp_client.shutdown_all!(lsp_mgr)
+    let ts_opt = if no_ts {
+        Option.None
+    } else {
+        ts_client.start!(root_dir)
+    }
+    defer ts_client.shutdown!(ts_opt)
+    match ts_opt {
+        Option.Some(tc) => ts_client.spawn_index_workspace!(tc, bus, false),
+        Option.None => {},
+    }
+    let grep_seq = cell_new!(0)
+    let empty_ast_stk: [(buffer.Pos, buffer.Pos, str)] = []
+    let ast_sel_stack = cell_new!(empty_ast_stk)
+    let empty_scratches: Map<str, ApplyScratchMeta> = Map.new()
+    let apply_scratches = cell_new!(empty_scratches)
+    // Open SQLite Replay Tape: durable tape.db under -p/-c, ephemeral :memory: otherwise
+    var tstore_opt: Option<tape_store.TapeStore> = Option.None
+    if durable_flag {
+        let _ = Fs.mkdir_all!(spaths.slot_dir)
+        match tape_store.open!(spaths.tape_file, true, 500) {
+            Result.Ok(ts) => {
+                tstore_opt = Option.Some(ts)
+            },
+            Result.Err(_) => {},
+        }
+    } else {
+        match tape_store.open!(":memory:", false, 500) {
+            Result.Ok(ts) => {
+                tstore_opt = Option.Some(ts)
+            },
+            Result.Err(_) => {},
+        }
+    }
+    let session_start_ms = Time.now_ms!()
+    var elapsed_offset_ms = 0
+    let (initial_buf, open_msg) = match resumed_opt {
+        Option.Some(loaded) => (loaded.ctx.buf, loaded.ctx.status),
+        Option.None => _load_file_buffer!(path),
+    }
+    var authors = maza_db.load_line_authors!(effective_path)
+    var ts_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
+    let diag_store = _diag_store_new!()
+    let init_diags = _diag_set_base!(diag_store, effective_path, maza_db.load_diagnostics!(effective_path))
+    if !initial_buf.is_dir && effective_path != "" {
+        _trigger_ts_parse!(ts_opt, effective_path, buffer.to_text(initial_buf), bus)
+        rules.spawn_check_file!(root_dir, effective_path, bus)
+    }
+    if !no_lsp {
+        match resumed_opt {
+            Option.Some(loaded) => {
+                for tab in loaded.ctx.tabs {
+                    if tab.buf.path != "" && !tab.buf.is_dir {
+                        lsp_client.ensure_open!(lsp_mgr, tab.buf.path, buffer.to_text(tab.buf), root_dir, bus)
+                    }
+                }
+            },
+            Option.None => {
+                if path != "" && !initial_buf.is_dir {
+                    lsp_client.ensure_open!(lsp_mgr, path, buffer.to_text(initial_buf), root_dir, bus)
+                }
+            },
+        }
+    }
+    let opts = Term.default_options()
+        |> Term.with_mouse(!no_mouse)
+        |> Term.with_enhanced_keys(true)
+    return Term.with_session!(opts, |term| {
+        var sz = Term.size!()?
+        var ed = match resumed_opt {
+            Option.Some(loaded) => modal.apply_resize(loaded, sz.cols, sz.rows),
+            Option.None => {
+                let fresh = modal.make_editor(initial_buf, sz.cols, sz.rows)
+                _send_or_keep(fresh, modal.EditorEvent.SetStatus(open_msg, false))
+            },
+        }
+        // If user passed an extra file path along with -c, open/switch to it in the continued session
+        if continue_flag && path != "" && !_same_file(path, ed.ctx.buf.path) {
+            let (nb, msg) = _load_file_buffer!(path)
+            ed = _send_or_keep(ed, modal.EditorEvent.OpenOrSwitchBuffer(nb, 0, 0, msg))
+            if !no_lsp {
+                lsp_client.ensure_open!(lsp_mgr, path, buffer.to_text(nb), root_dir, bus)
+            }
+        }
+        if durable_flag {
+            ed = modal.with_durable(ed, true)
+            session_store.save!(spaths, session_dir, ed)
+        }
+        // Load existing persistent tape on -c, or record initial open step on fresh launch
+        if continue_flag {
+            match tstore_opt {
+                Option.Some(ts) => {
+                    let loaded_entries = tape_store.load_all!(ts)
+                    if len(loaded_entries) > 0 {
+                        ed = modal.load_tape_entries(ed, loaded_entries)
+                        elapsed_offset_ms = loaded_entries[len(loaded_entries) - 1].ts_ms + 1000
+                    } else {
+                        let (ed_o, ent) = modal.record_initial_open(ed, 0, "resumed")
+                        ed = ed_o
+                        tape_store.record!(ts, ent)
+                    }
+                },
+                Option.None => {},
+            }
+        } else {
+            let (ed_o, ent) = modal.record_initial_open(ed, 0, "open")
+            ed = ed_o
+            match tstore_opt {
+                Option.Some(ts) => tape_store.record!(ts, ent),
+                Option.None => {},
+            }
+        }
+        ed = modal.set_diagnostics(ed, init_diags)
+        if no_syntax {
+            ed = modal.Editor {
+                state: ed.state,
+                ctx: modal.EditorCtx {
+                    ..ed.ctx,
+                    cfg: config.Config {
+                        ..ed.ctx.cfg,
+                        syntax: false,
+                    },
+                },
+            }
+        }
+        var prev_frame = Term.frame(0, 0)
+        var last_path = ed.ctx.buf.path
+        var last_edit_seq = ed.ctx.edit_seq
+        var last_yank_seq = ed.ctx.yank_seq
+        var last_bc_row = -1
+        var last_bc_path = ""
+        var last_sticky_scroll = -1
+        var last_sticky_path = ""
+        var last_pv_path = ""
+        var last_pv_line = -1
+        ed = modal.set_breadcrumb(ed, _lookup_breadcrumb!(root_dir, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.is_dir))
+        ed = modal.set_git_base(ed, _load_git_base_lines!(root_dir, ed.ctx.buf.path, ed.ctx.buf.is_dir))
+        ed = modal.set_sticky_lines(ed, _lookup_sticky_context!(root_dir, ed.ctx.buf.path, ed.ctx.scroll_row, ed.ctx.buf.lines, ed.ctx.buf.is_dir))
+        last_bc_row = ed.ctx.buf.cursor.row
+        last_bc_path = ed.ctx.buf.path
+        last_sticky_scroll = ed.ctx.scroll_row
+        last_sticky_path = ed.ctx.buf.path
+        while !modal.Editor.is_done(ed) {
+            let next_frame = render.render_editor_with_highlights(ed, sz.cols, sz.rows, authors, ts_hl)
+            prev_frame = Term.present!(term, prev_frame, next_frame)?
+            let poll_ms = match ed.state {
+                modal.EditorState.Tape(_,playing,speed_ms,_) => if playing {
+                    speed_ms
+                } else {
+                    -1
+                },
+                _ => -1,
+            }
+            match Term.poll_event!(term, poll_ms)? {
+                Option.None => {
+                    // Playback timer tick while in animated Tape playback
+                    ed = _send_or_keep(ed, modal.EditorEvent.TapeTick)
+                },
+                Option.Some(ev) => {
+                    match ev {
+                        Term.Event.Key(k) => {
+                            ed = _send_or_keep(ed, modal.EditorEvent.Key(k))
+                        },
+                        Term.Event.Paste(txt) => {
+                            ed = _send_or_keep(ed, modal.EditorEvent.Paste(txt))
+                        },
+                        Term.Event.Mouse(m) => {
+                            ed = _send_or_keep(ed, modal.EditorEvent.Mouse(m))
+                        },
+                        Term.Event.Resize(nsz) => {
+                            sz = nsz
+                            ed = modal.apply_resize(ed, sz.cols, sz.rows)
+                            prev_frame = Term.frame(0, 0)
+                        },
+                        Term.Event.Wake => {},
+                        Term.Event.Eof => {
+                            ed = _send_or_keep(ed, modal.EditorEvent.ForceQuit)
+                        },
+                    }
+                    var edited = false
+                    if ed.ctx.edit_seq != last_edit_seq {
+                        last_edit_seq = ed.ctx.edit_seq
+                        edited = true
+                        if !ed.ctx.buf.is_dir && ed.ctx.buf.path != "" {
+                            let txt = buffer.to_text(ed.ctx.buf)
+                            if !no_lsp {
+                                lsp_client.did_change!(lsp_mgr, ed.ctx.buf.path, txt)
+                            }
+                            _trigger_ts_parse!(ts_opt, ed.ctx.buf.path, txt, bus)
+                        }
+                    }
+                    let (post_ed, post_authors, post_hl) = _handle_shell_action!(ed, authors, ts_hl, root_dir, bus, lsp_mgr, ts_opt, grep_seq, ast_sel_stack, apply_scratches, diag_store)
+                    ed = post_ed
+                    authors = post_authors
+                    ts_hl = post_hl
+                    // Sync yanks to host system clipboard via OSC-52 (works over SSH/exe.dev/tmux)
+                    if ed.ctx.yank_seq != last_yank_seq {
+                        last_yank_seq = ed.ctx.yank_seq
+                        if ed.ctx.cfg.clipboard && ed.ctx.register != "" {
+                            clipboard.copy_osc52!(ed.ctx.register)
+                        }
+                    }
+                    if ed.ctx.buf.path != last_path {
+                        last_path = ed.ctx.buf.path
+                        authors = if ed.ctx.buf.is_dir {
+                            Map.new()
+                        } else {
+                            maza_db.load_line_authors!(last_path)
+                        }
+                        ts_hl = Map.new()
+                        cell_set!(ast_sel_stack, [])
+                        ed = modal.set_diagnostics(ed, if ed.ctx.buf.is_dir {
+                            []
+                        } else {
+                            let tz_ds = maza_db.load_diagnostics!(last_path)
+                            if len(tz_ds) > 0 {
+                                _diag_set_base!(diag_store, last_path, tz_ds)
+                            } else {
+                                _diag_get_merged!(diag_store, last_path)
+                            }
+                        })
+                        ed = modal.set_git_base(ed, _load_git_base_lines!(root_dir, last_path, ed.ctx.buf.is_dir))
+                        ed = modal.apply_resize(ed, sz.cols, sz.rows)
+                        if !ed.ctx.buf.is_dir && last_path != "" {
+                            let txt = buffer.to_text(ed.ctx.buf)
+                            if !no_lsp {
+                                lsp_client.ensure_open!(lsp_mgr, last_path, txt, root_dir, bus)
+                            }
+                            _trigger_ts_parse!(ts_opt, last_path, txt, bus)
+                            rules.spawn_check_file!(root_dir, last_path, bus)
+                        }
+                        if durable_flag {
+                            session_store.save!(spaths, session_dir, ed)
+                        }
+                    } else if durable_flag && edited {
+                        session_store.save!(spaths, session_dir, ed)
+                    }
+                    let (bg_ed, bg_authors, bg_hl) = _drain_bg_events!(ed, authors, ts_hl, root_dir, bus, lsp_mgr, ts_opt, grep_seq, diag_store)
+                    ed = bg_ed
+                    authors = bg_authors
+                    ts_hl = bg_hl
+                    // Refresh enclosing AST breadcrumb whenever cursor line or active file changes
+                    if ed.ctx.buf.cursor.row != last_bc_row || ed.ctx.buf.path != last_bc_path {
+                        last_bc_row = ed.ctx.buf.cursor.row
+                        last_bc_path = ed.ctx.buf.path
+                        let bc = _lookup_breadcrumb!(root_dir, last_bc_path, last_bc_row, ed.ctx.buf.is_dir)
+                        ed = modal.set_breadcrumb(ed, bc)
+                    }
+                    // Refresh sticky context header whenever viewport scroll or active file changes
+                    if ed.ctx.scroll_row != last_sticky_scroll || ed.ctx.buf.path != last_sticky_path {
+                        last_sticky_scroll = ed.ctx.scroll_row
+                        last_sticky_path = ed.ctx.buf.path
+                        let sl = _lookup_sticky_context!(root_dir, last_sticky_path, last_sticky_scroll, ed.ctx.buf.lines, ed.ctx.buf.is_dir)
+                        ed = modal.set_sticky_lines(ed, sl)
+                    }
+                    // Refresh live file/line preview pane whenever hovered picker entry changes
+                    match modal.selected_picker_item(ed) {
+                        Option.Some(pit) => {
+                            if pit.path != last_pv_path || pit.line != last_pv_line {
+                                last_pv_path = pit.path
+                                last_pv_line = pit.line
+                                let pv = _load_picker_preview!(ed, root_dir, pit)
+                                ed = modal.set_picker_preview(ed, pv)
+                            }
+                        },
+                        Option.None => {
+                            if last_pv_path != "" || last_pv_line != -1 {
+                                last_pv_path = ""
+                                last_pv_line = -1
+                                ed = modal.set_picker_preview(ed, Option.None)
+                            }
+                        },
+                    }
+                    // Flush any logical edit/search/open/save step onto the Replay Tape (ephemeral or durable SQLite)
+                    let elapsed_ms = elapsed_offset_ms + (Time.now_ms!() - session_start_ms)
+                    let (flushed_ed, maybe_entry) = modal.flush_tape_event(ed, elapsed_ms)
+                    ed = flushed_ed
+                    match maybe_entry {
+                        Option.Some(ent) => match tstore_opt {
+                            Option.Some(ts) => tape_store.record!(ts, ent),
+                            Option.None => {},
+                        },
+                        Option.None => {},
+                    }
+                },
+            }
+        }
+        if durable_flag {
+            session_store.save!(spaths, session_dir, ed)
+        }
+        return Result.Ok(0)
+    })
+}
+
+fn main!() -> i64 {
+    return match run!() {
+        Result.Ok(code) => code,
+        Result.Err(err) => {
+            Io.eprintln!("dew: ${err}")
+            1
+        },
+    }
+}
