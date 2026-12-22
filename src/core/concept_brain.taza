@@ -38,6 +38,7 @@ pub struct SurpriseItem {
     bucket: str, // "SURPRISING" | "NOTABLE" | "EXPECTED"
     goal_fit_pct: i64,
     cluster_fit_pct: i64,
+    ae_anomaly_pct: i64,
     reason: str,
 }
 
@@ -60,6 +61,15 @@ pub struct ConceptBrain {
     adap_v: F32Buf, // RANK * DIM
     hidden_pre: F32Buf, // RANK
     hidden: F32Buf, // RANK
+    // 512 -> 32 -> 512 Masked Diff Autoencoder (128 KiB, learns normal commit fingerprints!)
+    ae_enc: F32Buf, // RANK * DIM
+    ae_dec: F32Buf, // RANK * DIM
+    ae_in: F32Buf, // DIM
+    ae_target: F32Buf, // DIM
+    ae_pre: F32Buf, // RANK
+    ae_hid: F32Buf, // RANK
+    ae_recon: F32Buf, // DIM
+    ae_steps: f64,
     // Sparse O(E) graphs (scales cleanly to 8,192+ file monorepos!)
     coedit: Map<i64, f64>,
     ast_g: Map<i64, f64>,
@@ -125,14 +135,25 @@ fn _simd_zero_slice(buf: F32Buf, off: i64) {
 
 pub fn brain_new() -> ConceptBrain {
     let adap_v = Buf.f32_new(RANK * DIM)
+    let ae_enc = Buf.f32_new(RANK * DIM)
+    let ae_dec = Buf.f32_new(RANK * DIM)
     for r in RANK {
         for d in DIM {
             let h = Math.bit_xor((r * 7919 + d * 104729), 31337)
-            adap_v[r * DIM + d] = if Math.bit_and(h, 1) == 0 {
+            let w = if Math.bit_and(h, 1) == 0 {
                 0.04
             } else {
                 -0.04
             }
+            adap_v[r * DIM + d] = w
+            let h2 = Math.bit_xor((r * 13331 + d * 65537), 91827)
+            let w2 = if Math.bit_and(h2, 1) == 0 {
+                0.08
+            } else {
+                -0.08
+            }
+            ae_enc[r * DIM + d] = w2
+            ae_dec[r * DIM + d] = w2
         }
     }
     return ConceptBrain {
@@ -153,6 +174,14 @@ pub fn brain_new() -> ConceptBrain {
         adap_v: adap_v,
         hidden_pre: Buf.f32_new(RANK),
         hidden: Buf.f32_new(RANK),
+        ae_enc: ae_enc,
+        ae_dec: ae_dec,
+        ae_in: Buf.f32_new(DIM),
+        ae_target: Buf.f32_new(DIM),
+        ae_pre: Buf.f32_new(RANK),
+        ae_hid: Buf.f32_new(RANK),
+        ae_recon: Buf.f32_new(DIM),
+        ae_steps: 0.0,
         coedit: Map.new(),
         ast_g: Map.new(),
         struct_g: Map.new(),
@@ -576,7 +605,89 @@ fn _train_concept_pair(b: ConceptBrain, pos_id: i64, neg_id: i64, lr: f64) {
     }
 }
 
-// Online post-training from chronological git commits (trains 512->32->512 LeakyReLU NCM + sparse co-edit graph).
+// ---------- 512 -> 32 -> 512 Masked Diff Autoencoder (F32x4 SIMD @no_alloc) ----------
+@no_alloc
+@unchecked
+@fast_math
+fn _ae_accum_file(b: ConceptBrain, dst: F32Buf, fid: i64, weight: f64) {
+    let foff = fid * DIM
+    let vp = Simd.splat(0.55 * weight)
+    let vc = Simd.splat(0.45 * weight)
+    var i = 0
+    while i < DIM {
+        let fv = Simd.fma(Simd.load4(b.path_emb, foff + i), vp, Simd.mul(Simd.load4(b.code_emb, foff + i), vc))
+        Simd.store4(dst, i, Simd.add(Simd.load4(dst, i), fv))
+        i += 4
+    }
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _ae_forward(b: ConceptBrain) {
+    for r in RANK {
+        let p = _simd_dot(b.ae_enc, r * DIM, b.ae_in, 0)
+        b.ae_pre[r] = p
+        b.ae_hid[r] = if p > 0.0 {
+            p
+        } else {
+            p * 0.1
+        }
+    }
+    _simd_zero_slice(b.ae_recon, 0)
+    for r in RANK {
+        let vh = Simd.splat(b.ae_hid[r])
+        let roff = r * DIM
+        var i = 0
+        while i < DIM {
+            Simd.store4(b.ae_recon, i, Simd.fma(Simd.load4(b.ae_dec, roff + i), vh, Simd.load4(b.ae_recon, i)))
+            i += 4
+        }
+    }
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _ae_train_step(b: ConceptBrain, lr: f64) {
+    _ae_forward(b)
+    // err = ae_target - ae_recon (stored in grad_out)
+    var i = 0
+    while i < DIM {
+        Simd.store4(b.grad_out, i, Simd.sub(Simd.load4(b.ae_target, i), Simd.load4(b.ae_recon, i)))
+        i += 4
+    }
+    let v_dec = Simd.splat(0.9992)
+    for r in RANK {
+        let roff = r * DIM
+        let dt_e = _simd_dot(b.ae_dec, roff, b.grad_out, 0)
+        let slope = if b.ae_pre[r] > 0.0 {
+            1.0
+        } else {
+            0.1
+        }
+        let vh = Simd.splat(lr * b.ae_hid[r])
+        let ve = Simd.splat(lr * dt_e * slope)
+        var d = 0
+        while d < DIM {
+            Simd.store4(b.ae_dec, roff + d, Simd.mul(Simd.fma(Simd.load4(b.grad_out, d), vh, Simd.load4(b.ae_dec, roff + d)), v_dec))
+            Simd.store4(b.ae_enc, roff + d, Simd.mul(Simd.fma(Simd.load4(b.ae_in, d), ve, Simd.load4(b.ae_enc, roff + d)), v_dec))
+            d += 4
+        }
+    }
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _ae_file_cos(b: ConceptBrain, fid: i64) -> f64 {
+    let foff = fid * DIM
+    let sp = _simd_dot(b.ae_recon, 0, b.path_emb, foff)
+    let sc = _simd_dot(b.ae_recon, 0, b.code_emb, foff)
+    return sp * 0.55 + sc * 0.45
+}
+
+// Online post-training from chronological git commits (trains 512->32->512 LeakyReLU NCM + Masked Diff Autoencoder + sparse co-edit graph).
 pub fn observe_commit(b: ConceptBrain, msg: str, rel_files: [str]) -> ConceptBrain {
     var c_ids: [i64] = []
     for f in rel_files {
@@ -643,6 +754,48 @@ pub fn observe_commit(b: ConceptBrain, msg: str, rel_files: [str]) -> ConceptBra
             }
         }
     }
+    // Train Masked Diff Autoencoder on this commit's file-cluster fingerprint!
+    var ae_inc = 0.0
+    let cap_ae = Math.min_i64(len(c_ids), 8)
+    _simd_zero_slice(b.ae_target, 0)
+    for ai in cap_ae {
+        _ae_accum_file(b, b.ae_target, c_ids[ai], 1.0)
+    }
+    var j_g = 0
+    while j_g < DIM {
+        Simd.store4(b.ae_target, j_g, Simd.fma(Simd.load4(b.goal_vec, j_g), Simd.splat(0.45), Simd.load4(b.ae_target, j_g)))
+        j_g += 4
+    }
+    _simd_norm_inplace(b.ae_target, 0)
+    // Step 1: full commit fingerprint reconstruction (2 passes so bottleneck converges cleanly!)
+    j_g = 0
+    while j_g < DIM {
+        Simd.store4(b.ae_in, j_g, Simd.load4(b.ae_target, j_g))
+        j_g += 4
+    }
+    _ae_train_step(b, 0.22)
+    _ae_train_step(b, 0.16)
+    ae_inc += 2.0
+    // Step 2: masked leave-one-out denoising (reconstruct full commit from partial files!)
+    if cap_ae >= 2 {
+        let mask_lim = Math.min_i64(cap_ae, 4)
+        for mi in mask_lim {
+            _simd_zero_slice(b.ae_in, 0)
+            for ai in cap_ae {
+                if ai != mi {
+                    _ae_accum_file(b, b.ae_in, c_ids[ai], 1.0)
+                }
+            }
+            j_g = 0
+            while j_g < DIM {
+                Simd.store4(b.ae_in, j_g, Simd.fma(Simd.load4(b.goal_vec, j_g), Simd.splat(0.45), Simd.load4(b.ae_in, j_g)))
+                j_g += 4
+            }
+            _simd_norm_inplace(b.ae_in, 0)
+            _ae_train_step(b, 0.24)
+            ae_inc += 1.0
+        }
+    }
     var ce = b.coedit
     let cap_c = Math.min_i64(len(c_ids), 10)
     for ai in cap_c {
@@ -661,6 +814,7 @@ pub fn observe_commit(b: ConceptBrain, msg: str, rel_files: [str]) -> ConceptBra
         ..b,
         coedit: ce,
         step: b.step + 1.0,
+        ae_steps: b.ae_steps + ae_inc,
     }
 }
 
@@ -1003,6 +1157,7 @@ pub fn surprise_rank(b: ConceptBrain, goal: str, edited_rels: [str]) -> [Surpris
                 bucket: bkt,
                 goal_fit_pct: Math.f64_to_i64(gfit * 100.0),
                 cluster_fit_pct: 50,
+                ae_anomaly_pct: surp,
                 reason: if surp >= 65 {
                     "brand-new file with weak goal match"
                 } else {
@@ -1020,7 +1175,7 @@ pub fn surprise_rank(b: ConceptBrain, goal: str, edited_rels: [str]) -> [Surpris
             let gr = Math.max_f64(_simd_dot(b.pred_vec, 0, b.file_res, foff), 0.0)
             gfit = Math.clamp(gp * 1.9 + gc * 1.3 + gr * 1.2, 0.0, 1.0)
         }
-        // 2. Cluster cohesion (0..1): how strongly does this file connect to OTHER files in the diff via AST, co-edit, or concept similarity?
+        // 2. Cluster cohesion (0..1): AST + co-edit + structural similarity to peer files in diff
         var cfit = 0.60
         var peer_count = 0
         var max_ast = 0.0
@@ -1054,11 +1209,50 @@ pub fn surprise_rank(b: ConceptBrain, goal: str, edited_rels: [str]) -> [Surpris
         if peer_count > 0 {
             cfit = Math.clamp(max_ast * 0.65 + max_co * 0.85 + max_sem * 0.55, 0.0, 1.0)
         }
-        // 3. Surprise = lack of goal fit AND lack of cluster cohesion (tightly coupled companions are EXPECTED even if unnamed in goal!)
-        let expected = if has_goal {
-            Math.max_f64(gfit * 0.62 + cfit * 0.38, cfit * 0.82)
+        // 3. Learned 512->32->512 Masked Diff Autoencoder anomaly (leave-one-out reconstruction!)
+        var ae_fit = cfit
+        let has_ae = b.ae_steps >= 4.0 && (peer_count > 0 || has_goal)
+        if has_ae {
+            _simd_zero_slice(b.ae_in, 0)
+            for j in len(edited_ids) {
+                let oid = edited_ids[j]
+                if j != idx && oid >= 0 && oid != fid {
+                    _ae_accum_file(b, b.ae_in, oid, 1.0)
+                }
+            }
+            if has_goal {
+                var gi = 0
+                while gi < DIM {
+                    Simd.store4(b.ae_in, gi, Simd.fma(Simd.load4(b.goal_vec, gi), Simd.splat(0.45), Simd.load4(b.ae_in, gi)))
+                    gi += 4
+                }
+            }
+            _simd_norm_inplace(b.ae_in, 0)
+            _ae_forward(b)
+            _simd_norm_inplace(b.ae_recon, 0)
+            let ae_cos = Math.max_f64(_ae_file_cos(b, fid), 0.0)
+            // Calibrate relative to repo background similarity (compare against max reconstruction match!)
+            var max_ae = 0.20
+            let sample_lim = Math.min_i64(b.n_files, 128)
+            for si in sample_lim {
+                let sc = _ae_file_cos(b, si)
+                if sc > max_ae {
+                    max_ae = sc
+                }
+            }
+            ae_fit = Math.clamp(ae_cos / max_ae, 0.0, 1.0)
+        }
+        let ae_anom_pct = Math.f64_to_i64(Math.clamp((1.0 - ae_fit) * 100.0, 1.0, 99.0))
+        let eff_cfit = if has_ae {
+            cfit * 0.65 + ae_fit * 0.35
         } else {
             cfit
+        }
+        // 4. Surprise = lack of goal fit AND lack of cluster/autoencoder cohesion
+        let expected = if has_goal {
+            Math.max_f64(gfit * 0.55 + eff_cfit * 0.45, eff_cfit * 0.82)
+        } else {
+            eff_cfit
         }
         let surp_f = Math.clamp((1.0 - expected) * 100.0, 1.0, 99.0)
         let surp = Math.f64_to_i64(surp_f)
@@ -1072,15 +1266,17 @@ pub fn surprise_rank(b: ConceptBrain, goal: str, edited_rels: [str]) -> [Surpris
             "EXPECTED"
         }
         let rsn = if surp >= 65 {
-            if has_goal && gpct < 25 && cpct < 25 {
+            if has_ae && ae_anom_pct >= 75 && cpct < 25 {
+                "high autoencoder anomaly (${ae_anom_pct}%) & isolated from diff (goal ${gpct}%)"
+            } else if has_goal && gpct < 25 && cpct < 25 {
                 "off-goal (${gpct}%) & isolated from rest of diff (0 AST/co-edit links)"
             } else if has_goal && gpct < 25 {
                 "weak match to goal (${gpct}%) — check for scope creep"
             } else {
-                "disconnected from other changed files (cluster fit ${cpct}%)"
+                "disconnected from other changed files (cluster ${cpct}%, ae anomaly ${ae_anom_pct}%)"
             }
         } else if surp >= 42 {
-            "partial fit (goal ${gpct}%, cluster ${cpct}%)"
+            "partial fit (goal ${gpct}%, cluster ${cpct}%, ae anomaly ${ae_anom_pct}%)"
         } else {
             if max_ast > 0.25 && max_co > 0.20 {
                 "matches goal & AST/co-edit cluster"
@@ -1096,6 +1292,7 @@ pub fn surprise_rank(b: ConceptBrain, goal: str, edited_rels: [str]) -> [Surpris
             bucket: bkt,
             goal_fit_pct: gpct,
             cluster_fit_pct: cpct,
+            ae_anomaly_pct: ae_anom_pct,
             reason: rsn,
         })
     }
@@ -1141,6 +1338,24 @@ pub fn find_forgotten(b: ConceptBrain, goal: str, edited_rels: [str], top_k: i64
         _embed_tokens(b.goal_vec, 0, goal, 1.0, 512, true)
         _simd_norm_inplace(b.goal_vec, 0)
     }
+    // Run Masked Diff Autoencoder on the current diff to predict missing companions!
+    let has_ae = b.ae_steps >= 4.0
+    if has_ae {
+        _simd_zero_slice(b.ae_in, 0)
+        for eid in edited_ids {
+            _ae_accum_file(b, b.ae_in, eid, 1.0)
+        }
+        if has_goal {
+            var gi = 0
+            while gi < DIM {
+                Simd.store4(b.ae_in, gi, Simd.fma(Simd.load4(b.goal_vec, gi), Simd.splat(0.45), Simd.load4(b.ae_in, gi)))
+                gi += 4
+            }
+        }
+        _simd_norm_inplace(b.ae_in, 0)
+        _ae_forward(b)
+        _simd_norm_inplace(b.ae_recon, 0)
+    }
     var scores = Buf.f32_new(MAX_FILES)
     var best_src: Map<i64, i64> = Map.new()
     var best_rsn: Map<i64, str> = Map.new()
@@ -1174,6 +1389,15 @@ pub fn find_forgotten(b: ConceptBrain, goal: str, edited_rels: [str], top_k: i64
                     } else {
                         "AST call/type link to ${b.id_to_file[eid]}"
                     }
+                }
+            }
+        }
+        if has_ae {
+            let ae_c = Math.max_f64(_ae_file_cos(b, cid), 0.0)
+            if ae_c > 0.30 {
+                total += ae_c * 0.95
+                if top_edge <= 0.25 {
+                    top_r = "predicted missing by Diff Autoencoder"
                 }
             }
         }
@@ -1546,4 +1770,20 @@ expect {
     let b6 = observe_commit(b5, "fix jwt expiry check in auth", ["src/auth.ts", "src/middleware.ts", "tests/auth.test.ts"])
     let forgot = find_forgotten(b6, "enforce jwt expiry in auth middleware", ["src/auth.ts", "src/middleware.ts"], 3)
     len(forgot) >= 1 && forgot[0].path == "tests/auth.test.ts"
+}
+
+expect {
+    // 4) Masked Diff Autoencoder assigns much higher anomaly to an injected stray file than to learned commit peers
+    var b = brain_new()
+    let (b1, _) = register_file(b, "src/auth.ts", "export function verifyJwtToken(tok) { return parseAuthHeader(tok); }")
+    let (b2, _) = register_file(b1, "src/middleware.ts", "import { verifyJwtToken } from './auth'; export function authMiddleware(req) { return verifyJwtToken(req); }")
+    let (b3, _) = register_file(b2, "tests/auth.test.ts", "import { authMiddleware } from '../src/middleware'; test('jwt auth middleware');")
+    let (b4, _) = register_file(b3, "src/ocean_shader.wgsl", "fn raymarch_waves(uv: vec2f) -> vec4f { return vec4f(0.0); }")
+    refresh_idf(b4)
+    var cur = b4
+    for _c in 4 {
+        cur = observe_commit(cur, "update jwt auth middleware and tests", ["src/auth.ts", "src/middleware.ts", "tests/auth.test.ts"])
+    }
+    let surp = surprise_rank(cur, "update jwt auth middleware", ["src/auth.ts", "src/middleware.ts", "src/ocean_shader.wgsl"])
+    len(surp) == 3 && surp[0].path == "src/ocean_shader.wgsl" && surp[0].ae_anomaly_pct > surp[2].ae_anomaly_pct + 20
 }

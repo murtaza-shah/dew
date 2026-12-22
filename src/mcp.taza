@@ -210,6 +210,9 @@ fn _tool_diff!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str>
     let git_ref = Json.str_or(args, "ref", "HEAD")
     let staged = Json.bool_or(args, "staged", false)
     let sig_only = Json.bool_or(args, "sig_only", false)
+    let smart = Json.bool_or(args, "smart", false)
+    let compact = Json.bool_or(args, "compact", false)
+    let goal = Str.trim(Json.str_or(args, "goal", ""))
     let cmd = ast_diff.DiffCmd {
         git_ref: if Str.trim(git_ref) == "" {
             "HEAD"
@@ -222,6 +225,11 @@ fn _tool_diff!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str>
     }
     let empty_bufs: Map<str, buffer.Buffer> = Map.new()
     let res = diff.run_diff!(root, ts_opt, cmd, empty_bufs)?
+    if smart || compact || goal != "" {
+        let cb = _get_brain!(env, root, false)
+        let (j, _) = concept.format_smart_diff!(cb, root, res.ref_label, goal, compact, res.items)
+        return Result.Ok(Mcp.json_result(j))
+    }
     var items: [str] = []
     var used_bytes = 256
     var truncated = false
@@ -549,7 +557,7 @@ pub fn build_server_with_opts!(cli_root: str, opts: McpFeatureOpts) -> Mcp.Serve
     let mut_ann = Mcp.annotations() |> Mcp.destructive_hint(true)
     let query_schema = Mcp.object_schema([Mcp.prop_str_enum("preset", "AST graph query preset.", ["callers", "callees", "impact", "decls", "imports", "unused", "dupes", "mutations"], true), Mcp.prop_str("symbol", "Symbol name or filter (required for callers, callees, impact; optional substring for decls/imports).", false), Mcp.prop_int("depth", "Max traversal depth for impact (default: 4).", false), Mcp.prop_int("limit", "Max rows returned (default: 100, max: 500).", false), Mcp.prop_bool("reindex", "Force workspace Tree-sitter re-index before querying (default: false).", false), Mcp.prop_str("project_dir", "Project root directory (defaults to --root or workspace cwd).", false)])
     let slice_schema = Mcp.object_schema([Mcp.prop_str("symbol", "Root function/type symbol name to slice.", true), Mcp.prop_int("depth", "Callee dependency depth (default: 2, max: 8).", false), Mcp.prop_bool("include_doc", "Include leading doc comments (default: true).", false), Mcp.prop_bool("reindex", "Force re-index before slicing (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
-    let diff_schema = Mcp.object_schema([Mcp.prop_str("ref", "Git base ref or range e.g. 'HEAD' or 'main..HEAD' (default: 'HEAD').", false), Mcp.prop_bool("staged", "Diff staged index changes instead of working tree (default: false).", false), Mcp.prop_bool("sig_only", "Only report signature changes, additions, and deletions (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let diff_schema = Mcp.object_schema([Mcp.prop_str("ref", "Git base ref or range e.g. 'HEAD' or 'main..HEAD' (default: 'HEAD').", false), Mcp.prop_bool("staged", "Diff staged index changes instead of working tree (default: false).", false), Mcp.prop_bool("sig_only", "Only report signature changes, additions, and deletions (default: false).", false), Mcp.prop_bool("smart", "Sort semantic changes by F32x4 Masked Diff Autoencoder surprise and include possibly forgotten companions (default: false).", false), Mcp.prop_bool("compact", "Implies smart=true and collapses EXPECTED body-only changes to 1-line file summaries (default: false).", false), Mcp.prop_str("goal", "Optional intended goal for smart diff surprise scoring.", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let apply_schema = Mcp.object_schema([Mcp.prop_str_enum("action", "Structural AST edit operation.", ["replace", "delete", "rename", "add", "move"], true), Mcp.prop_str("target", "Target 'path::symbol' or unique 'symbol' (or target file path for add).", true), Mcp.prop_str("code", "Replacement or new declaration source code (for replace/add).", false), Mcp.prop_str("new_name", "New symbol identifier (for rename).", false), Mcp.prop_str("dest_file", "Destination relative file path (for move).", false), Mcp.prop_str("after_symbol", "Optional anchor symbol to insert after (for add/move).", false), Mcp.prop_bool("keep_doc", "Preserve leading doc comment when replacing/deleting (default: false).", false), Mcp.prop_bool("dry_run", "Validate syntax and return plan without writing disk (default: false).", false), Mcp.prop_bool("force", "Override AST symbol locks if needed (default: false).", false), Mcp.prop_bool("reindex", "Force re-index before resolving target (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let check_schema = Mcp.object_schema([Mcp.prop_str("file", "Optional single relative file path to check.", false), Mcp.prop_bool("reindex", "Force re-index before checking (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let hash_schema = Mcp.object_schema([Mcp.prop_str_array("paths", "File paths or glob patterns to semantically hash (ignores comments & formatting).", false), Mcp.prop_str_array("symbols", "Symbol specs ('file::sym' or 'sym') to hash with transitive callees.", false), Mcp.prop_str_array("ignore", "Extra glob patterns to skip.", false), Mcp.prop_int("depth", "Callee depth for symbols mode (default: 6).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])

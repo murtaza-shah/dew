@@ -264,7 +264,10 @@ fn _diag_set_base!(ds: DiagStore, path: str, items: [types.DiagItem]) -> [types.
     return Sync.with_lock!(ds.state, |st| {
         let next_base = Map.set(st.base_by_file, k, items)
         let rds = Map.get_or(st.rule_by_file, k, [])
-        (_DiagState { ..st, base_by_file: next_base }, _diag_merge(items, rds))
+        (_DiagState {
+            ..st,
+            base_by_file: next_base,
+        }, _diag_merge(items, rds))
     })
 }
 
@@ -276,7 +279,10 @@ fn _diag_set_rules!(ds: DiagStore, path: str, items: [types.DiagItem]) -> [types
     return Sync.with_lock!(ds.state, |st| {
         let next_rules = Map.set(st.rule_by_file, k, items)
         let bds = Map.get_or(st.base_by_file, k, [])
-        (_DiagState { ..st, rule_by_file: next_rules }, _diag_merge(bds, items))
+        (_DiagState {
+            ..st,
+            rule_by_file: next_rules,
+        }, _diag_merge(bds, items))
     })
 }
 
@@ -296,8 +302,16 @@ fn _fallback_ast_goto_def!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<
     let empty_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
     return match ast_db.lookup_definition_for_file!(root_dir, ed.ctx.buf.path, sym) {
         Option.Some(loc) => {
-            let target_row = if loc.line > 0 { loc.line - 1 } else { 0 }
-            let note = if suffix != "" { " (${suffix})" } else { "" }
+            let target_row = if loc.line > 0 {
+                loc.line - 1
+            } else {
+                0
+            }
+            let note = if suffix != "" {
+                " (${suffix})"
+            } else {
+                ""
+            }
             if _same_file(loc.path, ed.ctx.buf.path) {
                 (_send_or_keep(ed, modal.EditorEvent.JumpTo(target_row, 0, "AST def ${loc.name} @ line ${loc.line}${note}")), authors, ts_hl)
             } else {
@@ -312,14 +326,22 @@ fn _fallback_ast_goto_def!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<
             }
         },
         Option.None => {
-            let msg = if suffix != "" { "definition not found: '${sym}' (${suffix})" } else { "definition not found: '${sym}'" }
+            let msg = if suffix != "" {
+                "definition not found: '${sym}' (${suffix})"
+            } else {
+                "definition not found: '${sym}'"
+            }
             (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
         },
     }
 }
 
 fn _fallback_ast_find_refs!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, sym: str, suffix: str) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
-    let note = if suffix != "" { " [${suffix}]" } else { "" }
+    let note = if suffix != "" {
+        " [${suffix}]"
+    } else {
+        ""
+    }
     let ast_cc = ast_db.lookup_callers_and_callees_for_file!(root_dir, ed.ctx.buf.path, sym)
     if len(ast_cc) > 0 {
         return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.Callers, "Callers & Callees: ${sym}${note}", ast_cc, false)), authors, ts_hl)
@@ -328,7 +350,11 @@ fn _fallback_ast_find_refs!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map
     if len(ast_refs) > 0 {
         return (_send_or_keep(ed, modal.EditorEvent.OpenPicker(types.PickerMode.References, "AST References: ${sym}${note}", ast_refs, false)), authors, ts_hl)
     }
-    let msg = if suffix != "" { "no callers/references found for '${sym}' (${suffix})" } else { "no callers/references found for '${sym}'" }
+    let msg = if suffix != "" {
+        "no callers/references found for '${sym}' (${suffix})"
+    } else {
+        "no callers/references found for '${sym}'"
+    }
     return (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, false)), authors, ts_hl)
 }
 
@@ -991,7 +1017,11 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
             }
             match dew_script.run_dew_task!(root_dir, tname, targs, opts) {
                 Result.Ok(code) => {
-                    let msg = if code == 0 { "dew run ${tname}: ok" } else { "dew run ${tname}: exit ${code}" }
+                    let msg = if code == 0 {
+                        "dew run ${tname}: ok"
+                    } else {
+                        "dew run ${tname}: exit ${code}"
+                    }
                     (_send_or_keep(ed, modal.EditorEvent.SetStatus(msg, code != 0)), authors, ts_hl)
                 },
                 Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("dew run error: ${e}", true)), authors, ts_hl),
@@ -1662,22 +1692,45 @@ fn _run_dew_apply_cli!(args: [str]) -> Result<i64, str> {
 
 fn _run_dew_diff_cli!(args: [str]) -> Result<i64, str> {
     var toks: [str] = []
+    var smart = false
+    var compact = false
+    var goal = ""
     var i = 2
     while i < len(args) {
         let a = args[i]
         if a == "-h" || a == "--help" {
-            Io.println!("Usage: dew diff [git-ref | a..b] [--staged] [--sig-only] [--json]\n\nComputes a semantic AST diff (SIG, BODY, MOVED, ADD, DEL) ignoring whitespace & comment-only changes.")
+            Io.println!("Usage: dew diff [git-ref | a..b] [--staged] [--sig-only] [--smart] [--compact] [--goal <text>] [--json]\n\nComputes a semantic AST diff (SIG, BODY, MOVED, ADD, DEL) ignoring whitespace & comment-only changes.\nWith --smart (or --compact), ranks changes by F32x4 Masked Diff Autoencoder surprise and lists possibly forgotten companions.")
             return Result.Ok(0)
+        } else if a == "--smart" {
+            smart = true
+            i += 1
+        } else if a == "--compact" {
+            smart = true
+            compact = true
+            i += 1
+        } else if (a == "--goal" || a == "-g") && i + 1 < len(args) {
+            goal = args[i + 1]
+            smart = true
+            i += 2
+        } else {
+            toks = push(toks, a)
+            i += 1
         }
-        toks = push(toks, a)
-        i += 1
     }
     let cmd = ast_diff.parse_diff_tokens(toks)?
     let cwd = oil.strip_trailing_slash(Os.cwd!())
     let ts_opt = ts_client.start!(cwd)
     defer ts_client.shutdown!(ts_opt)
     let res = diff.run_diff!(cwd, ts_opt, cmd, Map.new())?
-    if cmd.json_out {
+    if smart {
+        let cb = concept.build_brain!(cwd)
+        let (j, txt) = concept.format_smart_diff!(cb, cwd, res.ref_label, goal, compact, res.items)
+        if cmd.json_out {
+            Io.println!(j)
+        } else {
+            Io.println!(txt)
+        }
+    } else if cmd.json_out {
         Io.println!(diff.format_diff_json(res))
     } else {
         Io.println!(diff.format_diff_text(res))
@@ -2405,7 +2458,11 @@ fn _run_dew_mutate_cli!(args: [str]) -> Result<i64, str> {
         Io.println!("dew mutate: running ${len(mutants)} mutant(s) with '${test_cmd}' (${eff_jobs} worker(s))...")
     }
     let started_ms = Time.now_ms!()
-    let eff_sandbox = if no_sandbox { false } else { cfg.sandbox }
+    let eff_sandbox = if no_sandbox {
+        false
+    } else {
+        cfg.sandbox
+    }
     let rep = mutate_runner.run_mutation_suite_with!(root_dir, test_cmd, mutants, eff_timeout, eff_jobs, eff_sandbox, cfg.allow_net)?
     let scope_label = if len(targets) > 0 {
         Str.join(targets, ",")
@@ -2479,7 +2536,9 @@ fn _run_dew_hash_cli!(raw_args: [str]) -> Result<i64, str> {
             i += 2
         } else if a == "--depth" && i + 1 < len(raw_args) {
             match Conv.parse_i64(raw_args[i + 1]) {
-                Result.Ok(n) if n > 0 => { depth = n },
+                Result.Ok(n) if n > 0 => {
+                    depth = n
+                },
                 _ => {},
             }
             i += 2
@@ -2608,7 +2667,11 @@ fn _run_dew_trust_cli!(args: [str]) -> Result<i64, str> {
         }
         i += 1
     }
-    let base_dir = if target == "" { Os.cwd!() } else { lsp_client.abs_path!(target) }
+    let base_dir = if target == "" {
+        Os.cwd!()
+    } else {
+        lsp_client.abs_path!(target)
+    }
     let root_dir = match dew_script.find_dew_taza!(base_dir) {
         Option.Some(pair) => pair.1,
         Option.None => return Result.Err("no dew.taza found in ${base_dir}"),
@@ -2665,11 +2728,20 @@ fn _run_dew_run_cli!(args: [str]) -> Result<i64, str> {
             } else if a == "--json" {
                 json_out = true
             } else if a == "--dry-run" || a == "-n" {
-                opts = dew_script.TaskRunOptions { ..opts, dry_run: true }
+                opts = dew_script.TaskRunOptions {
+                    ..opts,
+                    dry_run: true,
+                }
             } else if a == "--yes" || a == "-y" {
-                opts = dew_script.TaskRunOptions { ..opts, yes: true }
+                opts = dew_script.TaskRunOptions {
+                    ..opts,
+                    yes: true,
+                }
             } else if a == "--summary" {
-                opts = dew_script.TaskRunOptions { ..opts, summary_mode: true }
+                opts = dew_script.TaskRunOptions {
+                    ..opts,
+                    summary_mode: true,
+                }
             } else if a == "--" {
                 i += 1
                 while i < len(args) {
@@ -2699,7 +2771,6 @@ fn _run_dew_run_cli!(args: [str]) -> Result<i64, str> {
         }
         i += 1
     }
-
     let cwd = Os.cwd!()
     let root_dir = match dew_script.find_dew_taza!(cwd) {
         Option.Some(pair) => pair.1,
@@ -2707,7 +2778,6 @@ fn _run_dew_run_cli!(args: [str]) -> Result<i64, str> {
     }
     let src = Fs.read_file!("${root_dir}/dew.taza")?
     let spec = dew_script_parse.parse_dew_script(src)?
-
     if json_out {
         Io.println!(dew_script_parse.format_task_json(spec))
         return Result.Ok(0)

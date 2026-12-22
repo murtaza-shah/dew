@@ -1,4 +1,5 @@
 import ast_db
+import core.ast_diff
 import core.concept_brain
 import std.Fs
 import std.Io
@@ -626,8 +627,8 @@ pub fn run_surprise_json!(cb: CachedBrain, root_dir: str, goal_in: str, git_ref:
             } else {
                 "✓ expected  "
             }
-            text_lines = push(text_lines, "  ${icon} [${it.surprise_pct}%] ${it.path} (${st}) — ${it.reason}")
-            item_jsons = push(item_jsons, Json.object([Json.entry("path", Json.encode_str(it.path)), Json.entry("bucket", Json.encode_str(it.bucket)), Json.entry("surprise_pct", Json.encode_i64(it.surprise_pct)), Json.entry("goal_fit_pct", Json.encode_i64(it.goal_fit_pct)), Json.entry("cluster_fit_pct", Json.encode_i64(it.cluster_fit_pct)), Json.entry("diff_stat", Json.encode_str(st)), Json.entry("reason", Json.encode_str(it.reason))]))
+            text_lines = push(text_lines, "  ${icon} [${it.surprise_pct}% · ae=${it.ae_anomaly_pct}%] ${it.path} (${st}) — ${it.reason}")
+            item_jsons = push(item_jsons, Json.object([Json.entry("path", Json.encode_str(it.path)), Json.entry("bucket", Json.encode_str(it.bucket)), Json.entry("surprise_pct", Json.encode_i64(it.surprise_pct)), Json.entry("goal_fit_pct", Json.encode_i64(it.goal_fit_pct)), Json.entry("cluster_fit_pct", Json.encode_i64(it.cluster_fit_pct)), Json.entry("ae_anomaly_pct", Json.encode_i64(it.ae_anomaly_pct)), Json.entry("diff_stat", Json.encode_str(st)), Json.entry("reason", Json.encode_str(it.reason))]))
         }
     }
     var forgot_jsons: [str] = []
@@ -652,6 +653,113 @@ pub fn run_surprise_json!(cb: CachedBrain, root_dir: str, goal_in: str, git_ref:
     }
     let json_str = Json.object([Json.entry("goal", Json.encode_str(goal)), Json.entry("changed_count", Json.encode_i64(len(edited))), Json.entry("surprising_count", Json.encode_i64(surp_cnt)), Json.entry("notable_count", Json.encode_i64(not_cnt)), Json.entry("expected_count", Json.encode_i64(exp_cnt)), Json.entry("query_us", Json.encode_i64(query_us)), Json.entry("files", "[${Str.join(item_jsons, ",")}]"), Json.entry("possibly_forgotten", "[${Str.join(forgot_jsons, ",")}]")])
     return (json_str, Str.join(text_lines, "\n"))
+}
+
+// ---------- Smart Risk-Sorted Semantic Diff (`dew diff --smart [--compact] [--goal "..."]`) ----------
+pub fn format_smart_diff!(cb: CachedBrain, root_dir: str, ref_label: str, goal: str, compact: bool, items: [ast_diff.DiffItem]) -> (str, str) {
+    if len(items) == 0 {
+        let msg = "dew diff --smart (${ref_label}): no semantic AST changes"
+        let j = Json.object([Json.entry("ref", Json.encode_str(ref_label)), Json.entry("change_count", Json.encode_i64(0)), Json.entry("changes", "[]"), Json.entry("possibly_forgotten", "[]")])
+        return (j, msg)
+    }
+    // Collect unique changed file paths in this semantic diff
+    var changed_paths: [str] = []
+    for it in items {
+        let p = if it.new_path != "" {
+            it.new_path
+        } else {
+            it.old_path
+        }
+        var seen = false
+        for cp in changed_paths {
+            if cp == p {
+                seen = true
+            }
+        }
+        if !seen && p != "" {
+            changed_paths = push(changed_paths, p)
+        }
+    }
+    let t0 = Time.monotonic_ns!()
+    let ranked_files = concept_brain.surprise_rank(cb.brain, goal, changed_paths)
+    let forgotten = concept_brain.find_forgotten(cb.brain, goal, changed_paths, 4)
+    let query_us = (Time.monotonic_ns!() - t0) / 1000
+    var text_lines: [str] = ["dew diff --smart (${ref_label}) — ${len(items)} semantic change(s) across ${len(changed_paths)} file(s) [${query_us}us F32x4 Diff Autoencoder]"]
+    if goal != "" {
+        text_lines = push(text_lines, "  Goal: \"${goal}\"")
+    }
+    var item_jsons: [str] = []
+    var collapsed_expected = 0
+    // Emit changes ordered by file surprise descending (weirdest files & SIG changes first!)
+    for rf in ranked_files {
+        var file_items: [ast_diff.DiffItem] = []
+        for it in items {
+            let p = if it.new_path != "" {
+                it.new_path
+            } else {
+                it.old_path
+            }
+            if p == rf.path {
+                file_items = push(file_items, it)
+            }
+        }
+        if len(file_items) == 0 {
+            continue
+        }
+        let icon = if rf.bucket == "SURPRISING" {
+            "⚠ SURPRISING"
+        } else if rf.bucket == "NOTABLE" {
+            "• notable"
+        } else {
+            "✓ expected"
+        }
+        if compact && rf.bucket == "EXPECTED" {
+            var body_only = 0
+            var kept: [ast_diff.DiffItem] = []
+            for it in file_items {
+                if it.kind == ast_diff.DiffKind.BodyChanged {
+                    body_only += 1
+                    collapsed_expected += 1
+                } else {
+                    kept = push(kept, it)
+                }
+            }
+            text_lines = push(text_lines, "\n  ${icon} [${rf.surprise_pct}% · ae=${rf.ae_anomaly_pct}%] ${rf.path} (${len(file_items)} change(s); ${body_only} expected body edit(s) collapsed) — ${rf.reason}")
+            for it in kept {
+                let tag = ast_diff.diff_kind_tag(it.kind)
+                let ln = if it.new_line > 0 {
+                    it.new_line
+                } else {
+                    it.old_line
+                }
+                text_lines = push(text_lines, "    [${tag}] :${ln}  ${it.name} (${it.decl_kind}) — ${it.detail}")
+                item_jsons = push(item_jsons, Json.object([Json.entry("bucket", Json.encode_str(rf.bucket)), Json.entry("surprise_pct", Json.encode_i64(rf.surprise_pct)), Json.entry("ae_anomaly_pct", Json.encode_i64(rf.ae_anomaly_pct)), Json.entry("change", Json.encode_str(tag)), Json.entry("path", Json.encode_str(rf.path)), Json.entry("line", Json.encode_i64(ln)), Json.entry("name", Json.encode_str(it.name)), Json.entry("decl_kind", Json.encode_str(it.decl_kind)), Json.entry("detail", Json.encode_str(it.detail))]))
+            }
+        } else {
+            text_lines = push(text_lines, "\n  ${icon} [${rf.surprise_pct}% · ae=${rf.ae_anomaly_pct}%] ${rf.path} — ${rf.reason}")
+            for it in file_items {
+                let tag = ast_diff.diff_kind_tag(it.kind)
+                let ln = if it.new_line > 0 {
+                    it.new_line
+                } else {
+                    it.old_line
+                }
+                text_lines = push(text_lines, "    [${tag}] :${ln}  ${it.name} (${it.decl_kind}) — ${it.detail}")
+                item_jsons = push(item_jsons, Json.object([Json.entry("bucket", Json.encode_str(rf.bucket)), Json.entry("surprise_pct", Json.encode_i64(rf.surprise_pct)), Json.entry("ae_anomaly_pct", Json.encode_i64(rf.ae_anomaly_pct)), Json.entry("change", Json.encode_str(tag)), Json.entry("path", Json.encode_str(rf.path)), Json.entry("line", Json.encode_i64(ln)), Json.entry("name", Json.encode_str(it.name)), Json.entry("decl_kind", Json.encode_str(it.decl_kind)), Json.entry("detail", Json.encode_str(it.detail))]))
+            }
+        }
+    }
+    var forgot_jsons: [str] = []
+    if len(forgotten) > 0 {
+        text_lines = push(text_lines, "")
+        text_lines = push(text_lines, "POSSIBLY FORGOTTEN (predicted by AST + co-edit + Diff Autoencoder):")
+        for f in forgotten {
+            text_lines = push(text_lines, "  ? ${f.path}  [${f.strength_pct}% · ${f.reason}]")
+            forgot_jsons = push(forgot_jsons, Json.object([Json.entry("path", Json.encode_str(f.path)), Json.entry("coupled_with", Json.encode_str(f.coupled_with)), Json.entry("strength_pct", Json.encode_i64(f.strength_pct)), Json.entry("reason", Json.encode_str(f.reason))]))
+        }
+    }
+    let j = Json.object([Json.entry("ref", Json.encode_str(ref_label)), Json.entry("goal", Json.encode_str(goal)), Json.entry("compact", Json.encode_bool(compact)), Json.entry("collapsed_expected_body", Json.encode_i64(collapsed_expected)), Json.entry("change_count", Json.encode_i64(len(items))), Json.entry("query_us", Json.encode_i64(query_us)), Json.entry("changes", "[${Str.join(item_jsons, ",")}]"), Json.entry("possibly_forgotten", "[${Str.join(forgot_jsons, ",")}]")])
+    return (j, Str.join(text_lines, "\n"))
 }
 
 // ---------- CLI Subcommands: `dew brief` & `dew surprise` ----------
