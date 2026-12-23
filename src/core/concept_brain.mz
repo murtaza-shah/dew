@@ -42,6 +42,13 @@ pub struct SurpriseItem {
     reason: str,
 }
 
+pub struct NextEditTarget {
+    path: str,
+    score: f64,
+    confidence_pct: i64,
+    reason: str,
+}
+
 pub struct ConceptBrain {
     n_files: i64,
     step: f64,
@@ -1862,6 +1869,357 @@ pub fn find_best_anchor(content: str, goal: str, hint: str) -> (i64, str) {
     return (1, "")
 }
 
+// ---------- #6: Live Next-Edit Jump (`observe_edit_transition`, `predict_next_edit`) & Compact Weight Persistence ----------
+// Online <1ms intra-session learning fed by editor tape transitions (prev_rel -> next_rel).
+// Captures real edit-jump trails that git commits miss and updates both the NCM adapter & Masked Diff Autoencoder.
+pub fn observe_edit_transition(b: ConceptBrain, prev_rel: str, next_rel: str, symbol_hint: str) -> ConceptBrain {
+    if prev_rel == "" || next_rel == "" || prev_rel == next_rel {
+        return b
+    }
+    let pid = match Map.get(b.file_to_id, prev_rel) {
+        Option.Some(id) => id,
+        Option.None => return b,
+    }
+    let nid = match Map.get(b.file_to_id, next_rel) {
+        Option.Some(id) => id,
+        Option.None => return b,
+    }
+    // 1. Build query from previous file's concept + optional active symbol hint
+    _simd_zero_slice(b.query_vec, 0)
+    _ae_accum_file(b, b.query_vec, pid, 1.0)
+    if Str.trim(symbol_hint) != "" {
+        _simd_zero_slice(b.goal_vec, 0)
+        _embed_tokens(b.goal_vec, 0, symbol_hint, 1.0, 256, true)
+        _simd_norm_inplace(b.goal_vec, 0)
+        var gi = 0
+        while gi < DIM {
+            Simd.store4(b.query_vec, gi, Simd.fma(Simd.load4(b.goal_vec, gi), Simd.splat(0.55), Simd.load4(b.query_vec, gi)))
+            gi += 4
+        }
+    }
+    _simd_norm_inplace(b.query_vec, 0)
+    // 2. Contrastive NCM step pushing (prev + symbol_hint) -> next_id over hardest non-pair negative
+    if b.n_files >= 3 {
+        _next_concept_forward(b)
+        var hard_neg = -1
+        var hard_s = -999999.0
+        if b.n_files <= 512 {
+            for cid in b.n_files {
+                if cid != pid && cid != nid {
+                    let coff = cid * DIM
+                    let sc = _simd_dot(b.pred_vec, 0, b.path_emb, coff) * 0.55 + _simd_dot(b.pred_vec, 0, b.code_emb, coff) * 0.45 + _simd_dot(b.pred_vec, 0, b.file_res, coff)
+                    if sc > hard_s {
+                        hard_s = sc
+                        hard_neg = cid
+                    }
+                }
+            }
+        } else {
+            var h = Math.f64_to_i64(b.step) * 1103515245 + pid * 31 + nid * 17 + 12345
+            for _s in 128 {
+                h = Math.bit_xor(h, Math.ushr(h, 13)) * 16777619 + 2654435761
+                let cid = Math.bit_and(Math.ushr(h, 8), 2147483647) % b.n_files
+                if cid != pid && cid != nid {
+                    let coff = cid * DIM
+                    let sc = _simd_dot(b.pred_vec, 0, b.path_emb, coff) * 0.55 + _simd_dot(b.pred_vec, 0, b.code_emb, coff) * 0.45 + _simd_dot(b.pred_vec, 0, b.file_res, coff)
+                    if sc > hard_s {
+                        hard_s = sc
+                        hard_neg = cid
+                    }
+                }
+            }
+        }
+        if hard_neg >= 0 {
+            _train_concept_pair(b, nid, hard_neg, 0.045)
+        }
+    }
+    // 3. Denoising Masked Diff Autoencoder step: from prev_rel alone, reconstruct {prev_rel, next_rel}
+    _simd_zero_slice(b.ae_in, 0)
+    _ae_accum_file(b, b.ae_in, pid, 1.0)
+    _simd_norm_inplace(b.ae_in, 0)
+    _simd_zero_slice(b.ae_target, 0)
+    _ae_accum_file(b, b.ae_target, pid, 0.85)
+    _ae_accum_file(b, b.ae_target, nid, 1.15)
+    _simd_norm_inplace(b.ae_target, 0)
+    _ae_train_step(b, 0.20)
+    // 4. Directed-biased sparse co-edit update (stronger prev -> next, gentler reciprocal next -> prev)
+    let k_fwd = pid * EDGE_STRIDE + nid
+    let k_rev = nid * EDGE_STRIDE + pid
+    var ce = b.coedit
+    ce = Map.set(ce, k_fwd, Map.get_or(ce, k_fwd, 0.0) * 0.99 + 1.25)
+    ce = Map.set(ce, k_rev, Map.get_or(ce, k_rev, 0.0) * 0.99 + 0.55)
+    b.freq[pid] = b.freq[pid] * 0.99 + 0.75
+    b.freq[nid] = b.freq[nid] * 0.99 + 0.75
+    b.last_seen[pid] = b.step
+    b.last_seen[nid] = b.step
+    return ConceptBrain {
+        ..b,
+        coedit: ce,
+        step: b.step + 1.0,
+        ae_steps: b.ae_steps + 1.0,
+    }
+}
+
+// Predict the most likely next companion file to jump to while editing `cur_rel` (and optional `cur_symbol`),
+// blending live co-edit trails, AST links, NCM forward pass, Masked Diff Autoencoder, and symbol BM25!
+pub fn predict_next_edit(b: ConceptBrain, recent_rels: [str], cur_rel: str, cur_symbol: str, top_k: i64) -> [NextEditTarget] {
+    if b.n_files < 2 || cur_rel == "" || top_k <= 0 {
+        return []
+    }
+    let cur_id = match Map.get(b.file_to_id, cur_rel) {
+        Option.Some(id) => id,
+        Option.None => -1,
+    }
+    var anchor_ids: [i64] = []
+    if cur_id >= 0 {
+        anchor_ids = push(anchor_ids, cur_id)
+    }
+    var ri = len(recent_rels) - 1
+    while ri >= 0 && len(anchor_ids) < 4 {
+        let r = recent_rels[ri]
+        if r != "" && r != cur_rel {
+            match Map.get(b.file_to_id, r) {
+                Option.Some(id) => {
+                    if !_contains_i64(anchor_ids, id) {
+                        anchor_ids = push(anchor_ids, id)
+                    }
+                },
+                Option.None => {},
+            }
+        }
+        ri -= 1
+    }
+    if len(anchor_ids) == 0 && Str.trim(cur_symbol) == "" {
+        return []
+    }
+    let has_sym = Str.trim(cur_symbol) != ""
+    if has_sym {
+        _score_bm25(b, cur_symbol)
+    } else {
+        for f in b.n_files {
+            b.bm25_scores[f] = 0.0
+        }
+    }
+    // 1. NCM forward pass conditioned on current file + active symbol
+    _simd_zero_slice(b.query_vec, 0)
+    var w_a = 1.0
+    for aid in anchor_ids {
+        _ae_accum_file(b, b.query_vec, aid, w_a)
+        w_a *= 0.55
+    }
+    if has_sym {
+        _simd_zero_slice(b.goal_vec, 0)
+        _embed_tokens(b.goal_vec, 0, cur_symbol, 1.0, 256, true)
+        _simd_norm_inplace(b.goal_vec, 0)
+        var gi = 0
+        while gi < DIM {
+            Simd.store4(b.query_vec, gi, Simd.fma(Simd.load4(b.goal_vec, gi), Simd.splat(0.65), Simd.load4(b.query_vec, gi)))
+            gi += 4
+        }
+    }
+    _simd_norm_inplace(b.query_vec, 0)
+    _next_concept_forward(b)
+    // 2. Autoencoder cluster completion conditioned on current + recent anchors
+    let use_ae = b.ae_steps >= 2.0 && len(anchor_ids) > 0
+    if use_ae {
+        _simd_zero_slice(b.ae_in, 0)
+        var w_e = 1.0
+        for aid in anchor_ids {
+            _ae_accum_file(b, b.ae_in, aid, w_e)
+            w_e *= 0.65
+        }
+        _simd_norm_inplace(b.ae_in, 0)
+        _ae_forward(b)
+        _simd_norm_inplace(b.ae_recon, 0)
+    }
+    var best_reason: Map<i64, str> = Map.new()
+    for cid in b.n_files {
+        if cid == cur_id {
+            b.scores[cid] = -999.0
+            continue
+        }
+        let p_low = Str.lower(b.id_to_file[cid])
+        if Str.ends_with(p_low, ".md") || Str.ends_with(p_low, ".css") || Str.starts_with(p_low, ".github/") {
+            b.scores[cid] = -999.0
+            continue
+        }
+        var s_co = 0.0
+        var s_ast = 0.0
+        var s_struct = 0.0
+        var w = 1.0
+        for aid in anchor_ids {
+            let key = aid * EDGE_STRIDE + cid
+            let co = Map.get_or(b.coedit, key, 0.0)
+            if co > 0.0 {
+                let p_co = co / (b.freq[aid] + 1.2)
+                s_co += w * p_co
+            }
+            let ast = Map.get_or(b.ast_g, key, 0.0)
+            if ast > 0.0 {
+                s_ast += w * ast
+            }
+            let st = Map.get_or(b.struct_g, key, 0.0)
+            if st > 0.0 {
+                s_struct += w * st
+            }
+            w *= 0.50
+        }
+        let coff = cid * DIM
+        let s_ncm = Math.max_f64(_simd_dot(b.pred_vec, 0, b.path_emb, coff) * 0.45 + _simd_dot(b.pred_vec, 0, b.code_emb, coff) * 0.45 + _simd_dot(b.pred_vec, 0, b.file_res, coff), 0.0)
+        let s_ae = if use_ae {
+            Math.max_f64(_ae_file_cos(b, cid), 0.0)
+        } else {
+            0.0
+        }
+        let s_bm = b.bm25_scores[cid]
+        let raw = s_co * 1.45 + s_ast * 0.90 + s_ncm * 0.55 + s_ae * 0.45 + s_bm * 0.65 + s_struct * 0.25
+        let total = raw * _path_role_factor(p_low)
+        b.scores[cid] = total
+        let rsn = if s_co >= 0.30 && s_ast >= 0.30 {
+            "AST + co-edited"
+        } else if s_co >= 0.35 {
+            "edit trail"
+        } else if s_ast >= 0.35 {
+            "AST linked"
+        } else if s_bm >= 0.35 {
+            "symbol ref"
+        } else if s_ae >= 0.30 {
+            "diff cluster"
+        } else {
+            "concept match"
+        }
+        best_reason = Map.set(best_reason, cid, rsn)
+    }
+    var picked: [i64] = []
+    let k = Math.min_i64(top_k, b.n_files - 1)
+    for _slot in k {
+        var best_id = -1
+        var best_s = 0.28
+        for cid in b.n_files {
+            if b.scores[cid] > best_s && !_contains_i64(picked, cid) {
+                best_s = b.scores[cid]
+                best_id = cid
+            }
+        }
+        if best_id >= 0 {
+            picked = push(picked, best_id)
+        } else {
+            break
+        }
+    }
+    var out: [NextEditTarget] = []
+    for cid in picked {
+        let sc = b.scores[cid]
+        let conf = Math.f64_to_i64(Math.clamp(38.0 + sc * 34.0, 25.0, 99.0))
+        out = push(out, NextEditTarget {
+            path: b.id_to_file[cid],
+            score: sc,
+            confidence_pct: conf,
+            reason: Map.get_or(best_reason, cid, "concept match"),
+        })
+    }
+    return out
+}
+
+// ---------- Compact int16 Fixed-Point Binary Weight Serialization (Pure, ~128 KiB!) ----------
+const WEIGHT_HEADER_BYTES: i64 = 16
+const WEIGHT_MAT_FLOATS: i64 = 16384 // RANK (32) * DIM (512)
+const WEIGHT_TOTAL_BYTES: i64 = 131088 // 16 + 4 * 16384 * 2
+
+@unchecked
+@fast_math
+fn _pack_f32buf_i16(dst: U8Buf, byte_off: i64, src: F32Buf, count: i64) {
+    for i in count {
+        let v = Math.clamp(src[i], -3.999, 3.999)
+        var q = Math.f64_to_i64(Math.floor(v * 8192.0 + 0.5))
+        if q < -32767 {
+            q = -32767
+        }
+        if q > 32767 {
+            q = 32767
+        }
+        let u = Math.bit_and(q, 65535)
+        let bo = byte_off + i * 2
+        dst[bo] = Math.bit_and(u, 255)
+        dst[bo + 1] = Math.bit_and(Math.ushr(u, 8), 255)
+    }
+}
+
+@unchecked
+@fast_math
+fn _unpack_f32buf_i16(dst: F32Buf, src: U8Buf, byte_off: i64, count: i64) {
+    for i in count {
+        let bo = byte_off + i * 2
+        let lo = src[bo]
+        let hi = src[bo + 1]
+        var u = Math.bit_or(lo, Math.shl(hi, 8))
+        if u >= 32768 {
+            u -= 65536
+        }
+        dst[i] = Math.i64_to_f64(u) / 8192.0
+    }
+}
+
+fn _write_u32_le(dst: U8Buf, off: i64, v_in: i64) {
+    let v = if v_in < 0 {
+        0
+    } else {
+        v_in
+    }
+    dst[off] = Math.bit_and(v, 255)
+    dst[off + 1] = Math.bit_and(Math.ushr(v, 8), 255)
+    dst[off + 2] = Math.bit_and(Math.ushr(v, 16), 255)
+    dst[off + 3] = Math.bit_and(Math.ushr(v, 24), 255)
+}
+
+fn _read_u32_le(src: U8Buf, off: i64) -> i64 {
+    return Math.bit_or(Math.bit_or(src[off], Math.shl(src[off + 1], 8)), Math.bit_or(Math.shl(src[off + 2], 16), Math.shl(src[off + 3], 24)))
+}
+
+// Pack NCM adapter (adap_u, adap_v) and Masked Diff Autoencoder (ae_enc, ae_dec) into a 128 KiB U8Buf.
+pub fn pack_weights(b: ConceptBrain) -> U8Buf {
+    let raw = Buf.u8_new(WEIGHT_TOTAL_BYTES)
+    // Magic "DWB1" + version 1 + step + ae_steps
+    raw[0] = 68
+    raw[1] = 87
+    raw[2] = 66
+    raw[3] = 49
+    raw[4] = 1
+    raw[5] = 0
+    raw[6] = 0
+    raw[7] = 0
+    _write_u32_le(raw, 8, Math.f64_to_i64(b.step))
+    _write_u32_le(raw, 12, Math.f64_to_i64(b.ae_steps))
+    let stride = WEIGHT_MAT_FLOATS * 2
+    _pack_f32buf_i16(raw, WEIGHT_HEADER_BYTES, b.adap_u, WEIGHT_MAT_FLOATS)
+    _pack_f32buf_i16(raw, WEIGHT_HEADER_BYTES + stride, b.adap_v, WEIGHT_MAT_FLOATS)
+    _pack_f32buf_i16(raw, WEIGHT_HEADER_BYTES + stride * 2, b.ae_enc, WEIGHT_MAT_FLOATS)
+    _pack_f32buf_i16(raw, WEIGHT_HEADER_BYTES + stride * 3, b.ae_dec, WEIGHT_MAT_FLOATS)
+    return raw
+}
+
+// Restore NCM adapter & Autoencoder weights from a packed 128 KiB U8Buf (returns (updated_brain, ok)).
+pub fn unpack_weights(b: ConceptBrain, raw: U8Buf) -> (ConceptBrain, bool) {
+    if len(raw) != WEIGHT_TOTAL_BYTES {
+        return (b, false)
+    }
+    if raw[0] != 68 || raw[1] != 87 || raw[2] != 66 || raw[3] != 49 || raw[4] != 1 {
+        return (b, false)
+    }
+    let step_i = _read_u32_le(raw, 8)
+    let ae_i = _read_u32_le(raw, 12)
+    let stride = WEIGHT_MAT_FLOATS * 2
+    _unpack_f32buf_i16(b.adap_u, raw, WEIGHT_HEADER_BYTES, WEIGHT_MAT_FLOATS)
+    _unpack_f32buf_i16(b.adap_v, raw, WEIGHT_HEADER_BYTES + stride, WEIGHT_MAT_FLOATS)
+    _unpack_f32buf_i16(b.ae_enc, raw, WEIGHT_HEADER_BYTES + stride * 2, WEIGHT_MAT_FLOATS)
+    _unpack_f32buf_i16(b.ae_dec, raw, WEIGHT_HEADER_BYTES + stride * 3, WEIGHT_MAT_FLOATS)
+    return (ConceptBrain {
+        ..b,
+        step: Math.i64_to_f64(step_i),
+        ae_steps: Math.i64_to_f64(ae_i),
+    }, true)
+}
+
 // ==================== PURE UNIT TESTS ====================
 expect {
     // 1) brief_rank picks exact entry points on turn 1 (and ignores stopwords like "bug" in .github/ISSUE_TEMPLATE)
@@ -1928,4 +2286,35 @@ expect {
     }
     let surp = surprise_rank(cur, "update jwt auth middleware", ["src/auth.ts", "src/middleware.ts", "src/ocean_shader.wgsl"])
     len(surp) == 3 && surp[0].path == "src/ocean_shader.wgsl" && surp[0].ae_anomaly_pct > surp[2].ae_anomaly_pct + 20
+}
+
+expect {
+    // 5) observe_edit_transition teaches a live intra-session jump and predict_next_edit surfaces it at #1
+    var b = brain_new()
+    let (b1, _) = register_file(b, "src/parser.mz", "pub fn parse_cmd(raw: str) -> str { return raw }")
+    let (b2, _) = register_file(b1, "src/render.mz", "pub fn render_help() -> str { return \"help\" }")
+    let (b3, _) = register_file(b2, "src/billing.mz", "pub fn compute_tax(x: f64) -> f64 { return x * 0.08 }")
+    refresh_idf(b3)
+    var cur = b3
+    for _t in 3 {
+        cur = observe_edit_transition(cur, "src/parser.mz", "src/render.mz", "parse_cmd")
+    }
+    let preds = predict_next_edit(cur, ["src/parser.mz"], "src/parser.mz", "parse_cmd", 2)
+    len(preds) >= 1 && preds[0].path == "src/render.mz" && preds[0].confidence_pct >= 55
+}
+
+expect {
+    // 6) pack_weights / unpack_weights round-trips 128 KiB int16 fixed-point weights cleanly
+    var b = brain_new()
+    let (b1, _) = register_file(b, "src/parser.mz", "pub fn parse_cmd(raw: str) -> str { return raw }")
+    let (b2, _) = register_file(b1, "src/render.mz", "pub fn render_help() -> str { return \"help\" }")
+    let (b3, _) = register_file(b2, "src/billing.mz", "pub fn compute_tax(x: f64) -> f64 { return x * 0.08 }")
+    refresh_idf(b3)
+    let trained = observe_commit(observe_edit_transition(b3, "src/parser.mz", "src/render.mz", "parse_cmd"), "wire parser and render", ["src/parser.mz", "src/render.mz"])
+    let packed = pack_weights(trained)
+    let sample_u = trained.adap_u[0]
+    let sample_ae = trained.ae_enc[0]
+    let fresh = brain_new()
+    let (restored, ok) = unpack_weights(fresh, packed)
+    ok && len(packed) == 131088 && Math.abs_f64(restored.adap_u[0] - sample_u) < 0.001 && Math.abs_f64(restored.ae_enc[0] - sample_ae) < 0.001 && restored.ae_steps == trained.ae_steps
 }

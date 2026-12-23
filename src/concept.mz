@@ -1,6 +1,10 @@
 import ast_db
 import core.ast_diff
+import core.buffer
 import core.concept_brain
+import core.types
+import std.Array
+import std.Buf
 import std.Fs
 import std.Io
 import std.Json
@@ -8,12 +12,76 @@ import std.Map
 import std.Math
 import std.Os
 import std.Str
+import std.Test
 import std.Time
 
 pub struct CachedBrain {
     head_key: str,
     brain: concept_brain.ConceptBrain,
     boot_ms: i64,
+}
+
+struct _LiveTransition {
+    prev: str,
+    next: str,
+    sym: str,
+}
+
+fn _brain_weights_path(root_dir: str) -> str {
+    return "${root_dir}/.dew/brain.weights"
+}
+
+fn _brain_trails_path(root_dir: str) -> str {
+    return "${root_dir}/.dew/brain_trails.json"
+}
+
+fn _load_live_trails!(root_dir: str) -> [_LiveTransition] {
+    let p = _brain_trails_path(root_dir)
+    if !Fs.is_file!(p) {
+        return []
+    }
+    let raw = match Fs.read_file!(p) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return [],
+    }
+    return match from_json<[_LiveTransition]>(raw) {
+        Result.Ok(xs) => xs,
+        Result.Err(_) => [],
+    }
+}
+
+fn _save_live_trails!(root_dir: str, xs: [_LiveTransition]) -> void {
+    let dir = "${root_dir}/.dew"
+    if !Fs.is_dir!(dir) {
+        let _ = Fs.mkdir_all!(dir)
+    }
+    let _ = Fs.write_file!(_brain_trails_path(root_dir), to_json(xs))
+}
+
+pub fn save_brain_weights!(root_dir: str, b: concept_brain.ConceptBrain) -> bool {
+    let dir = "${root_dir}/.dew"
+    if !Fs.is_dir!(dir) {
+        match Fs.mkdir_all!(dir) {
+            Result.Ok(_) => {},
+            Result.Err(_) => return false,
+        }
+    }
+    let packed = concept_brain.pack_weights(b)
+    return match Buf.u8_write_file!(_brain_weights_path(root_dir), packed) {
+        Result.Ok(_) => true,
+        Result.Err(_) => false,
+    }
+}
+
+pub fn load_brain_weights!(root_dir: str, b: concept_brain.ConceptBrain) -> (concept_brain.ConceptBrain, bool) {
+    let p = _brain_weights_path(root_dir)
+    if !Fs.is_file!(p) {
+        return (b, false)
+    }
+    return match Buf.u8_read_file!(p) {
+        Result.Ok(raw) => concept_brain.unpack_weights(b, raw),
+        Result.Err(_) => (b, false),
+    }
 }
 
 fn _is_source_file(p: str) -> bool {
@@ -209,6 +277,20 @@ pub fn build_brain!(root_dir: str) -> CachedBrain {
         }
     }
 
+    // 4. Replay persisted live intra-session edit trails from .dew/brain_trails.json (captured via tape.mz!)
+    let live_trails = _load_live_trails!(root_dir)
+    for tr in live_trails {
+        b = concept_brain.observe_edit_transition(b, tr.prev, tr.next, tr.sym)
+    }
+
+    // 5. Overlay persisted 128 KiB int16 weights if present and ahead of freshly replayed step count
+    let (loaded_b, ok_w) = load_brain_weights!(root_dir, b)
+    if ok_w && loaded_b.step >= b.step {
+        b = loaded_b
+    } else if Fs.is_dir!("${root_dir}/.dew") {
+        let _ = save_brain_weights!(root_dir, b)
+    }
+
     let head = task_join!(t_head)
     let extra = task_join!(t_others)
     let hk = if extra != "" {
@@ -222,6 +304,79 @@ pub fn build_brain!(root_dir: str) -> CachedBrain {
         brain: b,
         boot_ms: boot_ms,
     }
+}
+
+// Online <1ms update fed by live editor tape transitions (prev_rel -> next_rel), persisted to .dew/brain.weights & brain_trails.json.
+pub fn record_live_edit_transition!(cb: CachedBrain, root_dir: str, prev_rel: str, next_rel: str, symbol_hint: str) -> CachedBrain {
+    if prev_rel == "" || next_rel == "" || prev_rel == next_rel {
+        return cb
+    }
+    let nb = concept_brain.observe_edit_transition(cb.brain, prev_rel, next_rel, symbol_hint)
+    var trails = _load_live_trails!(root_dir)
+    trails = push(trails, _LiveTransition {
+        prev: prev_rel,
+        next: next_rel,
+        sym: symbol_hint,
+    })
+    if len(trails) > 200 {
+        trails = Array.drop(trails, len(trails) - 200)
+    }
+    _save_live_trails!(root_dir, trails)
+    let _ = save_brain_weights!(root_dir, nb)
+    return CachedBrain {
+        ..cb,
+        brain: nb,
+    }
+}
+
+fn _file_stem_hint(rel: str) -> str {
+    let parts = Str.split(rel, "/")
+    let base = Array.last_or(parts, rel)
+    let dot = Str.find(base, ".")
+    return if dot > 0 {
+        Str.substr(base, 0, dot)
+    } else {
+        base
+    }
+}
+
+// Predict the top live Next-Edit Jump target (file + exact line/symbol) for the active editor buffer.
+pub fn predict_next_edit_hint!(cb: CachedBrain, root_dir: str, recent_rels: [str], cur_rel: str, cur_symbol: str, open_buffers: Map<str, buffer.Buffer>) -> Option<types.NextEditHint> {
+    if cur_rel == "" {
+        return Option.None
+    }
+    let preds = concept_brain.predict_next_edit(cb.brain, recent_rels, cur_rel, cur_symbol, 1)
+    if len(preds) == 0 {
+        return Option.None
+    }
+    let top = preds[0]
+    let full = ast_db.full_path(top.path, root_dir)
+    let content = match Map.get(open_buffers, full) {
+        Option.Some(ob) => buffer.to_text(ob),
+        Option.None => match Fs.read_file!(full) {
+            Result.Ok(s) => s,
+            Result.Err(_) => "",
+        },
+    }
+    let stem = _file_stem_hint(cur_rel)
+    let goal_hint = if cur_symbol != "" {
+        "${cur_symbol} ${stem}"
+    } else {
+        stem
+    }
+    let (ln, sym) = if content != "" {
+        concept_brain.find_best_anchor(content, goal_hint, cur_symbol)
+    } else {
+        (1, "")
+    }
+    return Option.Some(types.NextEditHint {
+        path: full,
+        rel_path: top.path,
+        line: ln,
+        symbol: sym,
+        confidence_pct: top.confidence_pct,
+        reason: top.reason,
+    })
 }
 
 // Query ~/.local/share/sh2/sh2.db in-process for recent passing build/test/check commands run in this repo!
@@ -822,4 +977,36 @@ pub fn run_surprise_cli!(args: [str]) -> Result<i64, str> {
         Io.println!(txt)
     }
     return Result.Ok(0)
+}
+
+fn test_live_transition_persistence_and_next_edit!() {
+    let tmp = match Fs.temp_dir!("dew-brain-live-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer Fs.remove_all!(tmp)
+    let _ = Fs.mkdir_all!("${tmp}/src")
+    let _ = Fs.write_file!("${tmp}/src/modal.mz", "pub fn parse_review_cmd() -> i64 {\n    return 1\n}\n")
+    let _ = Fs.write_file!("${tmp}/src/render.mz", "pub fn render_review_panel() -> str {\n    return \"review\"\n}\n")
+    let _ = Fs.write_file!("${tmp}/src/other.mz", "pub fn unrelated_math(x: f64) -> f64 {\n    return x * 2.0\n}\n")
+    let cb0 = build_brain!(tmp)
+    var cb = cb0
+    for _i in 3 {
+        cb = record_live_edit_transition!(cb, tmp, "src/modal.mz", "src/render.mz", "review")
+    }
+    Test.assert_true!(Fs.is_file!("${tmp}/.dew/brain.weights"), "persisted .dew/brain.weights")
+    Test.assert_true!(Fs.is_file!("${tmp}/.dew/brain_trails.json"), "persisted .dew/brain_trails.json")
+    // Rebuilding from scratch must reload persisted trails & weights and predict src/render.mz at #1!
+    let cb_reloaded = build_brain!(tmp)
+    match predict_next_edit_hint!(cb_reloaded, tmp, ["src/modal.mz"], "src/modal.mz", "review", Map.new()) {
+        Option.Some(h) => {
+            Test.assert_eq_str!(h.rel_path, "src/render.mz", "reloaded brain predicts src/render.mz")
+            Test.assert_eq_str!(h.symbol, "render_review_panel", "pinpoints exact target symbol")
+            Test.assert_true!(h.confidence_pct >= 55, "high confidence next-edit prediction")
+        },
+        Option.None => Test.fail!("expected NextEditHint after persisted live transitions"),
+    }
 }

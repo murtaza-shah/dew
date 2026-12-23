@@ -1,7 +1,9 @@
 import ast_db
+import concept
 import core.ast_diff
 import core.ast_graph
 import core.buffer
+import core.concept_brain
 import core.types
 import std.Fs
 import std.Json
@@ -248,6 +250,12 @@ pub fn diff_to_picker(root_dir: str, items: [ast_diff.DiffItem]) -> [types.Picke
 // Compute impact-ranked semantic review entries (highest blast-radius [SIG] changes at the top!).
 // Combines call-graph edges from both .dew/index.db (Tree-sitter) and .maza/maza.db (Maza compiler AST).
 pub fn run_review!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_diff.DiffCmd, open_buffers: Map<str, buffer.Buffer>) -> Result<([ast_diff.ReviewEntry], i64, i64, str), str> {
+    return run_review_with_surprise!(root_dir, ts_opt, cmd, open_buffers, Option.None, "")
+}
+
+// Compute Concept-Surprise + call-graph impact ranked semantic review entries (SURPRISING first,
+// then untouched FORGOTTEN companions, then NOTABLE, then EXPECTED).
+pub fn run_review_with_surprise!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_diff.DiffCmd, open_buffers: Map<str, buffer.Buffer>, cb_opt: Option<concept.CachedBrain>, goal: str) -> Result<([ast_diff.ReviewEntry], i64, i64, str), str> {
     let res = run_diff!(root_dir, ts_opt, cmd, open_buffers)?
     let edges = ast_db.load_all_call_edges!(root_dir) + maza_db.load_all_call_edges!(root_dir)
     var imp_counts: Map<str, i64> = Map.new()
@@ -262,15 +270,63 @@ pub fn run_review!(root_dir: str, ts_opt: Option<ts_client.TsClient>, cmd: ast_d
             }
         }
     }
-    let ranked = ast_diff.rank_review_items(res.items, imp_counts)
+    let ranked = match cb_opt {
+        Option.Some(cb) => {
+            if len(res.items) == 0 {
+                ast_diff.rank_review_items(res.items, imp_counts)
+            } else {
+                var changed_paths: [str] = []
+                var seen_p: Set<str> = Set.new()
+                for it in res.items {
+                    let rel = if it.new_path != "" {
+                        it.new_path
+                    } else {
+                        it.old_path
+                    }
+                    if rel != "" && !Set.has(seen_p, rel) {
+                        seen_p = Set.add(seen_p, rel)
+                        changed_paths = push(changed_paths, rel)
+                    }
+                }
+                let surp_items = concept_brain.surprise_rank(cb.brain, goal, changed_paths)
+                var file_surp: Map<str, (i64, str, i64, str)> = Map.new()
+                for si in surp_items {
+                    file_surp = Map.set(file_surp, si.path, (si.surprise_pct, si.bucket, si.ae_anomaly_pct, si.reason))
+                }
+                let raw_forgot = concept_brain.find_forgotten(cb.brain, goal, changed_paths, 3)
+                var forgot_tuples: [(str, i64, str, str, i64, str)] = []
+                for fg in raw_forgot {
+                    let full = ast_db.full_path(fg.path, root_dir)
+                    let content = match Map.get(open_buffers, full) {
+                        Option.Some(ob) => buffer.to_text(ob),
+                        Option.None => match Fs.read_file!(full) {
+                            Result.Ok(s) => s,
+                            Result.Err(_) => "",
+                        },
+                    }
+                    let (ln, sym) = if content != "" {
+                        concept_brain.find_best_anchor(content, goal, "")
+                    } else {
+                        (1, "")
+                    }
+                    forgot_tuples = push(forgot_tuples, (fg.path, ln, sym, fg.coupled_with, fg.strength_pct, fg.reason))
+                }
+                ast_diff.rank_review_items_with_surprise(res.items, imp_counts, file_surp, forgot_tuples)
+            }
+        },
+        Option.None => ast_diff.rank_review_items(res.items, imp_counts),
+    }
     return Result.Ok((ranked, res.files_checked, res.files_skipped, res.ref_label))
 }
 
 pub fn review_to_picker(root_dir: str, entries: [ast_diff.ReviewEntry]) -> [types.PickerItem] {
+    return review_to_picker_with_locks(root_dir, entries, Set.new())
+}
+
+pub fn review_to_picker_with_locks(root_dir: str, entries: [ast_diff.ReviewEntry], locked_keys: Set<str>) -> [types.PickerItem] {
     var out: [types.PickerItem] = []
     for e in entries {
         let it = e.item
-        let tag = ast_diff.diff_kind_tag(it.kind)
         let rel = if it.new_path != "" {
             it.new_path
         } else {
@@ -281,13 +337,38 @@ pub fn review_to_picker(root_dir: str, entries: [ast_diff.ReviewEntry]) -> [type
         } else {
             it.old_line
         }
+        if e.is_forgotten {
+            out = push(out, types.PickerItem {
+                title: "? [FORGOT ${e.surprise_pct}%] ${it.name} — ${it.detail}",
+                subtitle: "${rel}:${ln}",
+                path: ast_db.full_path(rel, root_dir),
+                line: ln,
+                col: 0,
+            })
+            continue
+        }
+        let tag = ast_diff.diff_kind_tag(it.kind)
+        let lock_s = if Set.has(locked_keys, "${rel}::${it.name}") {
+            "🔒 "
+        } else {
+            ""
+        }
+        let surp_prefix = if e.surprise_bucket == "SURPRISING" {
+            "⚠ [${e.surprise_pct}%] "
+        } else if e.surprise_bucket == "NOTABLE" {
+            "• [${e.surprise_pct}%] "
+        } else if e.surprise_bucket == "EXPECTED" {
+            "✓ [${e.surprise_pct}%] "
+        } else {
+            ""
+        }
         let imp_s = if e.impact_count > 0 {
             " (impact: ${e.impact_count})"
         } else {
             ""
         }
         out = push(out, types.PickerItem {
-            title: "[${tag}] ${it.name}${imp_s} — ${it.detail}",
+            title: "${surp_prefix}${lock_s}[${tag}] ${it.name}${imp_s} — ${it.detail}",
             subtitle: "${rel}:${ln}",
             path: ast_db.full_path(rel, root_dir),
             line: ln,
@@ -295,6 +376,293 @@ pub fn review_to_picker(root_dir: str, entries: [ast_diff.ReviewEntry]) -> [type
         })
     }
     return out
+}
+
+fn _parse_decls_for_file!(ts_opt: Option<ts_client.TsClient>, rel: str, txt: str) -> [ast_diff.DeclSnap] {
+    if Str.ends_with(rel, ".mz") {
+        return ast_diff.parse_maza_decl_snaps(rel, txt)
+    }
+    return match ts_opt {
+        Option.Some(tc) => {
+            let nodes = ts_client.parse_ast_in_memory!(tc, rel, txt)
+            ast_diff.nodes_to_decl_snaps(rel, nodes)
+        },
+        Option.None => [],
+    }
+}
+
+fn _find_decl_snap(snaps: [ast_diff.DeclSnap], name: str, decl_kind: str) -> Option<ast_diff.DeclSnap> {
+    var fallback: Option<ast_diff.DeclSnap> = Option.None
+    for s in snaps {
+        if s.name == name {
+            if decl_kind == "" || s.kind == decl_kind {
+                return Option.Some(s)
+            }
+            if match fallback {
+                Option.None => true,
+                Option.Some(_) => false,
+            } {
+                fallback = Option.Some(s)
+            }
+        }
+    }
+    return fallback
+}
+
+fn _read_live_text!(full: str, open_buffers: Map<str, buffer.Buffer>) -> Option<str> {
+    match Map.get(open_buffers, full) {
+        Option.Some(ob) => return Option.Some(buffer.to_text(ob)),
+        Option.None => {},
+    }
+    if Fs.is_file!(full) {
+        return match Fs.read_file!(full) {
+            Result.Ok(s) => Option.Some(s),
+            Result.Err(_) => Option.None,
+        }
+    }
+    return Option.None
+}
+
+fn _git_base_for_revert(ref_label: str) -> str {
+    let trimmed = Str.trim(ref_label)
+    if trimmed == "" || trimmed == "HEAD..staged" {
+        return "HEAD"
+    }
+    let dots = Str.find(trimmed, "..")
+    if dots > 0 {
+        return Str.substr(trimmed, 0, dots)
+    }
+    return trimmed
+}
+
+fn _decl_delete_edit(full: str, cur_txt: str, start_line1: i64, end_line1: i64) -> types.FileTextEdit {
+    let lines = Str.lines(cur_txt)
+    let n = len(lines)
+    let sr0 = if start_line1 > 0 {
+        start_line1 - 1
+    } else {
+        0
+    }
+    if end_line1 < n {
+        return types.FileTextEdit {
+            path: full,
+            start_row: sr0,
+            start_col: 0,
+            end_row: end_line1,
+            end_col: 0,
+            new_text: "",
+        }
+    }
+    let er0 = if end_line1 > 0 && end_line1 <= n {
+        end_line1 - 1
+    } else if n > 0 {
+        n - 1
+    } else {
+        0
+    }
+    let ecol = if er0 < n {
+        len(lines[er0])
+    } else {
+        0
+    }
+    return types.FileTextEdit {
+        path: full,
+        start_row: sr0,
+        start_col: 0,
+        end_row: er0,
+        end_col: ecol,
+        new_text: "",
+    }
+}
+
+fn _decl_replace_edit(full: str, cur_txt: str, start_line1: i64, end_line1: i64, old_src: str) -> types.FileTextEdit {
+    let lines = Str.lines(cur_txt)
+    let n = len(lines)
+    let sr0 = if start_line1 > 0 {
+        start_line1 - 1
+    } else {
+        0
+    }
+    let er0 = if end_line1 > 0 && end_line1 <= n {
+        end_line1 - 1
+    } else if n > 0 {
+        n - 1
+    } else {
+        0
+    }
+    let ecol = if er0 < n {
+        len(lines[er0])
+    } else {
+        0
+    }
+    return types.FileTextEdit {
+        path: full,
+        start_row: sr0,
+        start_col: 0,
+        end_row: er0,
+        end_col: ecol,
+        new_text: old_src,
+    }
+}
+
+fn _decl_insert_edit(full: str, cur_txt: str, at_line1: i64, old_src: str) -> types.FileTextEdit {
+    let lines = Str.lines(cur_txt)
+    let n = len(lines)
+    if n == 0 {
+        return types.FileTextEdit {
+            path: full,
+            start_row: 0,
+            start_col: 0,
+            end_row: 0,
+            end_col: 0,
+            new_text: old_src + "\n",
+        }
+    }
+    let want0 = if at_line1 > 0 {
+        at_line1 - 1
+    } else {
+        0
+    }
+    if want0 < n {
+        return types.FileTextEdit {
+            path: full,
+            start_row: want0,
+            start_col: 0,
+            end_row: want0,
+            end_col: 0,
+            new_text: old_src + "\n\n",
+        }
+    }
+    let last_r = n - 1
+    return types.FileTextEdit {
+        path: full,
+        start_row: last_r,
+        start_col: len(lines[last_r]),
+        end_row: last_r,
+        end_col: len(lines[last_r]),
+        new_text: "\n\n" + old_src,
+    }
+}
+
+// Compute a surgical, undoable single-declaration AST revert against `base_ref`, leaving all other edits in the file untouched!
+pub fn plan_revert_decl!(root_dir: str, ts_opt: Option<ts_client.TsClient>, base_ref: str, entry: ast_diff.ReviewEntry, open_buffers: Map<str, buffer.Buffer>) -> Result<([types.FileTextEdit], str), str> {
+    if entry.is_forgotten {
+        return Result.Err("cannot revert untouched companion '${entry.item.new_path}' (press Enter to inspect)")
+    }
+    let it = entry.item
+    let git_base = _git_base_for_revert(base_ref)
+    return match it.kind {
+        ast_diff.DiffKind.SigAndBodyChanged | ast_diff.DiffKind.SigChanged | ast_diff.DiffKind.BodyChanged => {
+            let rel = if it.new_path != "" {
+                it.new_path
+            } else {
+                it.old_path
+            }
+            let old_rel = if it.old_path != "" {
+                it.old_path
+            } else {
+                rel
+            }
+            let full = ast_db.full_path(rel, root_dir)
+            let old_txt = match _git_show_blob!(root_dir, "${git_base}:${old_rel}") {
+                Option.Some(s) => s,
+                Option.None => return Result.Err("cannot read ${git_base}:${old_rel} from git"),
+            }
+            let cur_txt = match _read_live_text!(full, open_buffers) {
+                Option.Some(s) => s,
+                Option.None => return Result.Err("cannot read live file ${rel}"),
+            }
+            let old_snaps = _parse_decls_for_file!(ts_opt, old_rel, old_txt)
+            let cur_snaps = _parse_decls_for_file!(ts_opt, rel, cur_txt)
+            let old_d = match _find_decl_snap(old_snaps, it.name, it.decl_kind) {
+                Option.Some(d) => d,
+                Option.None => return Result.Err("base declaration '${it.name}' not found in ${git_base}:${old_rel}"),
+            }
+            let cur_d = match _find_decl_snap(cur_snaps, it.name, it.decl_kind) {
+                Option.Some(d) => d,
+                Option.None => return Result.Err("current declaration '${it.name}' not found in ${rel}"),
+            }
+            let old_src = match ast_diff.extract_decl_source_lines(old_txt, old_d.start_line, old_d.end_line) {
+                Option.Some(s) => s,
+                Option.None => return Result.Err("failed to slice '${it.name}' from ${git_base}:${old_rel}"),
+            }
+            let ed = _decl_replace_edit(full, cur_txt, cur_d.start_line, cur_d.end_line, old_src)
+            Result.Ok(([ed], "reverted AST decl ${rel}::${it.name} to ${git_base}"))
+        },
+        ast_diff.DiffKind.Added => {
+            let rel = it.new_path
+            let full = ast_db.full_path(rel, root_dir)
+            let cur_txt = match _read_live_text!(full, open_buffers) {
+                Option.Some(s) => s,
+                Option.None => return Result.Err("cannot read live file ${rel}"),
+            }
+            let cur_snaps = _parse_decls_for_file!(ts_opt, rel, cur_txt)
+            let cur_d = match _find_decl_snap(cur_snaps, it.name, it.decl_kind) {
+                Option.Some(d) => d,
+                Option.None => return Result.Err("added declaration '${it.name}' not found in ${rel}"),
+            }
+            let ed = _decl_delete_edit(full, cur_txt, cur_d.start_line, cur_d.end_line)
+            Result.Ok(([ed], "reverted added AST decl ${rel}::${it.name}"))
+        },
+        ast_diff.DiffKind.Deleted => {
+            let rel = it.old_path
+            let full = ast_db.full_path(rel, root_dir)
+            let old_txt = match _git_show_blob!(root_dir, "${git_base}:${rel}") {
+                Option.Some(s) => s,
+                Option.None => return Result.Err("cannot read ${git_base}:${rel} from git"),
+            }
+            let cur_txt = match _read_live_text!(full, open_buffers) {
+                Option.Some(s) => s,
+                Option.None => "",
+            }
+            let old_snaps = _parse_decls_for_file!(ts_opt, rel, old_txt)
+            let old_d = match _find_decl_snap(old_snaps, it.name, it.decl_kind) {
+                Option.Some(d) => d,
+                Option.None => return Result.Err("deleted declaration '${it.name}' not found in ${git_base}:${rel}"),
+            }
+            let old_src = match ast_diff.extract_decl_source_lines(old_txt, old_d.start_line, old_d.end_line) {
+                Option.Some(s) => s,
+                Option.None => return Result.Err("failed to slice '${it.name}' from ${git_base}:${rel}"),
+            }
+            let ed = _decl_insert_edit(full, cur_txt, it.old_line, old_src)
+            Result.Ok(([ed], "restored deleted AST decl ${rel}::${it.name} from ${git_base}"))
+        },
+        ast_diff.DiffKind.Moved => {
+            let old_rel = it.old_path
+            let new_rel = it.new_path
+            let old_full = ast_db.full_path(old_rel, root_dir)
+            let new_full = ast_db.full_path(new_rel, root_dir)
+            let old_txt = match _git_show_blob!(root_dir, "${git_base}:${old_rel}") {
+                Option.Some(s) => s,
+                Option.None => return Result.Err("cannot read ${git_base}:${old_rel} from git"),
+            }
+            let cur_old_txt = match _read_live_text!(old_full, open_buffers) {
+                Option.Some(s) => s,
+                Option.None => "",
+            }
+            let cur_new_txt = match _read_live_text!(new_full, open_buffers) {
+                Option.Some(s) => s,
+                Option.None => return Result.Err("cannot read live file ${new_rel}"),
+            }
+            let old_snaps = _parse_decls_for_file!(ts_opt, old_rel, old_txt)
+            let new_snaps = _parse_decls_for_file!(ts_opt, new_rel, cur_new_txt)
+            let old_d = match _find_decl_snap(old_snaps, it.name, it.decl_kind) {
+                Option.Some(d) => d,
+                Option.None => return Result.Err("moved declaration '${it.name}' not found in ${git_base}:${old_rel}"),
+            }
+            let new_d = match _find_decl_snap(new_snaps, it.name, it.decl_kind) {
+                Option.Some(d) => d,
+                Option.None => return Result.Err("moved declaration '${it.name}' not found in ${new_rel}"),
+            }
+            let old_src = match ast_diff.extract_decl_source_lines(old_txt, old_d.start_line, old_d.end_line) {
+                Option.Some(s) => s,
+                Option.None => return Result.Err("failed to slice '${it.name}' from ${git_base}:${old_rel}"),
+            }
+            let ed_del = _decl_delete_edit(new_full, cur_new_txt, new_d.start_line, new_d.end_line)
+            let ed_ins = _decl_insert_edit(old_full, cur_old_txt, it.old_line, old_src)
+            Result.Ok(([ed_del, ed_ins], "reverted moved AST decl ${it.name} (${new_rel} → ${old_rel})"))
+        },
+    }
 }
 
 pub fn format_review_text(entries: [ast_diff.ReviewEntry], files_checked: i64, files_skipped: i64, ref_label: str) -> str {
@@ -306,10 +674,9 @@ pub fn format_review_text(entries: [ast_diff.ReviewEntry], files_checked: i64, f
     if len(entries) == 0 {
         return "dew review (${ref_label}): no semantic changes (${files_checked} file(s) inspected${skip_note})"
     }
-    var lines: [str] = ["dew review (${ref_label}): ${len(entries)} changed symbol(s) across ${files_checked} file(s)${skip_note}, ranked by risk:"]
+    var lines: [str] = ["dew review (${ref_label}): ${len(entries)} review item(s) across ${files_checked} file(s)${skip_note}, ranked by surprise & risk:"]
     for e in entries {
         let it = e.item
-        let tag = ast_diff.diff_kind_tag(it.kind)
         let rel = if it.new_path != "" {
             it.new_path
         } else {
@@ -320,12 +687,22 @@ pub fn format_review_text(entries: [ast_diff.ReviewEntry], files_checked: i64, f
         } else {
             it.old_line
         }
+        if e.is_forgotten {
+            lines = push(lines, "  ? [FORGOTTEN ${e.surprise_pct}%] ${rel}:${ln}  ${it.name} — ${it.detail}")
+            continue
+        }
+        let tag = ast_diff.diff_kind_tag(it.kind)
+        let surp_s = if e.surprise_bucket != "" {
+            "[${e.surprise_bucket} ${e.surprise_pct}%] "
+        } else {
+            ""
+        }
         let imp_s = if e.impact_count > 0 {
             "  [impact: ${e.impact_count} callers]"
         } else {
             ""
         }
-        lines = push(lines, "  [${tag}] ${rel}:${ln}  ${it.name}${imp_s} — ${it.detail}")
+        lines = push(lines, "  ${surp_s}[${tag}] ${rel}:${ln}  ${it.name}${imp_s} — ${it.detail}")
     }
     return Str.join(lines, "\n")
 }
@@ -334,7 +711,11 @@ pub fn format_review_json(entries: [ast_diff.ReviewEntry]) -> str {
     var arr: [str] = []
     for e in entries {
         let it = e.item
-        arr = push(arr, Json.object([Json.entry("kind", Json.encode_str(ast_diff.diff_kind_tag(it.kind))), Json.entry("name", Json.encode_str(it.name)), Json.entry("old_path", Json.encode_str(it.old_path)), Json.entry("new_path", Json.encode_str(it.new_path)), Json.entry("old_line", Json.encode_i64(it.old_line)), Json.entry("new_line", Json.encode_i64(it.new_line)), Json.entry("impact", Json.encode_i64(e.impact_count)), Json.entry("risk_score", Json.encode_i64(e.risk_score)), Json.entry("detail", Json.encode_str(it.detail))]))
+        arr = push(arr, Json.object([Json.entry("kind", Json.encode_str(if e.is_forgotten {
+            "FORGOTTEN"
+        } else {
+            ast_diff.diff_kind_tag(it.kind)
+        })), Json.entry("name", Json.encode_str(it.name)), Json.entry("old_path", Json.encode_str(it.old_path)), Json.entry("new_path", Json.encode_str(it.new_path)), Json.entry("old_line", Json.encode_i64(it.old_line)), Json.entry("new_line", Json.encode_i64(it.new_line)), Json.entry("impact", Json.encode_i64(e.impact_count)), Json.entry("risk_score", Json.encode_i64(e.risk_score)), Json.entry("surprise_pct", Json.encode_i64(e.surprise_pct)), Json.entry("surprise_bucket", Json.encode_str(e.surprise_bucket)), Json.entry("ae_anomaly_pct", Json.encode_i64(e.ae_anomaly_pct)), Json.entry("is_forgotten", Json.encode_bool(e.is_forgotten)), Json.entry("detail", Json.encode_str(it.detail))]))
     }
     return "[" + Str.join(arr, ",") + "]"
 }
@@ -553,4 +934,76 @@ fn test_semantic_diff_maza_git_e2e!() -> void {
         },
         Result.Err(e) => Test.fail!("maza run_diff! failed: ${e}"),
     }
+}
+
+fn test_plan_revert_decl_maza!() {
+    let tmp = match Fs.temp_dir!("dew-revert-decl-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer Fs.remove_all!(tmp)
+    let _ = _git_exec!(tmp, ["init", "-q"])
+    let _ = _git_exec!(tmp, ["config", "user.email", "dew@test.local"])
+    let _ = _git_exec!(tmp, ["config", "user.name", "dew"])
+    let base_src = "pub fn keep_me(x: i64) -> i64 {\n    return x + 1\n}\n\npub fn revert_me(x: i64) -> i64 {\n    return x * 2\n}\n"
+    let _ = Fs.write_file!("${tmp}/mod.mz", base_src)
+    let _ = _git_exec!(tmp, ["add", "mod.mz"])
+    let _ = _git_exec!(tmp, ["commit", "-q", "-m", "base"])
+    // Edit BOTH functions + add a third function, then revert ONLY `revert_me`!
+    let edited_src = "pub fn keep_me(x: i64) -> i64 {\n    return x + 99\n}\n\npub fn revert_me(x: i64) -> i64 {\n    return x * 999\n}\n\npub fn added_fn() -> i64 {\n    return 7\n}\n"
+    let _ = Fs.write_file!("${tmp}/mod.mz", edited_src)
+    let cmd = ast_diff.DiffCmd {
+        git_ref: "HEAD",
+        staged: false,
+        sig_only: false,
+        json_out: false,
+    }
+    let rev_res = match run_review!(tmp, Option.None, cmd, Map.new()) {
+        Result.Ok(r) => r,
+        Result.Err(e) => {
+            Test.fail!("run_review!: ${e}")
+            return
+        },
+    }
+    var target_opt: Option<ast_diff.ReviewEntry> = Option.None
+    for ent in rev_res.0 {
+        if ent.item.name == "revert_me" {
+            target_opt = Option.Some(ent)
+        }
+    }
+    let target = match target_opt {
+        Option.Some(t) => t,
+        Option.None => {
+            Test.fail!("expected revert_me in review entries")
+            return
+        },
+    }
+    let plan = match plan_revert_decl!(tmp, Option.None, "HEAD", target, Map.new()) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Test.fail!("plan_revert_decl!: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(len(plan.0), 1, "1 FileTextEdit planned")
+    let ed0 = plan.0[0]
+    let buf0 = buffer.from_text("${tmp}/mod.mz", edited_src)
+    let sp = buffer.Span {
+        start: buffer.Pos {
+            row: ed0.start_row,
+            col: ed0.start_col,
+        },
+        end: buffer.Pos {
+            row: ed0.end_row,
+            col: ed0.end_col,
+        },
+    }
+    let buf1 = buffer.apply_text_edits(buf0, [(sp, ed0.new_text)])
+    let after_txt = buffer.to_text(buf1)
+    Test.assert_contains!(after_txt, "return x * 2", "revert_me restored to HEAD")
+    Test.assert_contains!(after_txt, "return x + 99", "keep_me edit preserved untouched")
+    Test.assert_contains!(after_txt, "added_fn", "added_fn preserved untouched")
 }

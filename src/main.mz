@@ -38,6 +38,7 @@ import std.Fs
 import std.Io
 import std.Map
 import std.Os
+import std.Set
 import std.Str
 import std.Sync
 import std.Term
@@ -646,7 +647,65 @@ fn _span_strictly_larger(inner_a: buffer.Pos, inner_b: buffer.Pos, outer_a: buff
     return c_start <= 0 && c_end >= 0 && (c_start < 0 || c_end > 0)
 }
 
-fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, bus: async_jobs.BgBus, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, grep_seq: Cell<i64>, ast_sel_stack: Cell<[(buffer.Pos, buffer.Pos, str)]>, apply_scratches: Cell<Map<str, ApplyScratchMeta>>, diag_store: DiagStore) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
+fn _locked_key_set!(root_dir: str) -> Set<str> {
+    let now = Time.now_ms!()
+    var keys: Set<str> = Set.new()
+    for lk in sym_locks_store.load_locks!(root_dir) {
+        if sym_locks.is_enforcing(lk, now) {
+            keys = Set.add(keys, "${lk.rel_path}::${lk.symbol}")
+        }
+    }
+    return keys
+}
+
+fn _ensure_brain_sync!(brain_lock: Sync.Locked<Option<concept.CachedBrain>>, root_dir: str) -> concept.CachedBrain {
+    let cur = Sync.read_lock!(brain_lock, |opt| opt)
+    return match cur {
+        Option.Some(cb) => cb,
+        Option.None => {
+            let built = concept.build_brain!(root_dir)
+            let _ = Sync.update_lock!(brain_lock, |_| Option.Some(built))
+            built
+        },
+    }
+}
+
+fn _push_recent_rel(recent: [str], rel: str) -> [str] {
+    if rel == "" {
+        return recent
+    }
+    var out: [str] = []
+    for r in recent {
+        if r != rel {
+            out = push(out, r)
+        }
+    }
+    out = push(out, rel)
+    if len(out) > 6 {
+        return Array.drop(out, len(out) - 6)
+    }
+    return out
+}
+
+fn _spawn_predict_next_edit!(brain_lock: Sync.Locked<Option<concept.CachedBrain>>, root_dir: str, recent_rels: [str], cur_rel: str, cur_sym: str, open_bufs: Map<str, buffer.Buffer>, bus: async_jobs.BgBus) -> void {
+    let _t = spawn || {
+        let cb = _ensure_brain_sync!(brain_lock, root_dir)
+        let hint = concept.predict_next_edit_hint!(cb, root_dir, recent_rels, cur_rel, cur_sym, open_bufs)
+        async_jobs.bus_push!(bus, async_jobs.BgEvent.NextEditReady(hint))
+    }
+}
+
+fn _spawn_record_live_transition!(brain_lock: Sync.Locked<Option<concept.CachedBrain>>, root_dir: str, prev_rel: str, next_rel: str, sym_hint: str, recent_rels: [str], open_bufs: Map<str, buffer.Buffer>, bus: async_jobs.BgBus) -> void {
+    let _t = spawn || {
+        let cb = _ensure_brain_sync!(brain_lock, root_dir)
+        let updated = concept.record_live_edit_transition!(cb, root_dir, prev_rel, next_rel, sym_hint)
+        let _ = Sync.update_lock!(brain_lock, |_| Option.Some(updated))
+        let hint = concept.predict_next_edit_hint!(updated, root_dir, recent_rels, next_rel, sym_hint, open_bufs)
+        async_jobs.bus_push!(bus, async_jobs.BgEvent.NextEditReady(hint))
+    }
+}
+
+fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i64, [highlight.TokenSpan]>, root_dir: str, bus: async_jobs.BgBus, lsp_mgr: lsp_client.LspManager, ts_opt: Option<ts_client.TsClient>, grep_seq: Cell<i64>, ast_sel_stack: Cell<[(buffer.Pos, buffer.Pos, str)]>, apply_scratches: Cell<Map<str, ApplyScratchMeta>>, diag_store: DiagStore, brain_lock: Sync.Locked<Option<concept.CachedBrain>>, recent_rels: [str]) -> (modal.Editor, Map<i64, str>, Map<i64, [highlight.TokenSpan]>) {
     let empty_hl: Map<i64, [highlight.TokenSpan]> = Map.new()
     return match ed.ctx.pending_action {
         modal.ShellAction.None => (ed, authors, ts_hl),
@@ -1262,7 +1321,8 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
             }
         },
         modal.ShellAction.RunReview(dcmd) => {
-            match diff.run_review!(root_dir, ts_opt, dcmd, _open_buffers_map(ed)) {
+            let cb = _ensure_brain_sync!(brain_lock, root_dir)
+            match diff.run_review_with_surprise!(root_dir, ts_opt, dcmd, _open_buffers_map(ed), Option.Some(cb), "") {
                 Result.Ok(res) => {
                     let entries = res.0
                     let nfiles = res.1
@@ -1276,10 +1336,135 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                         }
                         return (_send_or_keep(ed, modal.EditorEvent.SetStatus("review (${rlbl}): no semantic AST changes (${nfiles} file(s)${skip_s})", false)), authors, ts_hl)
                     }
-                    let items = diff.review_to_picker(root_dir, entries)
-                    (_send_or_keep(ed, modal.EditorEvent.SetReviewQueue("Review (${rlbl} · ]r/[r step)", items)), authors, ts_hl)
+                    let locked_ks = _locked_key_set!(root_dir)
+                    let items = diff.review_to_picker_with_locks(root_dir, entries, locked_ks)
+                    (_send_or_keep(ed, modal.EditorEvent.SetSmartReview("Review (${rlbl} · surprise-sorted)", rlbl, entries, items, 0, "")), authors, ts_hl)
                 },
                 Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("review: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.PredictNextEdit => {
+            let cur_rel = if !ed.ctx.buf.is_dir && ed.ctx.buf.path != "" {
+                ast_db.rel_to_root(lsp_client.abs_path!(ed.ctx.buf.path), root_dir)
+            } else {
+                ""
+            }
+            if cur_rel == "" {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("next-edit: open a project file first", false)), authors, ts_hl)
+            }
+            let cb = _ensure_brain_sync!(brain_lock, root_dir)
+            match concept.predict_next_edit_hint!(cb, root_dir, recent_rels, cur_rel, ed.ctx.breadcrumb, _open_buffers_map(ed)) {
+                Option.Some(h) => {
+                    let ed_h = modal.set_next_edit(ed, Option.Some(h))
+                    let row0 = if h.line > 0 {
+                        h.line - 1
+                    } else {
+                        0
+                    }
+                    let sym_s = if h.symbol != "" {
+                        " (${h.symbol})"
+                    } else {
+                        ""
+                    }
+                    let msg = "⚡ next-edit → ${h.rel_path}:${h.line}${sym_s} (${h.confidence_pct}% · ${h.reason})"
+                    let (nb, _) = _load_file_buffer!(h.path)
+                    var next_ed = _send_or_keep(ed_h, modal.EditorEvent.OpenOrSwitchBuffer(nb, row0, 0, msg))
+                    let new_authors = if nb.is_dir {
+                        Map.new()
+                    } else {
+                        maza_db.load_line_authors!(h.path)
+                    }
+                    if !nb.is_dir {
+                        let txt = buffer.to_text(nb)
+                        lsp_client.ensure_open!(lsp_mgr, h.path, txt, root_dir, bus)
+                        _trigger_ts_parse!(ts_opt, h.path, txt, bus)
+                        rules.spawn_check_file!(root_dir, h.path, bus)
+                    }
+                    (next_ed, new_authors, empty_hl)
+                },
+                Option.None => (_send_or_keep(ed, modal.EditorEvent.SetStatus("next-edit: no high-confidence companion predicted yet", false)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.ReviewRevertItem(req) => {
+            let (base_ref, entry, sel_idx) = req
+            match diff.plan_revert_decl!(root_dir, ts_opt, base_ref, entry, _open_buffers_map(ed)) {
+                Result.Ok(plan) => {
+                    let (edits, lbl) = plan
+                    let ed1 = _apply_workspace_edits_with_label!(ed, lbl, edits, root_dir, lsp_mgr, ts_opt, bus)
+                    // Refresh surprise-sorted review queue immediately so the reverted decl disappears cleanly!
+                    let dcmd = ast_diff.DiffCmd {
+                        git_ref: if base_ref == "" || base_ref == "HEAD..staged" {
+                            "HEAD"
+                        } else {
+                            base_ref
+                        },
+                        staged: base_ref == "HEAD..staged",
+                        sig_only: false,
+                        json_out: false,
+                    }
+                    let cb = _ensure_brain_sync!(brain_lock, root_dir)
+                    match diff.run_review_with_surprise!(root_dir, ts_opt, dcmd, _open_buffers_map(ed1), Option.Some(cb), "") {
+                        Result.Ok(res) => {
+                            if len(res.0) == 0 {
+                                return (_send_or_keep(ed1, modal.EditorEvent.SetStatus("${lbl} — review queue clean!", false)), authors, ts_hl)
+                            }
+                            let locked_ks = _locked_key_set!(root_dir)
+                            let items = diff.review_to_picker_with_locks(root_dir, res.0, locked_ks)
+                            (_send_or_keep(ed1, modal.EditorEvent.SetSmartReview("Review (${res.3} · surprise-sorted)", res.3, res.0, items, sel_idx, lbl)), authors, ts_hl)
+                        },
+                        Result.Err(_) => (_send_or_keep(ed1, modal.EditorEvent.SetStatus(lbl, false)), authors, ts_hl),
+                    }
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("review revert: ${e}", true)), authors, ts_hl),
+            }
+        },
+        modal.ShellAction.ReviewLockItem(req) => {
+            let (entry, sel_idx) = req
+            if entry.is_forgotten {
+                return (_send_or_keep(ed, modal.EditorEvent.SetStatus("review lock: cannot lock untouched companion (Enter to inspect)", false)), authors, ts_hl)
+            }
+            let it = entry.item
+            let rel = if it.new_path != "" {
+                it.new_path
+            } else {
+                it.old_path
+            }
+            let full = ast_db.full_path(rel, root_dir)
+            let line1 = if it.new_line > 0 {
+                it.new_line
+            } else {
+                1
+            }
+            match ts_opt {
+                Option.Some(tc) => {
+                    let live_txt = match Map.get(_open_buffers_map(ed), full) {
+                        Option.Some(ob) => Option.Some(buffer.to_text(ob)),
+                        Option.None => match Fs.read_file!(full) {
+                            Result.Ok(s) => Option.Some(s),
+                            Result.Err(_) => Option.None,
+                        },
+                    }
+                    match live_txt {
+                        Option.Some(txt) => {
+                            let _ = ts_client.parse_and_index!(tc, full, txt, false)
+                        },
+                        Option.None => {},
+                    }
+                },
+                Option.None => {},
+            }
+            let target = apply_parse.ApplyTarget {
+                file: rel,
+                symbol: it.name,
+            }
+            match sym_locks_store.lock_symbol!(root_dir, full, line1, target, false, "locked during :review") {
+                Result.Ok(lk) => {
+                    let msg = "🔒 locked ${lk.rel_path}::${lk.symbol}"
+                    let locked_ks = _locked_key_set!(root_dir)
+                    let items = diff.review_to_picker_with_locks(root_dir, ed.ctx.review_all_entries, locked_ks)
+                    (_send_or_keep(ed, modal.EditorEvent.SetSmartReview("Review (${ed.ctx.review_base_ref} · surprise-sorted)", ed.ctx.review_base_ref, ed.ctx.review_all_entries, items, sel_idx, msg)), authors, ts_hl)
+                },
+                Result.Err(e) => (_send_or_keep(ed, modal.EditorEvent.SetStatus("review lock: ${e}", true)), authors, ts_hl),
             }
         },
         modal.ShellAction.ApplyAstTextObj(req) => {
@@ -1446,6 +1631,9 @@ fn _drain_bg_events!(ed_in: modal.Editor, authors_in: Map<i64, str>, ts_hl_in: M
                 if info.2 != "" {
                     ed = _send_or_keep(ed, modal.EditorEvent.SetStatus(info.2, true))
                 }
+            },
+            async_jobs.BgEvent.NextEditReady(hint_opt) => {
+                ed = modal.set_next_edit(ed, hint_opt)
             },
         }
     }
@@ -1777,15 +1965,25 @@ fn _run_dew_slice_cli!(args: [str]) -> Result<i64, str> {
 
 fn _run_dew_review_cli!(args: [str]) -> Result<i64, str> {
     var toks: [str] = []
+    var goal = ""
+    var use_surprise = true
     var i = 2
     while i < len(args) {
         let a = args[i]
         if a == "-h" || a == "--help" {
-            Io.println!("Usage: dew review [git-ref | a..b] [--staged] [--sig-only] [--json]\n\nRanks semantic AST changes by risk & transitive call-graph impact (for reviewing agent PRs/lanes).")
+            Io.println!("Usage: dew review [git-ref | a..b] [--staged] [--sig-only] [--goal <text>] [--no-surprise] [--json]\n\nRanks semantic AST changes by Concept Surprise, forgotten companions, & call-graph blast radius.")
             return Result.Ok(0)
         }
-        toks = push(toks, a)
-        i += 1
+        if (a == "--goal" || a == "-g") && i + 1 < len(args) {
+            goal = args[i + 1]
+            i += 2
+        } else if a == "--no-surprise" {
+            use_surprise = false
+            i += 1
+        } else {
+            toks = push(toks, a)
+            i += 1
+        }
     }
     let cmd = ast_diff.parse_diff_tokens(toks)?
     let cwd = oil.strip_trailing_slash(Os.cwd!())
@@ -1797,7 +1995,12 @@ fn _run_dew_review_cli!(args: [str]) -> Result<i64, str> {
         },
         Option.None => {},
     }
-    let (entries, nfiles, nskip, rlbl) = diff.run_review!(cwd, ts_opt, cmd, Map.new())?
+    let cb_opt = if use_surprise {
+        Option.Some(concept.build_brain!(cwd))
+    } else {
+        Option.None
+    }
+    let (entries, nfiles, nskip, rlbl) = diff.run_review_with_surprise!(cwd, ts_opt, cmd, Map.new(), cb_opt, goal)?
     if cmd.json_out {
         Io.println!(diff.format_review_json(entries))
     } else {
@@ -3105,6 +3308,9 @@ fn run!() -> Result<i64, str> {
                 },
             }
         }
+        let brain_lock: Sync.Locked<Option<concept.CachedBrain>> = Sync.locked_new!(Option.None)
+        var recent_rels: [str] = []
+        var last_edited_rel = ""
         var prev_frame = Term.frame(0, 0)
         var last_path = ed.ctx.buf.path
         var last_edit_seq = ed.ctx.edit_seq
@@ -3122,6 +3328,13 @@ fn run!() -> Result<i64, str> {
         last_bc_path = ed.ctx.buf.path
         last_sticky_scroll = ed.ctx.scroll_row
         last_sticky_path = ed.ctx.buf.path
+        if !ed.ctx.buf.is_dir && ed.ctx.buf.path != "" {
+            let init_rel = ast_db.rel_to_root(lsp_client.abs_path!(ed.ctx.buf.path), root_dir)
+            if init_rel != "" {
+                recent_rels = _push_recent_rel(recent_rels, init_rel)
+                _spawn_predict_next_edit!(brain_lock, root_dir, recent_rels, init_rel, ed.ctx.breadcrumb, _open_buffers_map(ed), bus)
+            }
+        }
         while !modal.Editor.is_done(ed) {
             let next_frame = render.render_editor_with_highlights(ed, sz.cols, sz.rows, authors, ts_hl)
             prev_frame = Term.present!(term, prev_frame, next_frame)?
@@ -3171,7 +3384,7 @@ fn run!() -> Result<i64, str> {
                             _trigger_ts_parse!(ts_opt, ed.ctx.buf.path, txt, bus)
                         }
                     }
-                    let (post_ed, post_authors, post_hl) = _handle_shell_action!(ed, authors, ts_hl, root_dir, bus, lsp_mgr, ts_opt, grep_seq, ast_sel_stack, apply_scratches, diag_store)
+                    let (post_ed, post_authors, post_hl) = _handle_shell_action!(ed, authors, ts_hl, root_dir, bus, lsp_mgr, ts_opt, grep_seq, ast_sel_stack, apply_scratches, diag_store, brain_lock, recent_rels)
                     ed = post_ed
                     authors = post_authors
                     ts_hl = post_hl
@@ -3210,6 +3423,13 @@ fn run!() -> Result<i64, str> {
                             }
                             _trigger_ts_parse!(ts_opt, last_path, txt, bus)
                             rules.spawn_check_file!(root_dir, last_path, bus)
+                            let sw_rel = ast_db.rel_to_root(lsp_client.abs_path!(last_path), root_dir)
+                            if sw_rel != "" {
+                                recent_rels = _push_recent_rel(recent_rels, sw_rel)
+                                _spawn_predict_next_edit!(brain_lock, root_dir, recent_rels, sw_rel, ed.ctx.breadcrumb, _open_buffers_map(ed), bus)
+                            }
+                        } else {
+                            ed = modal.set_next_edit(ed, Option.None)
                         }
                         if durable_flag {
                             session_store.save!(spaths, session_dir, ed)
@@ -3258,9 +3478,23 @@ fn run!() -> Result<i64, str> {
                     let (flushed_ed, maybe_entry) = modal.flush_tape_event(ed, elapsed_ms)
                     ed = flushed_ed
                     match maybe_entry {
-                        Option.Some(ent) => match tstore_opt {
-                            Option.Some(ts) => tape_store.record!(ts, ent),
-                            Option.None => {},
+                        Option.Some(ent) => {
+                            match tstore_opt {
+                                Option.Some(ts) => tape_store.record!(ts, ent),
+                                Option.None => {},
+                            }
+                            if (ent.kind == tape.TapeKind.Edit || ent.kind == tape.TapeKind.Save) && ent.path != "" && !ed.ctx.buf.is_dir {
+                                let ent_rel = ast_db.rel_to_root(lsp_client.abs_path!(ent.path), root_dir)
+                                if ent_rel != "" {
+                                    recent_rels = _push_recent_rel(recent_rels, ent_rel)
+                                    if last_edited_rel != "" && last_edited_rel != ent_rel {
+                                        _spawn_record_live_transition!(brain_lock, root_dir, last_edited_rel, ent_rel, ed.ctx.breadcrumb, recent_rels, _open_buffers_map(ed), bus)
+                                    } else {
+                                        _spawn_predict_next_edit!(brain_lock, root_dir, recent_rels, ent_rel, ed.ctx.breadcrumb, _open_buffers_map(ed), bus)
+                                    }
+                                    last_edited_rel = ent_rel
+                                }
+                            }
                         },
                         Option.None => {},
                     }

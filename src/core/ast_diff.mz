@@ -39,31 +39,30 @@ pub struct DiffItem {
     detail: str,
 }
 
-// Impact-enriched semantic diff entry for `:review` / `dew review` (sorted highest risk first!).
+// Impact + Concept-Surprise enriched semantic diff entry for `:review` / `dew review`.
 pub struct ReviewEntry {
     item: DiffItem,
     impact_count: i64,
     risk_score: i64,
+    surprise_pct: i64,
+    surprise_bucket: str, // "SURPRISING" | "NOTABLE" | "EXPECTED" | "FORGOTTEN" | ""
+    ae_anomaly_pct: i64,
+    surprise_reason: str,
+    is_forgotten: bool,
 }
 
-pub fn rank_review_items(items: [DiffItem], impact_counts: Map<str, i64>) -> [ReviewEntry] {
-    var entries: [ReviewEntry] = []
-    for it in items {
-        let imp = Map.get_or(impact_counts, it.name, 0)
-        let base_risk = match it.kind {
-            DiffKind.SigAndBodyChanged => 500,
-            DiffKind.SigChanged => 400,
-            DiffKind.Deleted => 300,
-            DiffKind.BodyChanged => 200,
-            DiffKind.Moved => 100,
-            DiffKind.Added => 50,
-        }
-        entries = push(entries, ReviewEntry {
-            item: it,
-            impact_count: imp,
-            risk_score: base_risk + imp * 10,
-        })
+fn _base_diff_risk(k: DiffKind) -> i64 {
+    return match k {
+        DiffKind.SigAndBodyChanged => 500,
+        DiffKind.SigChanged => 400,
+        DiffKind.Deleted => 300,
+        DiffKind.BodyChanged => 200,
+        DiffKind.Moved => 100,
+        DiffKind.Added => 50,
     }
+}
+
+fn _sort_review_entries(entries: [ReviewEntry]) -> [ReviewEntry] {
     return Array.sort_by(entries, |a, b| {
         if a.risk_score > b.risk_score {
             -1
@@ -88,6 +87,133 @@ pub fn rank_review_items(items: [DiffItem], impact_counts: Map<str, i64>) -> [Re
             }
         }
     })
+}
+
+pub fn rank_review_items(items: [DiffItem], impact_counts: Map<str, i64>) -> [ReviewEntry] {
+    var entries: [ReviewEntry] = []
+    for it in items {
+        let imp = Map.get_or(impact_counts, it.name, 0)
+        let base_risk = _base_diff_risk(it.kind)
+        entries = push(entries, ReviewEntry {
+            item: it,
+            impact_count: imp,
+            risk_score: base_risk + imp * 10,
+            surprise_pct: 0,
+            surprise_bucket: "",
+            ae_anomaly_pct: 0,
+            surprise_reason: "",
+            is_forgotten: false,
+        })
+    }
+    return _sort_review_entries(entries)
+}
+
+// Rank semantic AST diff items by Concept Surprise (SURPRISING first, then FORGOTTEN companions,
+// then NOTABLE, then EXPECTED), blending call-graph blast radius & signature risk.
+// `file_surprise`: rel_path -> (surprise_pct, bucket, ae_anomaly_pct, reason)
+// `forgotten`: [(rel_path, line, symbol, coupled_with, strength_pct, reason)]
+pub fn rank_review_items_with_surprise(items: [DiffItem], impact_counts: Map<str, i64>, file_surprise: Map<str, (i64, str, i64, str)>, forgotten: [(str, i64, str, str, i64, str)]) -> [ReviewEntry] {
+    var entries: [ReviewEntry] = []
+    for it in items {
+        let imp = Map.get_or(impact_counts, it.name, 0)
+        let base_risk = _base_diff_risk(it.kind)
+        let rel = if it.new_path != "" {
+            it.new_path
+        } else {
+            it.old_path
+        }
+        let (spct, sbkt, sae, srsn) = match Map.get(file_surprise, rel) {
+            Option.Some(t) => t,
+            Option.None => (0, "", 0, ""),
+        }
+        let bucket_boost = if sbkt == "SURPRISING" {
+            1400 + spct * 4
+        } else if sbkt == "NOTABLE" {
+            700 + spct * 3
+        } else if sbkt == "EXPECTED" {
+            spct
+        } else {
+            0
+        }
+        entries = push(entries, ReviewEntry {
+            item: it,
+            impact_count: imp,
+            risk_score: bucket_boost + base_risk + imp * 10,
+            surprise_pct: spct,
+            surprise_bucket: sbkt,
+            ae_anomaly_pct: sae,
+            surprise_reason: srsn,
+            is_forgotten: false,
+        })
+    }
+    for fg in forgotten {
+        let (fpath, fline, fsym, fwith, fpct, frsn) = fg
+        let sym_label = if fsym != "" {
+            fsym
+        } else {
+            fpath
+        }
+        entries = push(entries, ReviewEntry {
+            item: DiffItem {
+                kind: DiffKind.BodyChanged,
+                name: sym_label,
+                decl_kind: "companion",
+                old_path: "",
+                new_path: fpath,
+                old_line: 0,
+                new_line: if fline > 0 {
+                    fline
+                } else {
+                    1
+                },
+                detail: "untouched companion of ${fwith} (${frsn})",
+            },
+            impact_count: 0,
+            risk_score: 1250 + fpct * 2,
+            surprise_pct: fpct,
+            surprise_bucket: "FORGOTTEN",
+            ae_anomaly_pct: fpct,
+            surprise_reason: frsn,
+            is_forgotten: true,
+        })
+    }
+    return _sort_review_entries(entries)
+}
+
+// Optionally collapse routine EXPECTED body-only edits inside `:review` (toggleable with `c`).
+pub fn filter_review_entries(entries: [ReviewEntry], collapse_expected: bool) -> [ReviewEntry] {
+    if !collapse_expected {
+        return entries
+    }
+    var out: [ReviewEntry] = []
+    for e in entries {
+        if !e.is_forgotten && e.surprise_bucket == "EXPECTED" && e.item.kind == DiffKind.BodyChanged {
+            continue
+        }
+        out = push(out, e)
+    }
+    return out
+}
+
+// Extract exact 1-based inclusive line slice [start_line..end_line] from source text (for single-decl AST revert).
+pub fn extract_decl_source_lines(src: str, start_line: i64, end_line: i64) -> Option<str> {
+    let lines = Str.lines(src)
+    let n = len(lines)
+    if n == 0 || start_line < 1 || end_line < start_line || start_line > n {
+        return Option.None
+    }
+    let e_clamped = if end_line > n {
+        n
+    } else {
+        end_line
+    }
+    var out: [str] = []
+    var i = start_line - 1
+    while i < e_clamped {
+        out = push(out, lines[i])
+        i += 1
+    }
+    return Option.Some(Str.join(out, "\n"))
 }
 
 pub struct DiffCmd {
@@ -1149,4 +1275,43 @@ expect {
     }]
     let ord = compute_slice_order(es, "entry", 4)
     len(ord) == 3 && ord[0].0 == "entry" && ord[0].1 == 0 && ord[1].0 == "mid" && ord[1].1 == 1 && ord[2].0 == "leaf" && ord[2].1 == 2
+}
+
+expect {
+    // Surprise-weighted review ranks SURPRISING ahead of FORGOTTEN ahead of EXPECTED, and filter collapses EXPECTED body edits
+    let items = [DiffItem {
+        kind: DiffKind.BodyChanged,
+        name: "normal_fn",
+        decl_kind: "fn",
+        old_path: "src/auth.mz",
+        new_path: "src/auth.mz",
+        old_line: 10,
+        new_line: 10,
+        detail: "body changed",
+    }, DiffItem {
+        kind: DiffKind.BodyChanged,
+        name: "stray_fn",
+        decl_kind: "fn",
+        old_path: "src/shader.mz",
+        new_path: "src/shader.mz",
+        old_line: 5,
+        new_line: 5,
+        detail: "body changed",
+    }]
+    var surp: Map<str, (i64, str, i64, str)> = Map.new()
+    surp = Map.set(surp, "src/auth.mz", (15, "EXPECTED", 12, "matches goal"))
+    surp = Map.set(surp, "src/shader.mz", (88, "SURPRISING", 84, "unrelated to diff"))
+    let forgot = [("tests/auth_test.mz", 12, "test_auth", "src/auth.mz", 78, "co-edited")]
+    let ranked = rank_review_items_with_surprise(items, Map.new(), surp, forgot)
+    let collapsed = filter_review_entries(ranked, true)
+    len(ranked) == 3 && ranked[0].item.name == "stray_fn" && ranked[0].surprise_bucket == "SURPRISING" && ranked[1].is_forgotten && ranked[2].item.name == "normal_fn" && len(collapsed) == 2
+}
+
+expect {
+    // extract_decl_source_lines slices exact 1-based inclusive lines
+    let src = "line1\nfn foo() {\n    return 1\n}\nline5"
+    match extract_decl_source_lines(src, 2, 4) {
+        Option.Some(s) => s == "fn foo() {\n    return 1\n}",
+        Option.None => false,
+    }
 }

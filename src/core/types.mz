@@ -44,6 +44,17 @@ pub enum PickerMode {
     Marks,
     Symbols,
     Query,
+    Review,
+}
+
+// Live Next-Edit Jump prediction rendered in the statusline and jumped to via <Space>n.
+pub struct NextEditHint {
+    path: str,
+    rel_path: str,
+    line: i64,
+    symbol: str,
+    confidence_pct: i64,
+    reason: str,
 }
 
 // How long picker rows (paths, titles, subtitles) are truncated; toggled with Tab inside any picker.

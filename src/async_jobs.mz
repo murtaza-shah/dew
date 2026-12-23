@@ -24,6 +24,7 @@ pub enum BgEvent {
     TsHighlights((str, Map<i64, [highlight.TokenSpan]>)),
     TsStatus(str),
     RuleDiagnostics((str, [types.DiagItem], str)),
+    NextEditReady(Option<types.NextEditHint>),
 }
 
 // Thread-safe non-blocking event mailbox backed by Chan<BgEvent> + Term.wake!().
