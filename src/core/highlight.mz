@@ -73,23 +73,27 @@ fn _is_ident_cont(b: i64) -> bool {
 }
 
 fn _is_keyword(w: str) -> bool {
-    return w == "fn" || w == "let" || w == "var" || w == "const" || w == "pub" || w == "import" || w == "as" || w == "struct" || w == "enum" || w == "table" || w == "machine" || w == "strict" || w == "state" || w == "initial" || w == "context" || w == "on" || w == "if" || w == "else" || w == "match" || w == "for" || w == "in" || w == "while" || w == "return" || w == "break" || w == "continue" || w == "defer" || w == "spawn" || w == "sql" || w == "comptime" || w == "expect" || w == "dbg" || w == "extern" || w == "true" || w == "false"
+    return w == "fn" || w == "let" || w == "var" || w == "const" || w == "pub" || w == "import" || w == "as" || w == "struct" || w == "enum" || w == "table" || w == "type" || w == "where" || w == "provide" || w == "service" || w == "machine" || w == "strict" || w == "state" || w == "initial" || w == "context" || w == "on" || w == "invariant" || w == "requires" || w == "ensures" || w == "if" || w == "else" || w == "match" || w == "for" || w == "in" || w == "while" || w == "return" || w == "break" || w == "continue" || w == "defer" || w == "spawn" || w == "sql" || w == "comptime" || w == "expect" || w == "dbg" || w == "extern" || w == "true" || w == "false"
 }
 
 fn _is_builtin_type(w: str) -> bool {
-    return w == "i64" || w == "f64" || w == "bool" || w == "str" || w == "void" || w == "Option" || w == "Result" || w == "Map" || w == "Set" || w == "Cell" || w == "Chan" || w == "Task"
+    return w == "i64" || w == "f64" || w == "bool" || w == "str" || w == "void" || w == "Option" || w == "Result" || w == "Map" || w == "Set" || w == "Cell" || w == "Chan" || w == "Task" || w == "F32Buf" || w == "U8Buf" || w == "F32x4" || w == "U8x16"
 }
 
-// Pure syntax tokenizer for Maza & C-like source lines.
+// Pure syntax tokenizer for Maza & C-like source lines (accelerated via Str.skip_ws / skip_ident / find_any_byte).
 pub fn highlight_line(line: str, enabled: bool) -> [TokenSpan] {
     let n = len(line)
     if !enabled || n == 0 {
         return []
     }
     var out: [TokenSpan] = []
-    var i = 0
+    var i = Str.skip_ws(line, 0)
     while i < n {
         let b = Str.byte_at(line, i)
+        if b == 32 || b == 9 || b == 13 {
+            i += 1
+            continue
+        }
         // Line comment: // ...
         if b == 47 && i + 1 < n && Str.byte_at(line, i + 1) == 47 {
             out = push(out, TokenSpan {
@@ -99,20 +103,25 @@ pub fn highlight_line(line: str, enabled: bool) -> [TokenSpan] {
             })
             break
         }
-        // String literal: "..."
+        // String literal: "..." (jumps straight to next '"' or '\\')
         if b == 34 {
             let s0 = i
             i += 1
             while i < n {
-                let c = Str.byte_at(line, i)
-                if c == 92 && i + 1 < n {
-                    i += 2
-                    continue
-                }
-                i += 1
-                if c == 34 {
+                let hit = Str.find_any_byte(line, i, "\"\\")
+                if hit < 0 {
+                    i = n
                     break
                 }
+                if Str.byte_at(line, hit) == 92 {
+                    i = hit + 2
+                    if i > n {
+                        i = n
+                    }
+                    continue
+                }
+                i = hit + 1
+                break
             }
             out = push(out, TokenSpan {
                 start: s0,
@@ -143,34 +152,39 @@ pub fn highlight_line(line: str, enabled: bool) -> [TokenSpan] {
         // Identifier, keyword, PascalCase type, or effectful name!
         if _is_ident_start(b) {
             let s0 = i
-            i += 1
-            while i < n && _is_ident_cont(Str.byte_at(line, i)) {
-                i += 1
-            }
+            i = Str.skip_ident(line, s0 + 1)
             var has_bang = false
             if i < n && Str.byte_at(line, i) == 33 {
                 has_bang = true
                 i += 1
             }
-            let word = Str.substr(line, s0, i - s0)
             if has_bang {
                 out = push(out, TokenSpan {
                     start: s0,
                     end: i,
                     style: style_effect(),
                 })
-            } else if _is_keyword(word) {
-                out = push(out, TokenSpan {
-                    start: s0,
-                    end: i,
-                    style: style_keyword(),
-                })
-            } else if _is_builtin_type(word) || (b >= 65 && b <= 90) {
+            } else if b >= 65 && b <= 90 {
                 out = push(out, TokenSpan {
                     start: s0,
                     end: i,
                     style: style_type(),
                 })
+            } else {
+                let word = Str.substr(line, s0, i - s0)
+                if _is_keyword(word) {
+                    out = push(out, TokenSpan {
+                        start: s0,
+                        end: i,
+                        style: style_keyword(),
+                    })
+                } else if _is_builtin_type(word) {
+                    out = push(out, TokenSpan {
+                        start: s0,
+                        end: i,
+                        style: style_type(),
+                    })
+                }
             }
             continue
         }

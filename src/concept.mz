@@ -38,83 +38,24 @@ fn _rel_from_abs(root_dir: str, p: str) -> str {
 }
 
 pub fn workspace_head_key!(root_dir: str) -> str {
-    var head = "nogit"
-    match Os.exec!("git", ["-C", root_dir, "rev-parse", "HEAD"]) {
-        Result.Ok(r) => {
-            if r.status == 0 {
-                head = Str.trim(r.stdout)
-            }
-        },
-        Result.Err(_) => {},
+    let t_head = spawn || match Os.exec!("git", ["-C", root_dir, "rev-parse", "HEAD"]) {
+        Result.Ok(r) => if r.status == 0 { Str.trim(r.stdout) } else { "nogit" },
+        Result.Err(_) => "nogit",
     }
-    // Include untracked/status file list so brand-new files created mid-session invalidate the cache cleanly
-    match Os.exec!("git", ["-C", root_dir, "ls-files", "--others", "--exclude-standard"]) {
-        Result.Ok(r) => {
-            if r.status == 0 {
-                let extra = Str.trim(r.stdout)
-                if extra != "" {
-                    return "${head}|${len(extra)}|${Str.substr(extra, 0, Math.min_i64(len(extra), 120))}"
-                }
-            }
-        },
-        Result.Err(_) => {},
+    let t_others = spawn || match Os.exec!("git", ["-C", root_dir, "ls-files", "--others", "--exclude-standard"]) {
+        Result.Ok(r) => if r.status == 0 { Str.trim(r.stdout) } else { "" },
+        Result.Err(_) => "",
+    }
+    let head = task_join!(t_head)
+    let extra = task_join!(t_others)
+    if extra != "" {
+        return "${head}|${len(extra)}|${Str.substr(extra, 0, Math.min_i64(len(extra), 120))}"
     }
     return head
 }
 
-fn _list_project_files!(root_dir: str) -> [str] {
+fn _walk_project_files!(root_dir: str) -> [str] {
     var out: [str] = []
-    var seen: Map<str, bool> = Map.new()
-    // 1. Prioritize recently-active files from git history first (so 5,000-file monorepos never drop active code at MAX_FILES=512!)
-    match Os.exec!("git", ["-C", root_dir, "log", "-n", "200", "--no-merges", "--format=", "--name-only"]) {
-        Result.Ok(r) => {
-            if r.status == 0 {
-                for ln in Str.lines(r.stdout) {
-                    let rel = Str.trim(ln)
-                    if _is_source_file(rel) && !Map.has(seen, rel) && len(out) < concept_brain.MAX_FILES {
-                        if Fs.is_file!("${root_dir}/${rel}") {
-                            seen = Map.set(seen, rel, true)
-                            out = push(out, rel)
-                        }
-                    }
-                }
-            }
-        },
-        Result.Err(_) => {},
-    }
-    // 2. Include brand-new untracked source files in working tree
-    match Os.exec!("git", ["-C", root_dir, "ls-files", "--others", "--exclude-standard"]) {
-        Result.Ok(r) => {
-            if r.status == 0 {
-                for ln in Str.lines(r.stdout) {
-                    let rel = Str.trim(ln)
-                    if _is_source_file(rel) && !Map.has(seen, rel) && len(out) < concept_brain.MAX_FILES {
-                        seen = Map.set(seen, rel, true)
-                        out = push(out, rel)
-                    }
-                }
-            }
-        },
-        Result.Err(_) => {},
-    }
-    // 3. Fill remaining slots from tracked git ls-files
-    match Os.exec!("git", ["-C", root_dir, "ls-files"]) {
-        Result.Ok(r) => {
-            if r.status == 0 {
-                for ln in Str.lines(r.stdout) {
-                    let rel = Str.trim(ln)
-                    if _is_source_file(rel) && !Map.has(seen, rel) && len(out) < concept_brain.MAX_FILES {
-                        seen = Map.set(seen, rel, true)
-                        out = push(out, rel)
-                    }
-                }
-            }
-        },
-        Result.Err(_) => {},
-    }
-    if len(out) > 0 {
-        return out
-    }
     let opts = Fs.walk_options()
         |> Fs.walk_respect_gitignore(true)
         |> Fs.walk_ignore_dirs([".git", ".maza", ".dew", "node_modules", "target", ".cache", "__pycache__", ".venv", "venv", "dist", "build"])
@@ -137,11 +78,82 @@ fn _list_project_files!(root_dir: str) -> [str] {
 }
 
 // Build a warmed F32x4 SIMD ConceptBrain from git/filesystem + dew AST (.dew/index.db & .maza/maza.db) + commit history.
+// Launches independent git and in-process SQLite queries concurrently via `spawn` with zero duplicate git calls.
 pub fn build_brain!(root_dir: str) -> CachedBrain {
     let t0 = Time.monotonic_ns!()
+    let dew_db = "${root_dir}/.dew/index.db"
+    let maza_db = "${root_dir}/.maza/maza.db"
+
+    // Launch all independent git + in-process SQLite queries concurrently!
+    let t_ls = spawn || match Os.exec!("git", ["-C", root_dir, "ls-files", "--cached", "--others", "--exclude-standard"]) {
+        Result.Ok(r) => if r.status == 0 { r.stdout } else { "" },
+        Result.Err(_) => "",
+    }
+    let t_others = spawn || match Os.exec!("git", ["-C", root_dir, "ls-files", "--others", "--exclude-standard"]) {
+        Result.Ok(r) => if r.status == 0 { Str.trim(r.stdout) } else { "" },
+        Result.Err(_) => "",
+    }
+    let t_head = spawn || match Os.exec!("git", ["-C", root_dir, "rev-parse", "HEAD"]) {
+        Result.Ok(r) => if r.status == 0 { Str.trim(r.stdout) } else { "nogit" },
+        Result.Err(_) => "nogit",
+    }
+    let t_log = spawn || match Os.exec!("git", ["-C", root_dir, "log", "-n", "150", "--reverse", "--no-merges", "--format=COMMIT:%s", "--name-only"]) {
+        Result.Ok(r) => if r.status == 0 { r.stdout } else { "" },
+        Result.Err(_) => "",
+    }
+    let t_dew_edges = spawn || {
+        let sql_dew = "WITH decls AS (SELECT DISTINCT file_id, name FROM ts_nodes WHERE is_decl = 1 AND name != ''), calls AS (SELECT DISTINCT file_id, dst_name FROM ts_edges WHERE kind = 'calls' AND dst_name != ''), refs AS (SELECT DISTINCT file_id, name FROM ts_nodes WHERE is_ref = 1 AND LENGTH(name) >= 4) SELECT f1.path, f2.path, COUNT(*) FROM calls c JOIN decls d ON d.name = c.dst_name AND d.file_id != c.file_id JOIN ts_files f1 ON f1.id = c.file_id JOIN ts_files f2 ON f2.id = d.file_id GROUP BY f1.path, f2.path UNION ALL SELECT f1.path, f2.path, COUNT(*) FROM refs r JOIN decls d ON d.name = r.name AND d.file_id != r.file_id JOIN ts_files f1 ON f1.id = r.file_id JOIN ts_files f2 ON f2.id = d.file_id GROUP BY f1.path, f2.path"
+        ast_db.query_edge_counts!(dew_db, sql_dew)
+    }
+    let t_maza_edges = spawn || {
+        let sql_maza = "SELECT m1.path, m2.path, COUNT(*) FROM edges e JOIN nodes n1 ON n1.id = e.src_node_id JOIN nodes n2 ON n2.id = e.dst_node_id JOIN modules m1 ON m1.id = n1.module_id JOIN modules m2 ON m2.id = n2.module_id WHERE m1.id != m2.id AND m1.origin = 'project' AND m2.origin = 'project' GROUP BY m1.path, m2.path"
+        ast_db.query_edge_counts!(maza_db, sql_maza)
+    }
+
+    // 1. Assemble prioritized project file list (recent git log files first, validated against git ls-files in RAM!)
+    let ls_out = task_join!(t_ls)
+    let log_out = task_join!(t_log)
+    var valid_set: Map<str, bool> = Map.new()
+    var all_git_files: [str] = []
+    if ls_out != "" {
+        for ln in Str.lines(ls_out) {
+            let rel = Str.trim(ln)
+            if _is_source_file(rel) && !Map.has(valid_set, rel) {
+                valid_set = Map.set(valid_set, rel, true)
+                all_git_files = push(all_git_files, rel)
+            }
+        }
+    }
+
+    var rels: [str] = []
+    var seen_rel: Map<str, bool> = Map.new()
+    if len(all_git_files) > 0 {
+        // Walk git log output in reverse so most-recently touched files get highest priority!
+        let log_lines = Str.lines(log_out)
+        var li = len(log_lines) - 1
+        while li >= 0 && len(rels) < concept_brain.MAX_FILES {
+            let t = Str.trim(log_lines[li])
+            if t != "" && !Str.starts_with(t, "COMMIT:") && Map.has(valid_set, t) && !Map.has(seen_rel, t) {
+                seen_rel = Map.set(seen_rel, t, true)
+                rels = push(rels, t)
+            }
+            li -= 1
+        }
+        // Fill remaining slots from tracked + untracked git ls-files
+        for rel in all_git_files {
+            if len(rels) >= concept_brain.MAX_FILES {
+                break
+            }
+            if !Map.has(seen_rel, rel) {
+                seen_rel = Map.set(seen_rel, rel, true)
+                rels = push(rels, rel)
+            }
+        }
+    } else {
+        rels = _walk_project_files!(root_dir)
+    }
+
     var b = concept_brain.brain_new()
-    // 1. Register files (works with OR without git!)
-    let rels = _list_project_files!(root_dir)
     for rel in rels {
         if b.n_files < concept_brain.MAX_FILES {
             let body = match Fs.read_file!("${root_dir}/${rel}") {
@@ -153,108 +165,74 @@ pub fn build_brain!(root_dir: str) -> CachedBrain {
         }
     }
     concept_brain.refresh_idf(b)
-    // 2. Wire real dew AST edges (.dew/index.db + .maza/maza.db + Odin decl-ref fallback)
-    let dew_db = "${root_dir}/.dew/index.db"
-    if Fs.is_file!(dew_db) {
-        let sql_dew = "SELECT f1.path, f2.path, COUNT(DISTINCT e.dst_name) FROM ts_edges e JOIN ts_files f1 ON f1.id = e.file_id JOIN ts_nodes d ON d.name = e.dst_name AND d.is_decl = 1 JOIN ts_files f2 ON f2.id = d.file_id WHERE f1.id != f2.id AND e.kind = 'calls' GROUP BY f1.path, f2.path UNION ALL SELECT f1.path, f2.path, COUNT(DISTINCT r.name) FROM ts_nodes r JOIN ts_files f1 ON f1.id = r.file_id JOIN ts_nodes d ON d.name = r.name AND d.is_decl = 1 JOIN ts_files f2 ON f2.id = d.file_id WHERE f1.id != f2.id AND r.is_ref = 1 AND LENGTH(r.name) >= 4 GROUP BY f1.path, f2.path;"
-        match Os.exec!("sqlite3", [dew_db, sql_dew]) {
-            Result.Ok(r) => {
-                for ln in Str.lines(r.stdout) {
-                    let parts = Str.split(Str.trim(ln), "|")
-                    if len(parts) == 3 {
-                        let a = _rel_from_abs(root_dir, parts[0])
-                        let c = _rel_from_abs(root_dir, parts[1])
-                        let cnt = Str.parse_f64(parts[2])
-                        if cnt > 0.0 && a != c {
-                            b = concept_brain.add_ast_link(b, a, c, Math.min_f64(Math.log(1.0 + cnt) * 0.42, 1.6))
-                        }
-                    }
-                }
-            },
-            Result.Err(_) => {},
+
+    // 2. Wire real dew AST edges (already computed concurrently on worker threads!)
+    let dew_edges = task_join!(t_dew_edges)
+    for row in dew_edges {
+        let a = _rel_from_abs(root_dir, row.0)
+        let c = _rel_from_abs(root_dir, row.1)
+        let cnt = Math.i64_to_f64(row.2)
+        if cnt > 0.0 && a != c {
+            b = concept_brain.add_ast_link(b, a, c, Math.min_f64(Math.log(1.0 + cnt) * 0.42, 1.6))
         }
     }
-    let maza_db = "${root_dir}/.maza/maza.db"
-    if Fs.is_file!(maza_db) {
-        let sql_maza = "SELECT m1.path, m2.path, COUNT(*) FROM edges e JOIN nodes n1 ON n1.id = e.src_node_id JOIN nodes n2 ON n2.id = e.dst_node_id JOIN modules m1 ON m1.id = n1.module_id JOIN modules m2 ON m2.id = n2.module_id WHERE m1.id != m2.id AND m1.origin = 'project' AND m2.origin = 'project' GROUP BY m1.path, m2.path;"
-        match Os.exec!("sqlite3", [maza_db, sql_maza]) {
-            Result.Ok(r) => {
-                for ln in Str.lines(r.stdout) {
-                    let parts = Str.split(Str.trim(ln), "|")
-                    if len(parts) == 3 {
-                        let a = _rel_from_abs(root_dir, parts[0])
-                        let c = _rel_from_abs(root_dir, parts[1])
-                        let cnt = Str.parse_f64(parts[2])
-                        if cnt > 0.0 && a != c {
-                            b = concept_brain.add_ast_link(b, a, c, Math.min_f64(Math.log(1.0 + cnt) * 0.30, 1.6))
-                        }
-                    }
-                }
-            },
-            Result.Err(_) => {},
+    let maza_edges = task_join!(t_maza_edges)
+    for row in maza_edges {
+        let a = _rel_from_abs(root_dir, row.0)
+        let c = _rel_from_abs(root_dir, row.1)
+        let cnt = Math.i64_to_f64(row.2)
+        if cnt > 0.0 && a != c {
+            b = concept_brain.add_ast_link(b, a, c, Math.min_f64(Math.log(1.0 + cnt) * 0.30, 1.6))
         }
     }
-    // 3. Replay recent chronological commits (last 150 non-merge commits, skip >25-file bulk imports)
-    match Os.exec!("git", ["-C", root_dir, "log", "-n", "150", "--reverse", "--no-merges", "--format=COMMIT:%s", "--name-only"]) {
-        Result.Ok(r) => {
-            if r.status == 0 {
-                var cur_msg = ""
-                var cur_files: [str] = []
-                var has_cur = false
-                for ln in Str.lines(r.stdout) {
-                    let t = Str.trim(ln)
-                    if Str.starts_with(t, "COMMIT:") {
-                        if has_cur && len(cur_files) >= 1 && len(cur_files) <= 25 {
-                            b = concept_brain.observe_commit(b, cur_msg, cur_files)
-                        }
-                        cur_msg = Str.substr(t, 7, len(t) - 7)
-                        cur_files = []
-                        has_cur = true
-                    } else if len(t) > 0 && has_cur && _is_source_file(t) {
-                        cur_files = push(cur_files, t)
-                    }
-                }
+
+    // 3. Replay chronological commits from the single `git log` output already fetched above!
+    if log_out != "" {
+        var cur_msg = ""
+        var cur_files: [str] = []
+        var has_cur = false
+        for ln in Str.lines(log_out) {
+            let t = Str.trim(ln)
+            if Str.starts_with(t, "COMMIT:") {
                 if has_cur && len(cur_files) >= 1 && len(cur_files) <= 25 {
                     b = concept_brain.observe_commit(b, cur_msg, cur_files)
                 }
+                cur_msg = Str.substr(t, 7, len(t) - 7)
+                cur_files = []
+                has_cur = true
+            } else if len(t) > 0 && has_cur && _is_source_file(t) {
+                cur_files = push(cur_files, t)
             }
-        },
-        Result.Err(_) => {},
+        }
+        if has_cur && len(cur_files) >= 1 && len(cur_files) <= 25 {
+            b = concept_brain.observe_commit(b, cur_msg, cur_files)
+        }
+    }
+
+    let head = task_join!(t_head)
+    let extra = task_join!(t_others)
+    let hk = if extra != "" {
+        "${head}|${len(extra)}|${Str.substr(extra, 0, Math.min_i64(len(extra), 120))}"
+    } else {
+        head
     }
     let boot_ms = (Time.monotonic_ns!() - t0) / 1000000
     return CachedBrain {
-        head_key: workspace_head_key!(root_dir),
+        head_key: hk,
         brain: b,
         boot_ms: boot_ms,
     }
 }
 
-// Query ~/.local/share/sh2/sh2.db for recent passing build/test/check commands run in this repo!
+// Query ~/.local/share/sh2/sh2.db in-process for recent passing build/test/check commands run in this repo!
 fn _load_sh2_verify_cmds!(root_dir: str) -> [str] {
-    var out: [str] = []
     if !Os.has_env!("HOME") {
-        return out
+        return []
     }
     let sh2_db = "${Os.env!("HOME")}/.local/share/sh2/sh2.db"
-    if !Fs.is_file!(sh2_db) {
-        return out
-    }
     let escaped_root = Str.replace(root_dir, "'", "''")
-    let sql_cmd = "SELECT cmd FROM CommandRun WHERE cwd = '${escaped_root}' AND exit_code = 0 AND LENGTH(cmd) <= 120 AND cmd NOT LIKE '%/tmp/%' AND cmd NOT LIKE '%cat %' AND (cmd LIKE '%test%' OR cmd LIKE '%check%' OR cmd LIKE '%build%' OR cmd LIKE '%pytest%' OR cmd LIKE '%cargo %' OR cmd LIKE '%npm %' OR cmd LIKE '%tsc%' OR cmd LIKE '%odin check%') GROUP BY cmd ORDER BY MAX(created_at) DESC LIMIT 3;"
-    match Os.exec!("sqlite3", [sh2_db, sql_cmd]) {
-        Result.Ok(r) => {
-            if r.status == 0 {
-                for ln in Str.lines(r.stdout) {
-                    let t = Str.trim(ln)
-                    if t != "" {
-                        out = push(out, t)
-                    }
-                }
-            }
-        },
-        Result.Err(_) => {},
-    }
-    return out
+    let sql_cmd = "SELECT cmd FROM CommandRun WHERE cwd = '${escaped_root}' AND exit_code = 0 AND LENGTH(cmd) <= 120 AND cmd NOT LIKE '%/tmp/%' AND cmd NOT LIKE '%cat %' AND (cmd LIKE '%test%' OR cmd LIKE '%check%' OR cmd LIKE '%build%' OR cmd LIKE '%pytest%' OR cmd LIKE '%cargo %' OR cmd LIKE '%npm %' OR cmd LIKE '%tsc%' OR cmd LIKE '%odin check%') GROUP BY cmd ORDER BY MAX(created_at) DESC LIMIT 3"
+    return ast_db.query_str1!(sh2_db, sql_cmd)
 }
 
 fn _excerpt_around(content: str, line1: i64, max_lines: i64) -> str {
@@ -288,45 +266,26 @@ fn _load_yaad_memories!(root_dir: str, top_paths: [str], goal: str) -> [_YaadMem
     if !Fs.is_file!(yaad_db) {
         return out
     }
-    let sql_m = "SELECT id, trust, REPLACE(REPLACE(note, CHAR(10), ' '), '|', ' ') FROM Memory WHERE trust IN ('pinned','verified') ORDER BY id DESC LIMIT 40;"
-    let m_rows = match Os.exec!("sqlite3", [yaad_db, sql_m]) {
-        Result.Ok(r) => if r.status == 0 {
-            Str.lines(r.stdout)
-        } else {
-            []
-        },
-        Result.Err(_) => [],
-    }
+    let sql_m = "SELECT CAST(id AS TEXT), trust, REPLACE(REPLACE(note, CHAR(10), ' '), '|', ' ') FROM Memory WHERE trust IN ('pinned','verified') ORDER BY id DESC LIMIT 40"
+    let m_rows = ast_db.query_str3!(yaad_db, sql_m)
     if len(m_rows) == 0 {
         return out
     }
-    let sql_a = "SELECT mem_id, path, sha256 FROM MemoryAnchor;"
-    let a_rows = match Os.exec!("sqlite3", [yaad_db, sql_a]) {
-        Result.Ok(r) => if r.status == 0 {
-            Str.lines(r.stdout)
-        } else {
-            []
-        },
-        Result.Err(_) => [],
-    }
+    let sql_a = "SELECT CAST(mem_id AS TEXT), path, sha256 FROM MemoryAnchor"
+    let a_rows = ast_db.query_str3!(yaad_db, sql_a)
     var hash_cache: Map<str, str> = Map.new()
     let goal_low = Str.lower(goal)
-    for raw in m_rows {
-        let parts = Str.split(Str.trim(raw), "|")
-        if len(parts) < 3 {
-            continue
-        }
-        let mid = parts[0]
-        let trust = parts[1]
-        let note = parts[2]
+    for row in m_rows {
+        let mid = row.0
+        let trust = row.1
+        let note = row.2
         var anchors: [str] = []
         var stale = false
         var path_hit = false
         for ar in a_rows {
-            let ap = Str.split(Str.trim(ar), "|")
-            if len(ap) == 3 && ap[0] == mid {
-                let apath = ap[1]
-                let asha = ap[2]
+            if ar.0 == mid {
+                let apath = ar.1
+                let asha = ar.2
                 anchors = push(anchors, apath)
                 for tp in top_paths {
                     if tp == apath {
@@ -383,7 +342,6 @@ pub fn run_brief_json_with_touched!(cb: CachedBrain, root_dir: str, goal: str, t
     let t0 = Time.monotonic_ns!()
     let (entries, comps) = concept_brain.brief_rank_with_touched(cb.brain, goal, touched, top_k)
     let query_us = (Time.monotonic_ns!() - t0) / 1000
-    let verify_cmds = _load_sh2_verify_cmds!(root_dir)
     var top_paths: [str] = []
     for e in entries {
         top_paths = push(top_paths, e.path)
@@ -391,7 +349,10 @@ pub fn run_brief_json_with_touched!(cb: CachedBrain, root_dir: str, goal: str, t
     for t in touched {
         top_paths = push(top_paths, t)
     }
-    let yaad_mems = _load_yaad_memories!(root_dir, top_paths, goal)
+    let t_vcmds = spawn _load_sh2_verify_cmds!(root_dir)
+    let t_ymems = spawn _load_yaad_memories!(root_dir, top_paths, goal)
+    let verify_cmds = task_join!(t_vcmds)
+    let yaad_mems = task_join!(t_ymems)
     var entry_jsons: [str] = []
     var text_lines: [str] = ["dew brief — goal: \"${goal}\" (${cb.brain.n_files} files, ${query_us}us F32x4 SIMD)", "", "ENTRY POINTS (jump straight here instead of grepping):"]
     for idx in len(entries) {

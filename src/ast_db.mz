@@ -1370,3 +1370,55 @@ fn test_java_class_disambiguation_and_context_def!() -> void {
     // 3. rel_to_root normalizes leading ./ cleanly
     Test.assert_eq_str!(rel_to_root("./pkg_a/ClassA.java", tmp), "pkg_a/ClassA.java", "rel_to_root strips leading ./")
 }
+
+// Fast in-process SQLite query helpers (avoids spawning external `sqlite3` CLI processes).
+pub fn query_str1!(db_path: str, query: str) -> [str] {
+    var out: [str] = []
+    if !Fs.is_file!(db_path) {
+        return out
+    }
+    let db = match Db.open!(db_path) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return out,
+    }
+    let stmt = maza_db_prepare!(db, query)
+    while maza_db_step!(stmt) == 1 {
+        let s = Str.trim(maza_db_col_str(stmt, 0))
+        if s != "" {
+            out = push(out, s)
+        }
+    }
+    return out
+}
+
+pub fn query_str3!(db_path: str, query: str) -> [(str, str, str)] {
+    var out: [(str, str, str)] = []
+    if !Fs.is_file!(db_path) {
+        return out
+    }
+    let db = match Db.open!(db_path) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return out,
+    }
+    let stmt = maza_db_prepare!(db, query)
+    while maza_db_step!(stmt) == 1 {
+        out = push(out, (maza_db_col_str(stmt, 0), maza_db_col_str(stmt, 1), maza_db_col_str(stmt, 2)))
+    }
+    return out
+}
+
+pub fn query_edge_counts!(db_path: str, query: str) -> [(str, str, i64)] {
+    var out: [(str, str, i64)] = []
+    if !Fs.is_file!(db_path) {
+        return out
+    }
+    let db = match Db.open!(db_path) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return out,
+    }
+    let stmt = maza_db_prepare!(db, query)
+    while maza_db_step!(stmt) == 1 {
+        out = push(out, (maza_db_col_str(stmt, 0), maza_db_col_str(stmt, 1), maza_db_col_i64(stmt, 2)))
+    }
+    return out
+}

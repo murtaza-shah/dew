@@ -45,6 +45,7 @@ pub fn compute_flash_targets(buf: buffer.Buffer, scroll_row: i64, view_rows: i64
     // 1. Collect all match coordinates + forbidden next-char set (so typing a 2nd search char never hijacks a label!)
     var raw_matches: [(i64, i64, i64)] = [] // (dist_to_cursor, row, col)
     var forbidden: Set<str> = Set.new()
+    let q0 = Str.byte_at(qlow, 0)
     var r = lo
     while r < hi {
         let line = buf.lines[r]
@@ -52,21 +53,22 @@ pub fn compute_flash_targets(buf: buffer.Buffer, scroll_row: i64, view_rows: i64
         let llen = len(llow)
         var pos = 0
         while pos + qlen <= llen {
-            let tail = Str.substr(llow, pos, llen - pos)
-            let found = Str.find(tail, qlow)
-            if found < 0 {
+            let hit = Str.find_byte(llow, pos, q0)
+            if hit < 0 || hit + qlen > llen {
                 break
             }
-            let col = pos + found
-            let dist = _abs_i64(r - buf.cursor.row) * 100 + _abs_i64(col - buf.cursor.col)
-            raw_matches = push(raw_matches, (dist, r, col))
-            if col + qlen < llen {
-                let nxt_l = Str.substr(llow, col + qlen, 1)
-                let nxt_u = Str.upper(nxt_l)
-                forbidden = Set.add(forbidden, nxt_l)
-                forbidden = Set.add(forbidden, nxt_u)
+            if qlen == 1 || Str.substr(llow, hit, qlen) == qlow {
+                let col = hit
+                let dist = _abs_i64(r - buf.cursor.row) * 100 + _abs_i64(col - buf.cursor.col)
+                raw_matches = push(raw_matches, (dist, r, col))
+                if col + qlen < llen {
+                    let nxt_l = Str.substr(llow, col + qlen, 1)
+                    let nxt_u = Str.upper(nxt_l)
+                    forbidden = Set.add(forbidden, nxt_l)
+                    forbidden = Set.add(forbidden, nxt_u)
+                }
             }
-            pos = col + 1
+            pos = hit + 1
         }
         r += 1
     }
@@ -165,19 +167,21 @@ pub fn compute_search_matches(buf: buffer.Buffer, scroll_row: i64, view_rows: i6
         Result.Err(_) => {
             let qlow = Str.lower(query)
             let qlen = len(qlow)
+            let q0 = Str.byte_at(qlow, 0)
             var r = lo
             while r < hi {
                 let llow = Str.lower(buf.lines[r])
                 let llen = len(llow)
                 var pos = 0
                 while pos + qlen <= llen {
-                    let tail = Str.substr(llow, pos, llen - pos)
-                    let f = Str.find(tail, qlow)
-                    if f < 0 {
+                    let hit = Str.find_byte(llow, pos, q0)
+                    if hit < 0 || hit + qlen > llen {
                         break
                     }
-                    out = push(out, (r, pos + f, qlen))
-                    pos = pos + f + 1
+                    if qlen == 1 || Str.substr(llow, hit, qlen) == qlow {
+                        out = push(out, (r, hit, qlen))
+                    }
+                    pos = hit + 1
                 }
                 r += 1
             }

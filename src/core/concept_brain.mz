@@ -236,51 +236,163 @@ fn _path_role_factor(p_low: str) -> f64 {
     return 1.0
 }
 
-fn _extract_unique_tokens(text: str, max_chars: i64, max_toks: i64) -> [str] {
-    let n = Math.min_i64(len(text), max_chars)
-    var seen: Map<str, bool> = Map.new()
-    var out: [str] = []
-    var start = -1
-    var i = 0
-    while i <= n {
-        let b = if i < n {
-            Str.byte_at(text, i)
-        } else {
-            0
+// 16-byte U8x16 SIMD scan to find the next alphanumeric byte ([a-zA-Z0-9]) at or after `start` (returns `limit` if none).
+@no_alloc
+@unchecked
+fn _simd_next_alnum(b: U8Buf, start: i64, limit: i64) -> i64 {
+    var pos = start
+    while pos + 16 <= limit {
+        let chunk = Simd.u8x16_load16(b, pos)
+        let m_lo = Simd.u8x16_in_range_mask(chunk, 97, 122)
+        let m_hi = Simd.u8x16_in_range_mask(chunk, 65, 90)
+        let m_dg = Simd.u8x16_in_range_mask(chunk, 48, 57)
+        let mask = Math.bit_or(Math.bit_or(m_lo, m_hi), m_dg)
+        if mask != 0 {
+            return pos + Math.ctz(mask)
         }
-        let is_upper = b >= 65 && b <= 90
-        let prev_lower = i > 0 && start >= 0 && Str.byte_at(text, i - 1) >= 97 && Str.byte_at(text, i - 1) <= 122
-        if _is_alnum(b) {
-            if start >= 0 && is_upper && prev_lower {
-                let tok = Str.lower(Str.substr(text, start, i - start))
-                if !_is_stopword(tok) && !Map.has(seen, tok) {
-                    seen = Map.set(seen, tok, true)
-                    out = push(out, tok)
-                    if len(out) >= max_toks {
-                        return out
-                    }
-                }
-                start = i
-            } else if start < 0 {
-                start = i
-            }
-        } else if start >= 0 {
-            let tlen = i - start
-            if tlen >= 2 && tlen <= 32 {
-                let tok = Str.lower(Str.substr(text, start, tlen))
-                if !_is_stopword(tok) && !Map.has(seen, tok) {
-                    seen = Map.set(seen, tok, true)
-                    out = push(out, tok)
-                    if len(out) >= max_toks {
-                        return out
-                    }
-                }
-            }
-            start = -1
+        pos += 16
+    }
+    while pos < limit {
+        let c = Buf.u8_get(b, pos)
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+            return pos
         }
+        pos += 1
+    }
+    return limit
+}
+
+// Zero-allocation lowercasing FNV-1a hash directly over U8Buf[start..end].
+@no_alloc
+@unchecked
+fn _fnv1a_buf(b: U8Buf, start: i64, end: i64, seed: i64) -> i64 {
+    var h = Math.bit_xor(2166136261, seed)
+    var i = start
+    while i < end {
+        var c = Buf.u8_get(b, i)
+        if c >= 65 && c <= 90 {
+            c += 32
+        }
+        h = Math.bit_xor(h, c)
+        h = Math.bit_and(h * 16777619, 2147483647)
         i += 1
     }
+    return h
+}
+
+// Zero-allocation stopword filter via precomputed FNV-1a (seed=17) hashes using Maza OR-pattern switch.
+@no_alloc
+fn _is_stopword_h1(h: i64) -> bool {
+    return match h {
+        38981661 | 65232821 | 116246063 | 125802695 | 159971469 | 247624796 | 275404709 | 282258845 | 363831052 | 492961238 | 502785967 | 504478050 | 535355467 | 538720020 | 552811687 | 555033937 | 558679654 | 592814329 | 653524661 | 662851164 | 728171366 | 758619043 | 781510024 | 788656947 | 906806153 | 985577195 | 996406139 | 1074415000 | 1120135143 | 1143169791 | 1243030773 | 1326196956 | 1416505005 | 1464742198 | 1505703297 | 1533570996 | 1624747555 | 1630377988 | 1653480324 | 1698734436 | 1717237708 | 1733150191 | 1798686549 | 1804903815 | 1823229198 | 1825641959 | 1845629346 | 1851498950 | 1867236629 | 1885736107 | 1974189593 | 2010024938 | 2011618530 | 2042577328 | 2087587014 => true,
+        _ => false,
+    }
+}
+
+// Zero-allocation F32Buf embedding update for token bytes b[start..end] and its 4-grams.
+@no_alloc
+@unchecked
+@fast_math
+fn _add_tok_buf(buf: F32Buf, off: i64, b: U8Buf, start: i64, end: i64, w: f64, with_ngrams: bool) {
+    let tlen = end - start
+    if tlen <= 2 {
+        return
+    }
+    let h1 = _fnv1a_buf(b, start, end, 17)
+    if tlen <= 8 && _is_stopword_h1(h1) {
+        return
+    }
+    let i1 = Math.bit_and(h1, DIM - 1)
+    let s1 = if Math.bit_and(Math.ushr(h1, 8), 1) == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+    Buf.f32_set(buf, off + i1, Buf.f32_get(buf, off + i1) + w * s1)
+    let h2 = _fnv1a_buf(b, start, end, 9137)
+    let i2 = Math.bit_and(h2, DIM - 1)
+    let s2 = if Math.bit_and(Math.ushr(h2, 9), 1) == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+    Buf.f32_set(buf, off + i2, Buf.f32_get(buf, off + i2) + (w * 0.65) * s2)
+    if with_ngrams && tlen >= 4 && tlen <= 20 {
+        var gi = 0
+        while gi + 4 <= tlen {
+            let hg = _fnv1a_buf(b, start + gi, start + gi + 4, 4241)
+            let ig = Math.bit_and(hg, DIM - 1)
+            let sg = if Math.bit_and(Math.ushr(hg, 10), 1) == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+            Buf.f32_set(buf, off + ig, Buf.f32_get(buf, off + ig) + (w * 0.30) * sg)
+            gi += 2
+        }
+    }
+}
+
+fn _extract_unique_tokens_buf(ub: U8Buf, limit: i64, max_toks: i64) -> [str] {
+    let n = Math.min_i64(Buf.u8_len(ub), limit)
+    if n <= 0 {
+        return []
+    }
+    var seen: Map<str, bool> = Map.new()
+    var out: [str] = []
+    var i = _simd_next_alnum(ub, 0, n)
+    while i < n {
+        let start = i
+        var prev_lower = false
+        while i < n {
+            let c = Buf.u8_get(ub, i)
+            let is_upper = c >= 65 && c <= 90
+            let is_lower = c >= 97 && c <= 122
+            let is_digit = c >= 48 && c <= 57
+            if !is_upper && !is_lower && !is_digit {
+                break
+            }
+            if i > start && is_upper && prev_lower {
+                break
+            }
+            prev_lower = is_lower
+            i += 1
+        }
+        let tlen = i - start
+        if tlen >= 3 && tlen <= 32 {
+            let h1 = _fnv1a_buf(ub, start, i, 17)
+            if tlen > 8 || !_is_stopword_h1(h1) {
+                let tok = Str.lower(Buf.u8_to_str(ub, start, tlen))
+                if !Map.has(seen, tok) {
+                    seen = Map.set(seen, tok, true)
+                    out = push(out, tok)
+                    if len(out) >= max_toks {
+                        return out
+                    }
+                }
+            }
+        }
+        if i < n {
+            let nc = Buf.u8_get(ub, i)
+            if !((nc >= 65 && nc <= 90) || (nc >= 97 && nc <= 122) || (nc >= 48 && nc <= 57)) {
+                i = _simd_next_alnum(ub, i + 1, n)
+            }
+        }
+    }
     return out
+}
+
+fn _extract_unique_tokens(text: str, max_chars: i64, max_toks: i64) -> [str] {
+    let n = Math.min_i64(len(text), max_chars)
+    if n <= 0 {
+        return []
+    }
+    let slice = if len(text) > n {
+        Str.substr(text, 0, n)
+    } else {
+        text
+    }
+    return _extract_unique_tokens_buf(Buf.u8_from_str(slice), n, max_toks)
 }
 
 fn _fnv1a(s: str, seed: i64) -> i64 {
@@ -334,36 +446,55 @@ fn _is_alnum(b: i64) -> bool {
     return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
 }
 
+@no_alloc
+@unchecked
+fn _embed_tokens_buf(buf: F32Buf, off: i64, ub: U8Buf, limit: i64, w: f64, with_ngrams: bool) {
+    let n = Math.min_i64(Buf.u8_len(ub), limit)
+    if n <= 0 {
+        return
+    }
+    var i = _simd_next_alnum(ub, 0, n)
+    while i < n {
+        let start = i
+        var prev_lower = false
+        while i < n {
+            let c = Buf.u8_get(ub, i)
+            let is_upper = c >= 65 && c <= 90
+            let is_lower = c >= 97 && c <= 122
+            let is_digit = c >= 48 && c <= 57
+            if !is_upper && !is_lower && !is_digit {
+                break
+            }
+            if i > start && is_upper && prev_lower {
+                break
+            }
+            prev_lower = is_lower
+            i += 1
+        }
+        let tlen = i - start
+        if tlen >= 3 && tlen <= 32 {
+            _add_tok_buf(buf, off, ub, start, i, w, with_ngrams)
+        }
+        if i < n {
+            let nc = Buf.u8_get(ub, i)
+            if !((nc >= 65 && nc <= 90) || (nc >= 97 && nc <= 122) || (nc >= 48 && nc <= 57)) {
+                i = _simd_next_alnum(ub, i + 1, n)
+            }
+        }
+    }
+}
+
 fn _embed_tokens(buf: F32Buf, off: i64, text: str, w: f64, max_chars: i64, with_ngrams: bool) {
     let n = Math.min_i64(len(text), max_chars)
-    var start = -1
-    var i = 0
-    while i <= n {
-        let b = if i < n {
-            Str.byte_at(text, i)
-        } else {
-            0
-        }
-        let is_upper = b >= 65 && b <= 90
-        let prev_lower = i > 0 && start >= 0 && Str.byte_at(text, i - 1) >= 97 && Str.byte_at(text, i - 1) <= 122
-        if _is_alnum(b) {
-            if start >= 0 && is_upper && prev_lower {
-                _add_tok(buf, off, Str.lower(Str.substr(text, start, i - start)), w, with_ngrams)
-                start = i
-            } else if start < 0 {
-                start = i
-            }
-        } else {
-            if start >= 0 {
-                let tlen = i - start
-                if tlen >= 2 && tlen <= 32 {
-                    _add_tok(buf, off, Str.lower(Str.substr(text, start, tlen)), w, with_ngrams)
-                }
-                start = -1
-            }
-        }
-        i += 1
+    if n <= 0 {
+        return
     }
+    let slice = if len(text) > n {
+        Str.substr(text, 0, n)
+    } else {
+        text
+    }
+    _embed_tokens_buf(buf, off, Buf.u8_from_str(slice), n, w, with_ngrams)
 }
 
 pub fn file_stem(p: str) -> str {
@@ -409,10 +540,21 @@ pub fn register_file(b: ConceptBrain, rel_path: str, content: str) -> (ConceptBr
     _embed_tokens(b.path_emb, off, stem, 2.5, 128, true)
     _simd_norm_inplace(b.path_emb, off)
     let scan_n = Math.min_i64(len(content), 16384)
+    let bm25_n = Math.min_i64(len(content), 24000)
     let head_n = Math.min_i64(len(content), 2048)
     let head = Str.lower(Str.substr(content, 0, head_n))
+    let content_ub = if bm25_n > 0 {
+        let pref = if len(content) > bm25_n {
+            Str.substr(content, 0, bm25_n)
+        } else {
+            content
+        }
+        Buf.u8_from_str(pref)
+    } else {
+        Buf.u8_new(0)
+    }
     if scan_n > 0 {
-        _embed_tokens(b.raw_tf, off, content, 1.0, scan_n, false)
+        _embed_tokens_buf(b.raw_tf, off, content_ub, scan_n, 1.0, false)
     }
     for d in DIM {
         if Math.abs_f64(b.raw_tf[off + d]) > 0.001 {
@@ -421,7 +563,7 @@ pub fn register_file(b: ConceptBrain, rel_path: str, content: str) -> (ConceptBr
     }
     // Pure exact BM25 inverted postings (path + up to 240 unique body tokens)
     let ptoks = _extract_unique_tokens(rel_path + " " + stem, 512, 32)
-    let btoks = _extract_unique_tokens(content, 24000, 240)
+    let btoks = _extract_unique_tokens_buf(content_ub, bm25_n, 240)
     var pp = b.path_postings
     var bp = b.body_postings
     var dfm = b.tok_df
