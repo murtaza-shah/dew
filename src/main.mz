@@ -767,7 +767,13 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                 let text = buffer.to_text(ed.ctx.buf)
                 match Fs.write_file!(target, text) {
                     Result.Ok(bytes) => {
-                        let msg = "\"${target}\" ${buffer.line_count(ed.ctx.buf)}L, ${bytes}B written"
+                        let ripple = lsp_client.ncm_on_save!(lsp_mgr, root_dir, target, text)
+                        let ripple_sfx = if ripple != "" {
+                            " · ${ripple}"
+                        } else {
+                            ""
+                        }
+                        let msg = "\"${target}\" ${buffer.line_count(ed.ctx.buf)}L, ${bytes}B written${ripple_sfx}"
                         let next_ed = _send_or_keep(ed, modal.EditorEvent.MarkSaved(target, msg))
                         lsp_client.did_save!(lsp_mgr, target, text)
                         _trigger_ts_parse!(ts_opt, target, text, bus)
@@ -796,6 +802,7 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
                 let text = buffer.to_text(ed.ctx.buf)
                 match Fs.write_file!(target, text) {
                     Result.Ok(_) => {
+                        let _ = lsp_client.ncm_on_save!(lsp_mgr, root_dir, target, text)
                         lsp_client.did_save!(lsp_mgr, target, text)
                         (_send_or_keep(ed, modal.EditorEvent.ForceQuit), authors, ts_hl)
                     },
@@ -1191,7 +1198,8 @@ fn _handle_shell_action!(ed: modal.Editor, authors: Map<i64, str>, ts_hl: Map<i6
             } else {
                 ast_db.lookup_completion_symbols!(root_dir, prefix)
             }
-            (_send_or_keep(ed, modal.EditorEvent.ShowCompletions(items)), authors, ts_hl)
+            let ranked = lsp_client.ncm_rerank_completions!(lsp_mgr, root_dir, ed.ctx.buf.path, buffer.to_text(ed.ctx.buf), ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col, items)
+            (_send_or_keep(ed, modal.EditorEvent.ShowCompletions(ranked)), authors, ts_hl)
         },
         modal.ShellAction.RenameSymbol(new_name) => {
             if lsp_client.request_rename!(lsp_mgr, ed.ctx.buf.path, ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col, new_name) {
@@ -1601,7 +1609,8 @@ fn _drain_bg_events!(ed_in: modal.Editor, authors_in: Map<i64, str>, ts_hl_in: M
                 ts_hl = hl2
             },
             async_jobs.BgEvent.LspCompletions(items) => {
-                ed = _send_or_keep(ed, modal.EditorEvent.ShowCompletions(items))
+                let ranked = lsp_client.ncm_rerank_completions!(lsp_mgr, root_dir, ed.ctx.buf.path, buffer.to_text(ed.ctx.buf), ed.ctx.buf.cursor.row, ed.ctx.buf.cursor.col, items)
+                ed = _send_or_keep(ed, modal.EditorEvent.ShowCompletions(ranked))
             },
             async_jobs.BgEvent.LspRename(info) => {
                 ed = _apply_workspace_edits!(ed, info.0, info.1, root_dir, lsp_mgr, ts_opt, bus)
