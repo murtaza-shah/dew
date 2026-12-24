@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.29)'
+        description: 'Release tag (e.g. v0.0.30)'
         required: true
-        default: 'v0.0.29'
+        default: 'v0.0.30'
 
 permissions: {}
 
 env:
   MAZA_REPO: murtaza-shah/maza
-  MAZA_RELEASE: v0.0.24
+  MAZA_RELEASE: v0.0.27
 
 jobs:
   build:
@@ -28,13 +28,13 @@ jobs:
         include:
           - os: macos-latest
             target: macos-arm64
-            maza_sha256: 05c165c59f6291869dcc4510622e69903f1fb113e32350915c6942fd74ecb2ba
+            maza_sha256: 57f0759a21fcae1df492585dabfa87540b40d715040aeb6675b7d9050e565631
           - os: ubuntu-latest
             target: linux-amd64
-            maza_sha256: 814dd8f4d12bd12bbba974273aef6fdbe936e0e7ee664cb45e7c73b88f549b23
+            maza_sha256: ef159b048b3cc2099182ab9ae943de9e01a96d69aa9515c9d8b6600aae7d059e
           - os: ubuntu-24.04-arm
             target: linux-arm64
-            maza_sha256: b4888a3ec9abfce534463b3fb99cc4ba0f817078a7ea946f38ed3c4c53d08639
+            maza_sha256: ac9e47b67270ead93897a94833810678589bac29c5d663191806dd0bbffd842a
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
 
@@ -52,12 +52,12 @@ jobs:
 
       - name: Download & verify Maza compiler (${{ matrix.target }})
         env:
-          GH_TOKEN: ${{ secrets.MAZA_GH_TOKEN }}
+          GH_TOKEN: ${{ secrets.TAZA_GH_TOKEN }}
           TARGET: ${{ matrix.target }}
           EXPECTED_SHA256: ${{ matrix.maza_sha256 }}
         run: |
           if [ -z "${GH_TOKEN}" ]; then
-            echo "error: set repository secret MAZA_GH_TOKEN (Contents: Read-only PAT for ${MAZA_REPO})"
+            echo "error: set repository secret TAZA_GH_TOKEN (Contents: Read-only PAT for ${MAZA_REPO})"
             exit 1
           fi
           archive="maza-${MAZA_RELEASE}-${TARGET}.tar.gz"
