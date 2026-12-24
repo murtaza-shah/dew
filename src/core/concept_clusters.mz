@@ -1,0 +1,342 @@
+import core.concept_brain
+import std.Buf
+import std.Map
+import std.Math
+import std.Ml
+import std.Ml.Kmeans
+import std.Str
+
+// Pure Spherical K-Means Repository Clustering & Diff Blast-Radius Analysis (powered by `std.Ml.Kmeans`).
+// Strictly pure: zero I/O, zero SQL, zero spawn (satisfies maza.toml `core-is-pure`).
+// Strictly opt-in: invoked only by `dew map` or when callers pass `--clusters` / `include_clusters=true`.
+pub struct RepoCluster {
+    id: i64,
+    label: str,
+    hub: str,
+    member_count: i64,
+    members: [str],
+    avg_sim: f64,
+}
+
+pub struct ClusterOutlier {
+    path: str,
+    cluster_id: i64,
+    cluster_label: str,
+    dist: f64,
+}
+
+pub struct RepoMap {
+    k: i64,
+    n_files: i64,
+    inertia: f64,
+    clusters: [RepoCluster],
+    outliers: [ClusterOutlier],
+    file_cluster: Map<str, i64>,
+    cluster_labels: Map<i64, str>,
+    file_dist: Map<str, f64>,
+}
+
+pub struct ClusterCount {
+    cluster_id: i64,
+    label: str,
+    count: i64,
+}
+
+pub struct BlastRadius {
+    domains_touched: i64,
+    total_domains: i64,
+    scope_label: str, // "focused" | "cross-cutting" | "wide"
+    cluster_counts: [ClusterCount],
+    isolated_files: [str],
+}
+
+fn _is_generic_tok(t: str) -> bool {
+    return t == "src" || t == "lib" || t == "mod" || t == "main" || t == "index" || t == "init" || t == "util" || t == "utils" || t == "test" || t == "tests" || len(t) < 2
+}
+
+// Auto-generate a concise human-readable domain label (top 2-3 frequent stem/dir tokens in cluster).
+fn _label_cluster(b: concept_brain.ConceptBrain, member_ids: [i64]) -> str {
+    var freq: Map<str, i64> = Map.new()
+    for fid in member_ids {
+        let stem = b.id_to_stem[fid]
+        let dir = b.id_to_dir[fid]
+        for tok in Ml.tokenize(stem, 4) {
+            if !_is_generic_tok(tok) {
+                freq = Map.set(freq, tok, Map.get_or(freq, tok, 0) + 2)
+            }
+        }
+        for tok in Ml.tokenize(dir, 3) {
+            if !_is_generic_tok(tok) {
+                freq = Map.set(freq, tok, Map.get_or(freq, tok, 0) + 1)
+            }
+        }
+    }
+    let ents = Map.entries(freq)
+    if len(ents) == 0 {
+        if len(member_ids) > 0 {
+            return b.id_to_stem[member_ids[0]]
+        }
+        return "misc"
+    }
+    var picked: [str] = []
+    let want = Math.min_i64(len(ents), 3)
+    for _r in want {
+        var best_k = ""
+        var best_v = -1
+        for e in ents {
+            var used = false
+            for p in picked {
+                if p == e.0 {
+                    used = true
+                    break
+                }
+            }
+            if !used && e.1 > best_v {
+                best_v = e.1
+                best_k = e.0
+            }
+        }
+        if best_k != "" {
+            picked = push(picked, best_k)
+        }
+    }
+    return Str.join(picked, " / ")
+}
+
+// Cluster all indexed files in `ConceptBrain` using Spherical K-Means (`std.Ml.Kmeans`, cosine similarity).
+// If `k_req <= 0`, picks `clamp(round(sqrt(n_files / 2)), 2, 10)` automatically.
+@unchecked
+@fast_math
+pub fn cluster_repo(b: concept_brain.ConceptBrain, k_req: i64) -> RepoMap {
+    let n = b.n_files
+    let empty_fc: Map<str, i64> = Map.new()
+    let empty_cl: Map<i64, str> = Map.new()
+    let empty_fd: Map<str, f64> = Map.new()
+    if n <= 0 {
+        return RepoMap {
+            k: 0,
+            n_files: 0,
+            inertia: 0.0,
+            clusters: [],
+            outliers: [],
+            file_cluster: empty_fc,
+            cluster_labels: empty_cl,
+            file_dist: empty_fd,
+        }
+    }
+    var k = k_req
+    if k <= 0 {
+        let auto_k = Math.f64_to_i64(Math.sqrt(Math.i64_to_f64(n) * 0.5) + 0.5)
+        k = Math.max_i64(2, Math.min_i64(10, auto_k))
+    }
+    k = Math.max_i64(1, Math.min_i64(k, n))
+    // Build blended unit-norm file concept matrix (code TF-IDF + path structure + residual)
+    // Works on day 1 with zero git history and improves as commits enrich file_res!
+    let dim = concept_brain.DIM
+    let vecs = Buf.f32_new(n * dim)
+    for fid in n {
+        let off = fid * dim
+        Ml.vec_add_scaled(vecs, off, b.code_emb, off, 0.72, dim)
+        Ml.vec_add_scaled(vecs, off, b.path_emb, off, 0.28, dim)
+        Ml.vec_add_scaled(vecs, off, b.file_res, off, 0.25, dim)
+        Ml.vec_norm(vecs, off, dim)
+    }
+    var cfg = Kmeans.default_config(k, dim)
+    cfg.spherical = true
+    cfg.init_plus_plus = true
+    cfg.max_iters = 35
+    cfg.seed = 42
+    let model = Kmeans.fit(vecs, n, cfg)
+    // Assign every file + record cosine distance to its cluster centroid
+    var assigns: [i64] = []
+    var dists: [f64] = []
+    var file_cluster: Map<str, i64> = Map.new()
+    var file_dist: Map<str, f64> = Map.new()
+    for fid in n {
+        let ar = Kmeans.predict_dist(model, vecs, fid * dim)
+        let path = b.id_to_file[fid]
+        assigns = push(assigns, ar.cluster)
+        dists = push(dists, ar.dist)
+        file_cluster = Map.set(file_cluster, path, ar.cluster)
+        file_dist = Map.set(file_dist, path, ar.dist)
+    }
+    // Assemble each cluster: label, hub file (lowest cosine dist), sorted members, avg similarity
+    var clusters: [RepoCluster] = []
+    var cluster_labels: Map<i64, str> = Map.new()
+    for cid in model.k {
+        var mids: [i64] = []
+        var sim_sum = 0.0
+        var hub = ""
+        var hub_d = 999.0
+        for fid in n {
+            if assigns[fid] == cid {
+                mids = push(mids, fid)
+                let d = dists[fid]
+                sim_sum += 1.0 - d
+                if d < hub_d {
+                    hub_d = d
+                    hub = b.id_to_file[fid]
+                }
+            }
+        }
+        if len(mids) == 0 {
+            continue
+        }
+        let lbl = _label_cluster(b, mids)
+        cluster_labels = Map.set(cluster_labels, cid, lbl)
+        // Order members closest-to-centroid first (hub first, bridges last)
+        var ordered_paths: [str] = []
+        let cap_m = Math.min_i64(len(mids), 16)
+        for _r in cap_m {
+            var best_j = -1
+            var best_d = 999.0
+            for j in len(mids) {
+                let p = b.id_to_file[mids[j]]
+                var used = false
+                for op in ordered_paths {
+                    if op == p {
+                        used = true
+                        break
+                    }
+                }
+                if !used && dists[mids[j]] < best_d {
+                    best_d = dists[mids[j]]
+                    best_j = j
+                }
+            }
+            if best_j >= 0 {
+                ordered_paths = push(ordered_paths, b.id_to_file[mids[best_j]])
+            }
+        }
+        clusters = push(clusters, RepoCluster {
+            id: cid,
+            label: lbl,
+            hub: hub,
+            member_count: len(mids),
+            members: ordered_paths,
+            avg_sim: sim_sum / Math.i64_to_f64(len(mids)),
+        })
+    }
+    // Collect top 5 bridge / outlier files (highest cosine distance to their assigned centroid)
+    var outliers: [ClusterOutlier] = []
+    let want_out = Math.min_i64(n, 5)
+    for _r in want_out {
+        var best_f = -1
+        var best_d = 0.35 // only report genuine bridge/outlier files
+        for fid in n {
+            let p = b.id_to_file[fid]
+            var used = false
+            for o in outliers {
+                if o.path == p {
+                    used = true
+                    break
+                }
+            }
+            if !used && dists[fid] > best_d {
+                best_d = dists[fid]
+                best_f = fid
+            }
+        }
+        if best_f >= 0 {
+            let cid = assigns[best_f]
+            outliers = push(outliers, ClusterOutlier {
+                path: b.id_to_file[best_f],
+                cluster_id: cid,
+                cluster_label: Map.get_or(cluster_labels, cid, "C${cid}"),
+                dist: best_d,
+            })
+        }
+    }
+    return RepoMap {
+        k: len(clusters),
+        n_files: n,
+        inertia: model.inertia,
+        clusters: clusters,
+        outliers: outliers,
+        file_cluster: file_cluster,
+        cluster_labels: cluster_labels,
+        file_dist: file_dist,
+    }
+}
+
+// Compute semantic blast radius of a set of edited files against the repo's Spherical K-Means map.
+pub fn compute_blast_radius(rmap: RepoMap, edited_paths: [str]) -> BlastRadius {
+    var counts: Map<i64, i64> = Map.new()
+    var single_owner: Map<i64, str> = Map.new()
+    for p in edited_paths {
+        match Map.get(rmap.file_cluster, p) {
+            Option.Some(cid) => {
+                let nxt = Map.get_or(counts, cid, 0) + 1
+                counts = Map.set(counts, cid, nxt)
+                if nxt == 1 {
+                    single_owner = Map.set(single_owner, cid, p)
+                }
+            },
+            Option.None => {},
+        }
+    }
+    var ccs: [ClusterCount] = []
+    var max_cnt = 0
+    for e in Map.entries(counts) {
+        let cid = e.0
+        let cnt = e.1
+        if cnt > max_cnt {
+            max_cnt = cnt
+        }
+        ccs = push(ccs, ClusterCount {
+            cluster_id: cid,
+            label: Map.get_or(rmap.cluster_labels, cid, "C${cid}"),
+            count: cnt,
+        })
+    }
+    let touched = len(ccs)
+    let scope = if touched <= 1 {
+        "focused"
+    } else if touched == 2 {
+        "cross-cutting"
+    } else {
+        "wide"
+    }
+    // Flag isolated 1-file touches in secondary clusters when the diff has a main cluster (>= 2 files)
+    var isolated: [str] = []
+    if touched >= 2 && max_cnt >= 2 {
+        for cc in ccs {
+            if cc.count == 1 {
+                let p = Map.get_or(single_owner, cc.cluster_id, "")
+                if p != "" {
+                    isolated = push(isolated, p)
+                }
+            }
+        }
+    }
+    return BlastRadius {
+        domains_touched: touched,
+        total_domains: rmap.k,
+        scope_label: scope,
+        cluster_counts: ccs,
+        isolated_files: isolated,
+    }
+}
+
+// ---------- Pure Verification ----------
+expect {
+    var b = concept_brain.brain_new()
+    let (b1, _) = concept_brain.register_file(b, "src/parser.mz", "fn parse_token lex_ast syntax_node")
+    let (b2, _) = concept_brain.register_file(b1, "src/lexer.mz", "fn lex_token scan_syntax parser_ident")
+    let (b3, _) = concept_brain.register_file(b2, "src/shader.mz", "fn wgsl_fragment gpu_vec4 shader_compile")
+    let (b4, _) = concept_brain.register_file(b3, "src/gpu.mz", "fn gpu_vec4 wgsl_compute shader_sample")
+    let (b5, _) = concept_brain.register_file(b4, "src/http.mz", "fn http_serve router_auth session_cookie")
+    let (b6, _) = concept_brain.register_file(b5, "src/auth.mz", "fn auth_session http_cookie router_login")
+    b = b6
+    concept_brain.refresh_idf(b)
+    let rmap = cluster_repo(b, 3)
+    let c_parse = Map.get_or(rmap.file_cluster, "src/parser.mz", -1)
+    let c_lex = Map.get_or(rmap.file_cluster, "src/lexer.mz", -1)
+    let c_shader = Map.get_or(rmap.file_cluster, "src/shader.mz", -1)
+    let c_gpu = Map.get_or(rmap.file_cluster, "src/gpu.mz", -1)
+    let c_http = Map.get_or(rmap.file_cluster, "src/http.mz", -1)
+    let c_auth = Map.get_or(rmap.file_cluster, "src/auth.mz", -1)
+    let br_focused = compute_blast_radius(rmap, ["src/parser.mz", "src/lexer.mz"])
+    let br_sprawl = compute_blast_radius(rmap, ["src/parser.mz", "src/lexer.mz", "src/auth.mz"])
+    rmap.k == 3 && c_parse == c_lex && c_shader == c_gpu && c_http == c_auth && c_parse != c_shader && c_parse != c_http && br_focused.scope_label == "focused" && br_sprawl.domains_touched == 2 && len(br_sprawl.isolated_files) == 1 && br_sprawl.isolated_files[0] == "src/auth.mz"
+}

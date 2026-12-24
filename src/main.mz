@@ -3071,7 +3071,10 @@ fn run!() -> Result<i64, str> {
     if len(raw_args) >= 2 && raw_args[1] == "surprise" && !Fs.is_file!("surprise") {
         return concept.run_surprise_cli!(raw_args)
     }
-    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Maza (subcommands: mcp, check, run, trust, hash, ts, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, brief, surprise, --maza-init)")
+    if len(raw_args) >= 2 && raw_args[1] == "map" && !Fs.is_file!("map") {
+        return concept.run_map_cli!(raw_args)
+    }
+    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Maza (subcommands: mcp, check, run, trust, hash, ts, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, brief, surprise, map, --maza-init)")
         |> Cli.version(DEW_VERSION)
         |> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
         |> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")

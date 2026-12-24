@@ -506,6 +506,7 @@ fn _tool_brief!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str
     let root = _resolve_root!(env, args)?
     let top_k = Json.i64_or(args, "top_k", 5)
     let include_excerpts = Json.bool_or(args, "include_excerpts", false)
+    let include_clusters = Json.bool_or(args, "include_clusters", false)
     let reindex = Json.bool_or(args, "reindex", false)
     var touched: [str] = []
     if Json.has(args, "touched") {
@@ -523,7 +524,7 @@ fn _tool_brief!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str
         let _ = _get_ts!(env, root, true, true)
     }
     let cb = _get_brain!(env, root, reindex)
-    let (j, _) = concept.run_brief_json_with_touched!(cb, root, goal, touched, top_k, include_excerpts)
+    let (j, _) = concept.run_brief_json_opts!(cb, root, goal, touched, top_k, include_excerpts, include_clusters)
     return Result.Ok(Mcp.json_result(j))
 }
 
@@ -532,15 +533,26 @@ fn _tool_review_surprise!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolR
     let goal = Str.trim(Json.str_or(args, "goal", ""))
     let git_ref = Str.trim(Json.str_or(args, "ref", ""))
     let staged = Json.bool_or(args, "staged", false)
+    let include_clusters = Json.bool_or(args, "include_clusters", false)
     let reindex = Json.bool_or(args, "reindex", false)
     let cb = _get_brain!(env, root, reindex)
-    let (j, _) = concept.run_surprise_json!(cb, root, goal, git_ref, staged, [])
+    let (j, _) = concept.run_surprise_json_opts!(cb, root, goal, git_ref, staged, [], include_clusters)
+    return Result.Ok(Mcp.json_result(j))
+}
+
+fn _tool_map!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let root = _resolve_root!(env, args)?
+    let k_req = Json.i64_or(args, "k", 0)
+    let reindex = Json.bool_or(args, "reindex", false)
+    let cb = _get_brain!(env, root, reindex)
+    let (j, _) = concept.run_map_json!(cb, k_req)
     return Result.Ok(Mcp.json_result(j))
 }
 
 pub struct McpFeatureOpts {
     enable_brief: bool,
     enable_surprise: bool,
+    enable_map: bool,
 }
 
 // ==================== SERVER CONSTRUCTION & CLI ENTRY ====================
@@ -563,8 +575,9 @@ pub fn build_server_with_opts!(cli_root: str, opts: McpFeatureOpts) -> Mcp.Serve
     let hash_schema = Mcp.object_schema([Mcp.prop_str_array("paths", "File paths or glob patterns to semantically hash (ignores comments & formatting).", false), Mcp.prop_str_array("symbols", "Symbol specs ('file::sym' or 'sym') to hash with transitive callees.", false), Mcp.prop_str_array("ignore", "Extra glob patterns to skip.", false), Mcp.prop_int("depth", "Callee depth for symbols mode (default: 6).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let verify_schema = Mcp.object_schema([Mcp.prop_str_enum("mode", "Verification oracle mode.", ["pbt", "mbt", "mutate"], true), Mcp.prop_str("target", "Optional single [[pbt]]/[[mbt]] target name.", false), Mcp.prop_str_array("targets", "Optional file/dir/symbol targets for mutate (default: git diff vs HEAD).", false), Mcp.prop_str("cmd", "Optional test command override for mutate.", false), Mcp.prop_str("ref", "Git ref for mutate diff scope (default: 'HEAD').", false), Mcp.prop_bool("all", "Mutate all source files instead of git diff (default: false).", false), Mcp.prop_bool("dry_run", "List mutants without running tests (default: false).", false), Mcp.prop_int("max_mutants", "Cap mutants evaluated in mutate mode (default: 40).", false), Mcp.prop_int("cases", "Override case count for pbt/mbt.", false), Mcp.prop_int("seed", "Deterministic seed for pbt/mbt.", false), Mcp.prop_int("jobs", "Parallel workers for mutate (default: 4).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let eval_schema = Mcp.object_schema([Mcp.prop_str("code", "Pure query function or body (`def query(ctx: dew_sdk.CheckCtx) -> str:` in Pythonic dialect, or `fn query(ctx: dew_sdk.CheckCtx) -> str` in Maza). Read dew://sdk for API details.", true), Mcp.prop_str_enum("dialect", "Syntax dialect for code (default: auto-detect).", ["auto", "python", "maza"], false), Mcp.prop_str_array("files", "Optional file paths or globs to expose via dew_sdk.file_text(ctx, path).", false), Mcp.prop_bool("include_graph", "Populate ctx.graph from the polyglot AST index (default: true).", false), Mcp.prop_bool("include_diff", "Populate ctx.diff from semantic git diff vs HEAD (default: false).", false), Mcp.prop_int("max_steps", "VM instruction gas budget (default: 10000000, max: 50000000).", false), Mcp.prop_bool("reindex", "Force re-index before snapshotting graph (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
-    let brief_schema = Mcp.object_schema([Mcp.prop_str("goal", "Task or feature goal to orient on (e.g. 'add rate-limiting auth middleware').", true), Mcp.prop_str_array("touched", "Optional relative file paths already edited/read for multi-anchor companion boosting.", false), Mcp.prop_int("top_k", "Number of anchored entry points to return (default: 5).", false), Mcp.prop_bool("include_excerpts", "Include surgical code excerpts around each symbol anchor (default: false; multi-hit line snippets are always included).", false), Mcp.prop_bool("reindex", "Force rebuild of AST & concept index before briefing (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
-    let surprise_schema = Mcp.object_schema([Mcp.prop_str("goal", "Intended goal of the changes (auto-inferred from commit message if reviewing a commit range).", false), Mcp.prop_str("ref", "Git ref or range to review e.g. 'HEAD' or 'HEAD~1..HEAD' (default: 'HEAD').", false), Mcp.prop_bool("staged", "Review staged index changes instead of working tree (default: false).", false), Mcp.prop_bool("reindex", "Force rebuild of concept index (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let brief_schema = Mcp.object_schema([Mcp.prop_str("goal", "Task or feature goal to orient on (e.g. 'add rate-limiting auth middleware').", true), Mcp.prop_str_array("touched", "Optional relative file paths already edited/read for multi-anchor companion boosting.", false), Mcp.prop_int("top_k", "Number of anchored entry points to return (default: 5).", false), Mcp.prop_bool("include_excerpts", "Include surgical code excerpts around each symbol anchor (default: false; multi-hit line snippets are always included).", false), Mcp.prop_bool("include_clusters", "Opt-in: annotate entry points with Spherical K-Means semantic cluster IDs/labels (default: false).", false), Mcp.prop_bool("reindex", "Force rebuild of AST & concept index before briefing (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let surprise_schema = Mcp.object_schema([Mcp.prop_str("goal", "Intended goal of the changes (auto-inferred from commit message if reviewing a commit range).", false), Mcp.prop_str("ref", "Git ref or range to review e.g. 'HEAD' or 'HEAD~1..HEAD' (default: 'HEAD').", false), Mcp.prop_bool("staged", "Review staged index changes instead of working tree (default: false).", false), Mcp.prop_bool("include_clusters", "Opt-in: include Spherical K-Means semantic blast_radius summary and isolated-cluster outliers (default: false).", false), Mcp.prop_bool("reindex", "Force rebuild of concept index (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let map_schema = Mcp.object_schema([Mcp.prop_int("k", "Optional target number of semantic clusters (default: 0 = auto sqrt(n_files/2)).", false), Mcp.prop_bool("reindex", "Force rebuild of concept index before clustering (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     var srv = Mcp.server("dew", "0.0.29")
         |> Mcp.with_instructions("Polyglot AST graph queries, turn-1 SIMD agent briefing (`brief`), concept-surprise diff review (`review_surprise`), surgical dependency slicing, semantic git diffs, syntax-gated structural edits, architecture rules, PBT/MBT/mutation testing, and zero-Docker pure-VM Code Mode (`eval_query`). Read `dew://sdk` before using `eval_query`.")
         |> Mcp.with_on_shutdown(|| => {
@@ -604,6 +617,11 @@ pub fn build_server_with_opts!(cli_root: str, opts: McpFeatureOpts) -> Mcp.Serve
             _tool_review_surprise!(env, a)
         })
     }
+    if opts.enable_map {
+        srv = srv |> Mcp.tool_annotated("map", "Opt-in Semantic Repo Map: runs Spherical K-Means over file concept vectors to discover natural domains, hub files, and cross-domain bridge/outlier files.", map_schema, ro, |a| => {
+            _tool_map!(env, a)
+        })
+    }
     return srv
         |> Mcp.resource("dew://status", "Dew Index & Sidecar Status", "Tree-sitter sidecar status and workspace configuration summary", "text/plain", || => {
             let root = Mcp.resolve_workspace_root!("", env.cli_root)?
@@ -619,32 +637,38 @@ pub fn build_server!(cli_root: str) -> Mcp.Server {
     return build_server_with_opts!(cli_root, McpFeatureOpts {
         enable_brief: true,
         enable_surprise: true,
+        enable_map: true,
     })
 }
 
 fn _apply_disable_list(opts: McpFeatureOpts, csv: str) -> McpFeatureOpts {
     var en_b = opts.enable_brief
     var en_s = opts.enable_surprise
+    var en_m = opts.enable_map
     for raw in Str.split(csv, ",") {
         let tok = Str.lower(Str.trim(raw))
         if tok == "brief" || tok == "dew_brief" {
             en_b = false
         } else if tok == "surprise" || tok == "review_surprise" || tok == "dew_review_surprise" {
             en_s = false
+        } else if tok == "map" || tok == "dew_map" {
+            en_m = false
         }
     }
     return McpFeatureOpts {
         enable_brief: en_b,
         enable_surprise: en_s,
+        enable_map: en_m,
     }
 }
 
-// Parse `dew mcp [--root <dir>] [--no-brief] [--no-surprise] [--disable brief,review_surprise]` and run stdio MCP server.
+// Parse `dew mcp [--root <dir>] [--no-brief] [--no-surprise] [--no-map] [--disable brief,review_surprise,map]` and run stdio MCP server.
 pub fn run_mcp_cli!(args: [str]) -> Result<i64, str> {
     var cli_root = ""
     var opts = McpFeatureOpts {
         enable_brief: true,
         enable_surprise: true,
+        enable_map: true,
     }
     if Os.has_env!("DEW_MCP_DISABLE") {
         opts = _apply_disable_list(opts, Os.env!("DEW_MCP_DISABLE"))
@@ -682,6 +706,14 @@ pub fn run_mcp_cli!(args: [str]) -> Result<i64, str> {
             opts = McpFeatureOpts {
                 ..opts,
                 enable_surprise: false,
+            }
+            i += 1
+            continue
+        }
+        if a == "--no-map" {
+            opts = McpFeatureOpts {
+                ..opts,
+                enable_map: false,
             }
             i += 1
             continue
@@ -747,7 +779,7 @@ fn test_dew_mcp_e2e_and_python_code_mode!() -> void {
     match Mcp.client_list_tools!(client) {
         Result.Ok(tl) => {
             let tools = Json.array_items(Json.get(tl, "tools"))
-            Test.assert_eq_i64!(len(tools), 10, "10 dew MCP tools")
+            Test.assert_eq_i64!(len(tools), 11, "11 dew MCP tools")
             for t in tools {
                 let sch = Json.get(t, "inputSchema")
                 Test.assert_true!(!Json.bool_or(sch, "additionalProperties", true), "strict additionalProperties: false")
@@ -840,20 +872,43 @@ fn test_dew_mcp_e2e_and_python_code_mode!() -> void {
         },
         Result.Err(e) => Test.fail!("evil eval_query rpc err: ${e}"),
     }
-    // 7. Turn-1 Agent Briefing (`brief`) + Concept Diff Review (`review_surprise`)
+    // 7. Turn-1 Agent Briefing (`brief`) + Concept Diff Review (`review_surprise`) + Opt-in Spherical K-Means (`map`, `include_clusters`)
     match Mcp.client_call_tool!(client, "brief", "{\"goal\":\"double sum math add\",\"top_k\":2,\"include_excerpts\":true}") {
         Result.Ok(res) => {
             Test.assert_true!(!Mcp.result_is_error(res), "brief ok")
             Test.assert_true!(Str.contains(Mcp.result_text(res), "math.c"), "brief locates math.c")
+            Test.assert_true!(!Str.contains(Mcp.result_text(res), "\"cluster_id\""), "default brief omits clusters unless opted in")
         },
         Result.Err(e) => Test.fail!("brief rpc err: ${e}"),
+    }
+    match Mcp.client_call_tool!(client, "brief", "{\"goal\":\"double sum math add\",\"top_k\":2,\"include_clusters\":true}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "opt-in clustered brief ok")
+            Test.assert_true!(Str.contains(Mcp.result_text(res), "\"cluster_id\""), "opt-in brief includes cluster_id")
+        },
+        Result.Err(e) => Test.fail!("clustered brief rpc err: ${e}"),
     }
     match Mcp.client_call_tool!(client, "review_surprise", "{\"goal\":\"update math add\",\"ref\":\"HEAD\"}") {
         Result.Ok(res) => {
             Test.assert_true!(!Mcp.result_is_error(res), "review_surprise ok")
             Test.assert_true!(Str.contains(Mcp.result_text(res), "\"changed_count\""), "review_surprise returns structured summary")
+            Test.assert_true!(!Str.contains(Mcp.result_text(res), "\"blast_radius\""), "default review_surprise omits blast_radius unless opted in")
         },
         Result.Err(e) => Test.fail!("review_surprise rpc err: ${e}"),
+    }
+    match Mcp.client_call_tool!(client, "review_surprise", "{\"goal\":\"update math add\",\"ref\":\"HEAD\",\"include_clusters\":true}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "opt-in clustered review_surprise ok")
+            Test.assert_true!(Str.contains(Mcp.result_text(res), "\"blast_radius\""), "opt-in review_surprise includes blast_radius")
+        },
+        Result.Err(e) => Test.fail!("clustered review_surprise rpc err: ${e}"),
+    }
+    match Mcp.client_call_tool!(client, "map", "{\"k\":2}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "map tool ok")
+            Test.assert_true!(Str.contains(Mcp.result_text(res), "\"clusters\""), "map returns semantic clusters")
+        },
+        Result.Err(e) => Test.fail!("map rpc err: ${e}"),
     }
 }
 
