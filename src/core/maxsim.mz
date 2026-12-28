@@ -1,0 +1,545 @@
+import std.Buf
+import std.Map
+import std.Math
+import std.Simd
+import std.Str
+
+// 100% Pure, Thread-Safe F32x4 SIMD ColBERT-Style MaxSim Late-Interaction Chunk Reranker.
+// Strictly pure (no I/O, no SQL, no globals) to satisfy maza.toml `core-is-pure`.
+pub const MAXSIM_DIM: i64 = 128
+pub const MAX_QTOKS: i64 = 16
+pub const MAX_CHUNKS: i64 = 32
+
+pub struct CodeChunk {
+    start_line: i64,
+    end_line: i64,
+    symbol: str,
+    snippet: str,
+    text: str,
+}
+
+pub struct MaxSimQuery {
+    n_q: i64,
+    qtoks: [str],
+    q_vecs: F32Buf, // MAX_QTOKS * MAXSIM_DIM
+    q_weights: F32Buf, // MAX_QTOKS
+    c_vecs: F32Buf, // MAX_CHUNKS * MAXSIM_DIM
+    c_scores: F32Buf, // MAX_CHUNKS
+    best_idx: F32Buf, // 4
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _clear_vec128(buf: F32Buf, base: i64) {
+    let z = Simd.zero()
+    var i = 0
+    while i < MAXSIM_DIM {
+        Simd.store4(buf, base + i, z)
+        i += 4
+    }
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _normalize_vec128(buf: F32Buf, base: i64) {
+    var acc0 = Simd.zero()
+    var acc1 = Simd.zero()
+    var i = 0
+    while i < MAXSIM_DIM {
+        let v0 = Simd.load4(buf, base + i)
+        let v1 = Simd.load4(buf, base + i + 4)
+        acc0 = Simd.fma(v0, v0, acc0)
+        acc1 = Simd.fma(v1, v1, acc1)
+        i += 8
+    }
+    let norm = Math.sqrt(Simd.hsum(Simd.add(acc0, acc1)))
+    if norm > 0.000001 {
+        let inv = Simd.splat(1.0 / norm)
+        i = 0
+        while i < MAXSIM_DIM {
+            Simd.store4(buf, base + i, Simd.mul(Simd.load4(buf, base + i), inv))
+            i += 4
+        }
+    }
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _dot128(a: F32Buf, a_off: i64, b: F32Buf, b_off: i64) -> f64 {
+    var acc0 = Simd.zero()
+    var acc1 = Simd.zero()
+    var i = 0
+    while i < MAXSIM_DIM {
+        acc0 = Simd.fma(Simd.load4(a, a_off + i), Simd.load4(b, b_off + i), acc0)
+        acc1 = Simd.fma(Simd.load4(a, a_off + i + 4), Simd.load4(b, b_off + i + 4), acc1)
+        i += 8
+    }
+    return Simd.hsum(Simd.add(acc0, acc1))
+}
+
+@unchecked
+@fast_math
+fn _hash_bytes(s: str, off: i64, n: i64, seed: i64) -> i64 {
+    var h = seed
+    var i = 0
+    while i < n {
+        let c = Str.byte_at(s, off + i)
+        h = Math.bit_xor(h, c) * 16777619
+        h = Math.bit_xor(h, Math.ushr(h, 13))
+        i += 1
+    }
+    return h
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _add_feat128(dst: F32Buf, base: i64, h: i64, weight: f64) {
+    let b0 = Math.bit_and(h, 127)
+    let s0 = if Math.bit_and(Math.ushr(h, 7), 1) == 0 {
+        weight
+    } else {
+        -weight
+    }
+    dst[base + b0] = dst[base + b0] + s0
+    let h2 = Math.bit_xor(h, Math.ushr(h, 15)) * 2654435761
+    let b1 = Math.bit_and(h2, 127)
+    let s1 = if Math.bit_and(Math.ushr(h2, 8), 1) == 0 {
+        weight * 0.7
+    } else {
+        -weight * 0.7
+    }
+    dst[base + b1] = dst[base + b1] + s1
+}
+
+fn _is_stopword(w: str) -> bool {
+    if w == "fix" || w == "add" || w == "bug" || w == "issue" || w == "update" || w == "remove" {
+        return true
+    }
+    if w == "change" || w == "make" || w == "use" || w == "with" || w == "from" || w == "for" {
+        return true
+    }
+    if w == "the" || w == "and" || w == "not" || w == "when" || w == "that" || w == "this" || w == "into" {
+        return true
+    }
+    if w == "return" || w == "const" || w == "let" || w == "var" || w == "def" || w == "fn" {
+        return true
+    }
+    if w == "import" || w == "export" || w == "true" || w == "false" || w == "null" || w == "none" || w == "void" {
+        return true
+    }
+    if w == "self" || w == "cls" || w == "pub" || w == "public" || w == "private" || w == "report" {
+        return true
+    }
+    return false
+}
+
+// Split text into lowercase tokens + camelCase/snake_case sub-tokens.
+pub fn tokenize(text: str, max_tokens: i64) -> [str] {
+    let n = len(text)
+    var out: [str] = []
+    var start = -1
+    var i = 0
+    while i <= n {
+        var is_alnum = false
+        if i < n {
+            let b = Str.byte_at(text, i)
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                is_alnum = true
+            }
+        }
+        if is_alnum {
+            if start < 0 {
+                start = i
+            }
+        } else if start >= 0 {
+            let tlen = i - start
+            if tlen >= 2 {
+                let raw = Str.substr(text, start, tlen)
+                let lo = Str.lower(raw)
+                if !_is_stopword(lo) {
+                    out = push(out, lo)
+                    if len(out) >= max_tokens {
+                        return out
+                    }
+                }
+                // Split camelCase sub-tokens
+                var sub_s = 0
+                var k = 1
+                while k <= tlen {
+                    var is_split = k == tlen
+                    if k < tlen {
+                        let c_prev = Str.byte_at(raw, k - 1)
+                        let c_cur = Str.byte_at(raw, k)
+                        if c_prev >= 97 && c_prev <= 122 && c_cur >= 65 && c_cur <= 90 {
+                            is_split = true
+                        }
+                    }
+                    if is_split {
+                        let sl = k - sub_s
+                        if sl >= 2 && sl < tlen {
+                            let slo = Str.lower(Str.substr(raw, sub_s, sl))
+                            if !_is_stopword(slo) {
+                                out = push(out, slo)
+                                if len(out) >= max_tokens {
+                                    return out
+                                }
+                            }
+                        }
+                        sub_s = k
+                    }
+                    k += 1
+                }
+            }
+            start = -1
+        }
+        i += 1
+    }
+    return out
+}
+
+fn _idf_weight(tok_df: Map<str, i64>, n_files: i64, tok: str, fallback: f64) -> f64 {
+    match Map.get(tok_df, tok) {
+        Option.Some(df) => {
+            if df <= 0 || n_files <= 0 {
+                return fallback
+            }
+            return Math.log(1.0 + Math.i64_to_f64(n_files + 1) / (Math.i64_to_f64(df) + 0.5))
+        },
+        Option.None => return fallback,
+    }
+}
+
+fn _extract_decl_symbol(line: str) -> str {
+    let t = Str.trim(line)
+    let prefixes = ["pub fn ", "fn ", "def ", "async def ", "class ", "struct ", "enum ", "table ", "machine ", "pub machine ", "export const ", "export function ", "export async function ", "export class ", "export interface ", "export type ", "function ", "func ", "impl ", "pub struct ", "pub enum ", "pub table "]
+    for pref in prefixes {
+        if Str.starts_with(t, pref) {
+            let rest = Str.trim(Str.substr(t, len(pref), len(t) - len(pref)))
+            var end_i = 0
+            while end_i < len(rest) {
+                let b = Str.byte_at(rest, end_i)
+                let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 33
+                if !ok {
+                    break
+                }
+                end_i += 1
+            }
+            if end_i > 0 {
+                return Str.substr(rest, 0, end_i)
+            }
+        }
+    }
+    return ""
+}
+
+fn _is_chunk_boundary(line: str) -> bool {
+    let t = Str.trim(line)
+    if len(t) == 0 {
+        return false
+    }
+    let prefixes = ["pub fn ", "fn ", "def ", "async def ", "class ", "struct ", "enum ", "table ", "machine ", "pub machine ", "export const ", "export function ", "export async function ", "export class ", "export interface ", "export type ", "function ", "func ", "pub struct ", "pub enum ", "pub table ", "## "]
+    for pref in prefixes {
+        if Str.starts_with(t, pref) {
+            return true
+        }
+    }
+    return false
+}
+
+// Pure declaration-aware chunker (scans entire file and pre-filters to top MAX_CHUNKS if huge).
+pub fn extract_chunks(content: str, qtoks: [str]) -> [CodeChunk] {
+    if content == "" {
+        return []
+    }
+    let lines = Str.lines(content)
+    let nl = len(lines)
+    if nl == 0 {
+        return []
+    }
+    var starts: [i64] = []
+    var ends: [i64] = []
+    var syms: [str] = []
+    var s0 = 0
+    while s0 < nl {
+        var e0 = s0 + 36
+        if e0 > nl {
+            e0 = nl
+        }
+        var k = s0 + 12
+        while k < e0 {
+            if _is_chunk_boundary(lines[k]) {
+                e0 = k
+                break
+            }
+            k += 1
+        }
+        var sym = ""
+        var li = s0
+        while li < e0 {
+            let d = _extract_decl_symbol(lines[li])
+            if len(d) > 0 {
+                sym = d
+                break
+            }
+            li += 1
+        }
+        starts = push(starts, s0)
+        ends = push(ends, e0)
+        syms = push(syms, sym)
+        s0 = e0
+    }
+    let total_chunks = len(starts)
+    var chosen: [i64] = []
+    if total_chunks <= MAX_CHUNKS {
+        for ci in total_chunks {
+            chosen = push(chosen, ci)
+        }
+    } else {
+        var c_hits: [i64] = []
+        for ci in total_chunks {
+            var h = 0
+            var li = starts[ci]
+            while li < ends[ci] {
+                let lo = Str.lower(lines[li])
+                for qt in qtoks {
+                    if len(qt) >= 3 && Str.contains(lo, qt) {
+                        h += 1
+                    }
+                }
+                li += 1
+            }
+            c_hits = push(c_hits, h)
+        }
+        for _slot in MAX_CHUNKS {
+            var bi = -1
+            var bh = -1
+            for ci in total_chunks {
+                var seen = false
+                for u in chosen {
+                    if u == ci {
+                        seen = true
+                    }
+                }
+                if !seen && c_hits[ci] > bh {
+                    bh = c_hits[ci]
+                    bi = ci
+                }
+            }
+            if bi >= 0 {
+                chosen = push(chosen, bi)
+            }
+        }
+    }
+    var out: [CodeChunk] = []
+    for ci in chosen {
+        let a = starts[ci]
+        let b = ends[ci]
+        var body_lines: [str] = []
+        var snip_lines: [str] = []
+        var i = a
+        while i < b {
+            let ln = lines[i]
+            body_lines = push(body_lines, ln)
+            if i - a < 24 {
+                let clipped = if len(ln) > 140 {
+                    Str.substr(ln, 0, 140) + "..."
+                } else {
+                    ln
+                }
+                snip_lines = push(snip_lines, "${i + 1}: ${clipped}")
+            }
+            i += 1
+        }
+        out = push(out, CodeChunk {
+            start_line: a + 1,
+            end_line: b,
+            symbol: syms[ci],
+            snippet: Str.join(snip_lines, "\n"),
+            text: Str.join(body_lines, "\n"),
+        })
+    }
+    return out
+}
+
+// Prepare up to MAX_QTOKS per-token 128-dim query vectors for MaxSim late interaction.
+@unchecked
+@fast_math
+pub fn prepare_query(goal: str, tok_df: Map<str, i64>, n_files: i64) -> MaxSimQuery {
+    let qtoks = tokenize(goal, 48)
+    let q_vecs = Buf.f32_new(MAX_QTOKS * MAXSIM_DIM)
+    let q_weights = Buf.f32_new(MAX_QTOKS)
+    let c_vecs = Buf.f32_new(MAX_CHUNKS * MAXSIM_DIM)
+    let c_scores = Buf.f32_new(MAX_CHUNKS)
+    let best_idx = Buf.f32_new(4)
+    var seen: Map<str, bool> = Map.new()
+    var nq = 0
+    for tok in qtoks {
+        let tlen = len(tok)
+        if tlen < 2 || Map.has(seen, tok) {
+            continue
+        }
+        seen = Map.set(seen, tok, true)
+        let base = nq * MAXSIM_DIM
+        _clear_vec128(q_vecs, base)
+        let h = _hash_bytes(tok, 0, tlen, 2166136261)
+        _add_feat128(q_vecs, base, h, 2.0)
+        if tlen >= 4 {
+            var g = 0
+            while g + 3 <= tlen {
+                let hg = _hash_bytes(tok, g, 3, 1315423911)
+                _add_feat128(q_vecs, base, hg, 0.45)
+                g += 1
+            }
+        }
+        _normalize_vec128(q_vecs, base)
+        q_weights[nq] = _idf_weight(tok_df, n_files, tok, 3.0)
+        nq += 1
+        if nq >= MAX_QTOKS {
+            break
+        }
+    }
+    return MaxSimQuery {
+        n_q: nq,
+        qtoks: qtoks,
+        q_vecs: q_vecs,
+        q_weights: q_weights,
+        c_vecs: c_vecs,
+        c_scores: c_scores,
+        best_idx: best_idx,
+    }
+}
+
+@unchecked
+@fast_math
+fn _embed_chunk(mq: MaxSimQuery, chunk_idx: i64, header_toks: [str], body_toks: [str], tok_df: Map<str, i64>, n_files: i64) {
+    let base = chunk_idx * MAXSIM_DIM
+    _clear_vec128(mq.c_vecs, base)
+    for tok in header_toks {
+        let tlen = len(tok)
+        if tlen < 2 {
+            continue
+        }
+        let w = _idf_weight(tok_df, n_files, tok, 3.0) * 1.8
+        _add_feat128(mq.c_vecs, base, _hash_bytes(tok, 0, tlen, 2166136261), w)
+        if tlen >= 4 {
+            var g = 0
+            while g + 3 <= tlen {
+                _add_feat128(mq.c_vecs, base, _hash_bytes(tok, g, 3, 1315423911), w * 0.25)
+                g += 1
+            }
+        }
+    }
+    for tok in body_toks {
+        let tlen = len(tok)
+        if tlen < 2 {
+            continue
+        }
+        let w = _idf_weight(tok_df, n_files, tok, 2.5)
+        _add_feat128(mq.c_vecs, base, _hash_bytes(tok, 0, tlen, 2166136261), w)
+        if tlen >= 4 {
+            var g = 0
+            while g + 3 <= tlen {
+                _add_feat128(mq.c_vecs, base, _hash_bytes(tok, g, 3, 1315423911), w * 0.20)
+                g += 1
+            }
+        }
+    }
+    _normalize_vec128(mq.c_vecs, base)
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _score_chunks(mq: MaxSimQuery, n_c: i64) -> f64 {
+    mq.best_idx[0] = 0.0
+    if mq.n_q <= 0 || n_c <= 0 {
+        return 0.0
+    }
+    for c in n_c {
+        mq.c_scores[c] = 0.0
+    }
+    var sum_w = 0.0
+    var total = 0.0
+    for q in mq.n_q {
+        let w = mq.q_weights[q]
+        sum_w += w
+        let q_off = q * MAXSIM_DIM
+        var best_s = 0.0
+        for c in n_c {
+            let s = _dot128(mq.q_vecs, q_off, mq.c_vecs, c * MAXSIM_DIM)
+            if s > 0.0 {
+                mq.c_scores[c] = mq.c_scores[c] + w * s
+                if s > best_s {
+                    best_s = s
+                }
+            }
+        }
+        total += w * best_s
+    }
+    var best_c = 0
+    var best_cs = -1.0
+    for c in n_c {
+        if mq.c_scores[c] > best_cs {
+            best_cs = mq.c_scores[c]
+            best_c = c
+        }
+    }
+    mq.best_idx[0] = Math.i64_to_f64(best_c)
+    return if sum_w > 0.0001 {
+        total / sum_w
+    } else {
+        0.0
+    }
+}
+
+// Score one candidate file's text with F32x4 SIMD MaxSim and return (maxsim_score, winning_chunk).
+pub fn score_file_content(mq: MaxSimQuery, rel_path: str, content: str, tok_df: Map<str, i64>, n_files: i64) -> (f64, CodeChunk) {
+    let empty_chunk = CodeChunk {
+        start_line: 1,
+        end_line: 1,
+        symbol: "",
+        snippet: "",
+        text: "",
+    }
+    if mq.n_q <= 0 || content == "" {
+        return (0.0, empty_chunk)
+    }
+    let chunks = extract_chunks(content, mq.qtoks)
+    let nc = len(chunks)
+    if nc == 0 {
+        return (0.0, empty_chunk)
+    }
+    let path_toks = tokenize(rel_path, 24)
+    for ci in nc {
+        let ch = chunks[ci]
+        let htoks = if len(ch.symbol) > 0 {
+            path_toks + tokenize(ch.symbol, 12)
+        } else {
+            path_toks
+        }
+        let btoks = tokenize(ch.text, 256)
+        _embed_chunk(mq, ci, htoks, btoks, tok_df, n_files)
+    }
+    let ms = _score_chunks(mq, nc)
+    let best_c = Math.f64_to_i64(mq.best_idx[0])
+    let win = if best_c >= 0 && best_c < nc {
+        chunks[best_c]
+    } else {
+        chunks[0]
+    }
+    return (ms, win)
+}
+
+expect {
+    let df: Map<str, i64> = Map.new()
+    let mq = prepare_query("rate limiting auth middleware", df, 10)
+    let file_a = "fn unrelated_math(x: i64) -> i64 {\n    return x + 1\n}\n"
+    let file_b = "fn setup_logging() {\n    let a = 1\n}\n\n\n\n\n\n\n\n\n\n\n\npub fn rate_limit_auth_middleware(req: str) -> bool {\n    return len(req) > 0\n}\n"
+    let (sa, _) = score_file_content(mq, "src/math.mz", file_a, df, 10)
+    let (sb, win_b) = score_file_content(mq, "src/auth_middleware.mz", file_b, df, 10)
+    sb > sa && win_b.symbol == "rate_limit_auth_middleware"
+}

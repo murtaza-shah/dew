@@ -1,0 +1,707 @@
+import core.ed25519
+import core.license
+import std.Base64
+import std.Conv
+import std.Crypto
+import std.Fs
+import std.Io
+import std.Json
+import std.Os
+import std.Str
+import std.Test
+import std.Time
+
+fn _default_key_path!() -> str {
+    let override_path = Str.trim(Os.env!("DEW_LICENSE_FILE"))
+    if override_path != "" {
+        return override_path
+    }
+    let home = Str.trim(Os.env!("HOME"))
+    if home != "" {
+        return "${home}/.config/dew/license.key"
+    }
+    return ".dew/license.key"
+}
+
+fn _parent_dir(path: str) -> str {
+    var i = len(path) - 1
+    while i >= 0 {
+        if Str.byte_at(path, i) == 47 {
+            if i == 0 {
+                return "/"
+            }
+            return Str.substr(path, 0, i)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+fn _resolve_pubkey!(explicit_pubkey: str) -> str {
+    let p = Str.trim(explicit_pubkey)
+    if p != "" {
+        return p
+    }
+    let env_pk = Str.trim(Os.env!("DEW_LICENSE_PUBKEY"))
+    if env_pk != "" {
+        return env_pk
+    }
+    return license.DEW_RELEASE_PUBKEY_HEX
+}
+
+fn _load_active_token!(key_path: str) -> (str, str) {
+    let env_tok = Str.trim(Os.env!("DEW_LICENSE_KEY"))
+    if env_tok != "" {
+        return (env_tok, "env")
+    }
+    if Fs.is_file!(key_path) {
+        match Fs.read_file!(key_path) {
+            Result.Ok(raw) => {
+                let t = Str.trim(raw)
+                if t != "" {
+                    return (t, "file")
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return ("", "none")
+}
+
+fn _format_expiry(exp_ms: i64) -> str {
+    if exp_ms <= 0 {
+        return "perpetual"
+    }
+    return Time.format_date(exp_ms)
+}
+
+fn _check_to_json(chk: license.LicenseCheck, source: str, key_path: str) -> str {
+    let st_str = license.status_name(chk.status)
+    let active = license.is_active(chk.status)
+    var entries: [Json.Entry] = [
+        Json.entry("status", Json.encode_str(st_str)),
+        Json.entry("active", Json.encode_bool(active)),
+        Json.entry("source", Json.encode_str(source)),
+        Json.entry("reason", Json.encode_str(chk.reason)),
+        Json.entry("days_remaining", Json.encode_i64(chk.days_remaining)),
+        Json.entry("grace_days_left", Json.encode_i64(chk.grace_days_left)),
+    ]
+    if source == "file" {
+        entries = push(entries, Json.entry("key_file", Json.encode_str(key_path)))
+    }
+    match chk.payload {
+        Option.Some(p) => {
+            var feat_enc: [str] = []
+            for f in p.features {
+                feat_enc = push(feat_enc, Json.encode_str(f))
+            }
+            entries = push(entries, Json.entry("v", Json.encode_i64(p.v)))
+            entries = push(entries, Json.entry("id", Json.encode_str(p.id)))
+            entries = push(entries, Json.entry("org", Json.encode_str(p.org)))
+            entries = push(entries, Json.entry("tier", Json.encode_str(p.tier)))
+            entries = push(entries, Json.entry("seats", Json.encode_i64(p.seats)))
+            entries = push(entries, Json.entry("exp_ms", Json.encode_i64(p.exp_ms)))
+            entries = push(entries, Json.entry("expires", Json.encode_str(_format_expiry(p.exp_ms))))
+            entries = push(entries, Json.entry("features", Json.array(feat_enc)))
+        },
+        Option.None => {},
+    }
+    return Json.object(entries)
+}
+
+fn _print_check_text!(chk: license.LicenseCheck, source: str, key_path: str) -> void {
+    match chk.status {
+        license.LicenseStatus.Unlicensed => {
+            Io.println!("License:  Personal / Open Source (unlicensed)")
+            Io.println!("Mode:     Free for personal use, research, and public open-source repositories")
+            Io.println!("Activate: dew license activate <token>  (or set DEW_LICENSE_KEY)")
+        },
+        license.LicenseStatus.Valid => {
+            match chk.payload {
+                Option.Some(p) => {
+                    let exp_str = if p.exp_ms == 0 {
+                        "perpetual"
+                    } else {
+                        "${_format_expiry(p.exp_ms)} (${chk.days_remaining}d remaining)"
+                    }
+                    let src_str = if source == "env" {
+                        "DEW_LICENSE_KEY"
+                    } else if source == "file" {
+                        key_path
+                    } else {
+                        "cli"
+                    }
+                    Io.println!("License:  Valid (${p.tier})")
+                    Io.println!("Org:      ${p.org}")
+                    Io.println!("Seats:    ${p.seats}")
+                    if p.id != "" {
+                        Io.println!("ID:       ${p.id}")
+                    }
+                    Io.println!("Expires:  ${exp_str}")
+                    if len(p.features) > 0 {
+                        Io.println!("Features: ${Str.join(p.features, ", ")}")
+                    }
+                    Io.println!("Source:   ${src_str}")
+                },
+                Option.None => Io.println!("License:  Valid"),
+            }
+        },
+        license.LicenseStatus.GracePeriod => {
+            match chk.payload {
+                Option.Some(p) => {
+                    Io.println!("License:  Grace Period (${p.tier} — ${chk.grace_days_left}d grace remaining)")
+                    Io.println!("Org:      ${p.org}")
+                    Io.println!("Seats:    ${p.seats}")
+                    if p.id != "" {
+                        Io.println!("ID:       ${p.id}")
+                    }
+                    Io.println!("Expired:  ${_format_expiry(p.exp_ms)}")
+                },
+                Option.None => Io.println!("License:  Grace Period"),
+            }
+        },
+        license.LicenseStatus.Expired => {
+            match chk.payload {
+                Option.Some(p) => {
+                    Io.println!("License:  Expired (${p.tier})")
+                    Io.println!("Org:      ${p.org}")
+                    Io.println!("Expired:  ${_format_expiry(p.exp_ms)}")
+                    Io.println!("Reason:   ${chk.reason}")
+                },
+                Option.None => Io.println!("License:  Expired (${chk.reason})"),
+            }
+        },
+        license.LicenseStatus.Invalid(msg) => {
+            Io.println!("License:  Invalid")
+            Io.println!("Reason:   ${msg}")
+        },
+    }
+}
+
+fn _print_help!() -> void {
+    Io.println!("usage: dew license <subcommand> [options]")
+    Io.println!("")
+    Io.println!("Offline Ed25519 license management (zero network calls, zero phone-home):")
+    Io.println!("  dew license status [--json]                  Show current license status (DEW_LICENSE_KEY or ~/.config/dew/license.key)")
+    Io.println!("  dew license activate <token>                 Verify and save a license key to ~/.config/dew/license.key")
+    Io.println!("  dew license verify <token> [--pubkey <hex>] [--json]")
+    Io.println!("                                               Verify a license token offline (exit 0 if valid/grace, 1 otherwise)")
+    Io.println!("  dew license clear                            Remove ~/.config/dew/license.key")
+    Io.println!("  dew license keygen [--json]                  Generate a fresh 32-byte Ed25519 keypair (seed_hex + pubkey_hex)")
+    Io.println!("  dew license sign --seed <hex> --org <name> [--tier team] [--seats 10] [--days 365] [--id <id>] [--features a,b] [--json]")
+    Io.println!("                                               Mint a signed dew_live_... license key offline")
+}
+
+fn _split_flag_eq(arg: str, prefix: str) -> Option<str> {
+    if Str.starts_with(arg, prefix) {
+        return Option.Some(Str.substr(arg, len(prefix), len(arg) - len(prefix)))
+    }
+    return Option.None
+}
+
+fn _parse_features_csv(raw: str) -> [str] {
+    var out: [str] = []
+    if Str.trim(raw) == "" {
+        return out
+    }
+    for part in Str.split(raw, ",") {
+        let t = Str.trim(part)
+        if t != "" {
+            out = push(out, t)
+        }
+    }
+    return out
+}
+
+pub fn generate_keypair!() -> Result<(str, str), str> {
+    let seed = Crypto.random_bytes!(32)?
+    let pk = ed25519.public_key(seed)?
+    return Result.Ok((Base64.hex_encode(seed), Base64.hex_encode(pk)))
+}
+
+fn _cmd_status!(args: [str]) -> Result<i64, str> {
+    var json_out = false
+    var explicit_pk = ""
+    var i = 3
+    while i < len(args) {
+        let a = args[i]
+        if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "--pubkey" && i + 1 < len(args) {
+            explicit_pk = args[i + 1]
+            i += 2
+        } else if Str.starts_with(a, "--pubkey=") {
+            explicit_pk = Str.substr(a, 9, len(a) - 9)
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            _print_help!()
+            return Result.Ok(0)
+        } else {
+            return Result.Err("dew license status: unknown argument '${a}'")
+        }
+    }
+    let key_path = _default_key_path!()
+    let pubkey = _resolve_pubkey!(explicit_pk)
+    let (tok, source) = _load_active_token!(key_path)
+    let chk = license.verify_license(tok, pubkey, Time.now_ms!())
+    if json_out {
+        Io.println!(_check_to_json(chk, source, key_path))
+    } else {
+        _print_check_text!(chk, source, key_path)
+    }
+    return Result.Ok(0)
+}
+
+fn _cmd_activate!(args: [str]) -> Result<i64, str> {
+    var token = ""
+    var explicit_pk = ""
+    var i = 3
+    while i < len(args) {
+        let a = args[i]
+        if a == "--pubkey" && i + 1 < len(args) {
+            explicit_pk = args[i + 1]
+            i += 2
+        } else if Str.starts_with(a, "--pubkey=") {
+            explicit_pk = Str.substr(a, 9, len(a) - 9)
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            _print_help!()
+            return Result.Ok(0)
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("dew license activate: unknown flag '${a}'")
+        } else if token == "" {
+            token = Str.trim(a)
+            i += 1
+        } else {
+            return Result.Err("dew license activate: unexpected argument '${a}'")
+        }
+    }
+    if token == "" {
+        return Result.Err("usage: dew license activate <token>")
+    }
+    let pubkey = _resolve_pubkey!(explicit_pk)
+    let chk = license.verify_license(token, pubkey, Time.now_ms!())
+    if !license.is_active(chk.status) {
+        return Result.Err("cannot activate license (${license.status_name(chk.status)}): ${chk.reason}")
+    }
+    let key_path = _default_key_path!()
+    let par = _parent_dir(key_path)
+    if par != "" && !Fs.is_dir!(par) {
+        let _ = Fs.mkdir_all!(par)?
+    }
+    let _ = Fs.write_file!(key_path, token + "\n")?
+    let _ = Fs.chmod!(key_path, 384)
+    Io.println!("dew license activated -> ${key_path}")
+    _print_check_text!(chk, "file", key_path)
+    return Result.Ok(0)
+}
+
+fn _cmd_verify!(args: [str]) -> Result<i64, str> {
+    var token = ""
+    var explicit_pk = ""
+    var json_out = false
+    var i = 3
+    while i < len(args) {
+        let a = args[i]
+        if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "--pubkey" && i + 1 < len(args) {
+            explicit_pk = args[i + 1]
+            i += 2
+        } else if Str.starts_with(a, "--pubkey=") {
+            explicit_pk = Str.substr(a, 9, len(a) - 9)
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            _print_help!()
+            return Result.Ok(0)
+        } else if Str.starts_with(a, "-") {
+            return Result.Err("dew license verify: unknown flag '${a}'")
+        } else if token == "" {
+            token = Str.trim(a)
+            i += 1
+        } else {
+            return Result.Err("dew license verify: unexpected argument '${a}'")
+        }
+    }
+    if token == "" {
+        return Result.Err("usage: dew license verify <token> [--pubkey <hex>] [--json]")
+    }
+    let pubkey = _resolve_pubkey!(explicit_pk)
+    let chk = license.verify_license(token, pubkey, Time.now_ms!())
+    if json_out {
+        Io.println!(_check_to_json(chk, "cli", ""))
+    } else {
+        _print_check_text!(chk, "cli", "")
+    }
+    return Result.Ok(if license.is_active(chk.status) { 0 } else { 1 })
+}
+
+fn _cmd_clear!(args: [str]) -> Result<i64, str> {
+    var i = 3
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            _print_help!()
+            return Result.Ok(0)
+        }
+        return Result.Err("dew license clear: unexpected argument '${a}'")
+    }
+    let key_path = _default_key_path!()
+    if Fs.is_file!(key_path) {
+        let _ = Fs.remove!(key_path)?
+        Io.println!("dew license cleared (${key_path} removed)")
+    } else {
+        Io.println!("dew license: no saved license key at ${key_path}")
+    }
+    return Result.Ok(0)
+}
+
+fn _cmd_keygen!(args: [str]) -> Result<i64, str> {
+    var json_out = false
+    var i = 3
+    while i < len(args) {
+        let a = args[i]
+        if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            _print_help!()
+            return Result.Ok(0)
+        } else {
+            return Result.Err("dew license keygen: unknown argument '${a}'")
+        }
+    }
+    let (seed_hex, pubkey_hex) = generate_keypair!()?
+    if json_out {
+        Io.println!(Json.object([
+            Json.entry("algorithm", Json.encode_str("ed25519")),
+            Json.entry("seed_hex", Json.encode_str(seed_hex)),
+            Json.entry("pubkey_hex", Json.encode_str(pubkey_hex)),
+        ]))
+    } else {
+        Io.println!("algorithm:  ed25519")
+        Io.println!("seed_hex:   ${seed_hex}")
+        Io.println!("pubkey_hex: ${pubkey_hex}")
+    }
+    return Result.Ok(0)
+}
+
+fn _cmd_sign!(args: [str]) -> Result<i64, str> {
+    var seed_hex = ""
+    var org = ""
+    var tier = "team"
+    var seats: i64 = 10
+    var days: i64 = 365
+    var lic_id = ""
+    var features_raw = ""
+    var json_out = false
+    var i = 3
+    while i < len(args) {
+        let a = args[i]
+        if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            _print_help!()
+            return Result.Ok(0)
+        } else if a == "--seed" && i + 1 < len(args) {
+            seed_hex = args[i + 1]
+            i += 2
+        } else if a == "--org" && i + 1 < len(args) {
+            org = args[i + 1]
+            i += 2
+        } else if a == "--tier" && i + 1 < len(args) {
+            tier = args[i + 1]
+            i += 2
+        } else if a == "--seats" && i + 1 < len(args) {
+            seats = Conv.parse_i64(args[i + 1])?
+            i += 2
+        } else if a == "--days" && i + 1 < len(args) {
+            days = Conv.parse_i64(args[i + 1])?
+            i += 2
+        } else if a == "--id" && i + 1 < len(args) {
+            lic_id = args[i + 1]
+            i += 2
+        } else if a == "--features" && i + 1 < len(args) {
+            features_raw = args[i + 1]
+            i += 2
+        } else {
+            match _split_flag_eq(a, "--seed=") {
+                Option.Some(v) => {
+                    seed_hex = v
+                    i += 1
+                    continue
+                },
+                Option.None => {},
+            }
+            match _split_flag_eq(a, "--org=") {
+                Option.Some(v) => {
+                    org = v
+                    i += 1
+                    continue
+                },
+                Option.None => {},
+            }
+            match _split_flag_eq(a, "--tier=") {
+                Option.Some(v) => {
+                    tier = v
+                    i += 1
+                    continue
+                },
+                Option.None => {},
+            }
+            match _split_flag_eq(a, "--seats=") {
+                Option.Some(v) => {
+                    seats = Conv.parse_i64(v)?
+                    i += 1
+                    continue
+                },
+                Option.None => {},
+            }
+            match _split_flag_eq(a, "--days=") {
+                Option.Some(v) => {
+                    days = Conv.parse_i64(v)?
+                    i += 1
+                    continue
+                },
+                Option.None => {},
+            }
+            match _split_flag_eq(a, "--id=") {
+                Option.Some(v) => {
+                    lic_id = v
+                    i += 1
+                    continue
+                },
+                Option.None => {},
+            }
+            match _split_flag_eq(a, "--features=") {
+                Option.Some(v) => {
+                    features_raw = v
+                    i += 1
+                    continue
+                },
+                Option.None => {},
+            }
+            return Result.Err("dew license sign: unknown argument '${a}'")
+        }
+    }
+    if Str.trim(seed_hex) == "" {
+        return Result.Err("dew license sign: --seed <hex> is required")
+    }
+    if Str.trim(org) == "" {
+        return Result.Err("dew license sign: --org <name> is required")
+    }
+    if days < 0 {
+        return Result.Err("dew license sign: --days must be >= 0 (0 = perpetual)")
+    }
+    if Str.trim(lic_id) == "" {
+        let rnd = Crypto.random_hex!(6)?
+        lic_id = "lic_${rnd}"
+    }
+    let exp_ms = if days == 0 {
+        0
+    } else {
+        Time.add_days(Time.now_ms!(), days)
+    }
+    let payload = license.LicensePayload {
+        v: 1,
+        id: lic_id,
+        org: Str.trim(org),
+        tier: Str.lower(Str.trim(tier)),
+        seats: seats,
+        exp_ms: exp_ms,
+        features: _parse_features_csv(features_raw),
+    }
+    let token = license.sign_license(payload, seed_hex)?
+    if json_out {
+        let seed32 = Base64.hex_decode(Str.trim(seed_hex))?
+        let pk_hex = Base64.hex_encode(ed25519.public_key(seed32)?)
+        Io.println!(Json.object([
+            Json.entry("token", Json.encode_str(token)),
+            Json.entry("pubkey_hex", Json.encode_str(pk_hex)),
+            Json.entry("payload", license.encode_payload_json(payload)),
+        ]))
+    } else {
+        Io.println!(token)
+    }
+    return Result.Ok(0)
+}
+
+pub fn run_license_cli!(args: [str]) -> Result<i64, str> {
+    if len(args) < 3 {
+        _print_help!()
+        return Result.Ok(0)
+    }
+    let sub = Str.lower(Str.trim(args[2]))
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        _print_help!()
+        return Result.Ok(0)
+    }
+    if sub == "status" {
+        return _cmd_status!(args)
+    }
+    if sub == "activate" {
+        return _cmd_activate!(args)
+    }
+    if sub == "verify" {
+        return _cmd_verify!(args)
+    }
+    if sub == "clear" {
+        return _cmd_clear!(args)
+    }
+    if sub == "keygen" {
+        return _cmd_keygen!(args)
+    }
+    if sub == "sign" {
+        return _cmd_sign!(args)
+    }
+    return Result.Err("dew license: unknown subcommand '${sub}' (run 'dew license --help')")
+}
+
+fn test_license_cli_roundtrip!() -> void {
+    let tmp = match Fs.temp_dir!("dew-license-cli-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    let key_file = "${tmp}/config/dew/license.key"
+    let prev_file = Os.env!("DEW_LICENSE_FILE")
+    let had_file = Os.has_env!("DEW_LICENSE_FILE")
+    let prev_key = Os.env!("DEW_LICENSE_KEY")
+    let had_key = Os.has_env!("DEW_LICENSE_KEY")
+    let prev_pk = Os.env!("DEW_LICENSE_PUBKEY")
+    let had_pk = Os.has_env!("DEW_LICENSE_PUBKEY")
+    defer {
+        let _ = Fs.remove_tree_force!(tmp)
+        if had_file {
+            let _ = Os.set_env!("DEW_LICENSE_FILE", prev_file)
+        } else {
+            let _ = Os.unset_env!("DEW_LICENSE_FILE")
+        }
+        if had_key {
+            let _ = Os.set_env!("DEW_LICENSE_KEY", prev_key)
+        } else {
+            let _ = Os.unset_env!("DEW_LICENSE_KEY")
+        }
+        if had_pk {
+            let _ = Os.set_env!("DEW_LICENSE_PUBKEY", prev_pk)
+        } else {
+            let _ = Os.unset_env!("DEW_LICENSE_PUBKEY")
+        }
+    }
+    let _ = Os.set_env!("DEW_LICENSE_FILE", key_file)
+    let _ = Os.unset_env!("DEW_LICENSE_KEY")
+
+    // 1. Keygen produces valid 64-char hex seed + pubkey
+    let pair = match generate_keypair!() {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Test.fail!("generate_keypair: ${e}")
+            return
+        },
+    }
+    let seed_hex = pair.0
+    let pub_hex = pair.1
+    Test.assert_eq_i64!(len(seed_hex), 64, "seed_hex length is 64")
+    Test.assert_eq_i64!(len(pub_hex), 64, "pubkey_hex length is 64")
+    let _ = Os.set_env!("DEW_LICENSE_PUBKEY", pub_hex)
+
+    // 2. Unlicensed status exits 0 cleanly
+    let rc_unlic = match run_license_cli!(["dew", "license", "status", "--json"]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("status unlicensed: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(rc_unlic, 0, "unlicensed status exits 0")
+
+    // 3. Mint a signed license and verify offline
+    let payload = license.LicensePayload {
+        v: 1,
+        id: "lic_test_cli_1",
+        org: "TestCo",
+        tier: "team",
+        seats: 12,
+        exp_ms: Time.add_days(Time.now_ms!(), 365),
+        features: ["ci", "mutate"],
+    }
+    let token = match license.sign_license(payload, seed_hex) {
+        Result.Ok(t) => t,
+        Result.Err(e) => {
+            Test.fail!("sign_license: ${e}")
+            return
+        },
+    }
+    let rc_verify_ok = match run_license_cli!(["dew", "license", "verify", token, "--pubkey", pub_hex, "--json"]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("verify valid: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(rc_verify_ok, 0, "verify valid token exits 0")
+
+    let rc_verify_bad = match run_license_cli!(["dew", "license", "verify", token + "X", "--pubkey", pub_hex]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("verify invalid: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(rc_verify_bad, 1, "verify tampered token exits 1")
+
+    // 4. Activate persists license file and status succeeds
+    let rc_act = match run_license_cli!(["dew", "license", "activate", token]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("activate: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(rc_act, 0, "activate valid token exits 0")
+    Test.assert_true!(Fs.is_file!(key_file), "license.key written to disk")
+
+    // 4b. Sign & keygen CLI paths succeed cleanly
+    let rc_sign = match run_license_cli!(["dew", "license", "sign", "--seed", seed_hex, "--org", "CliOrg", "--tier", "team", "--seats", "10", "--days", "365", "--id", "lic_cli_sign", "--features", "ci,mutate"]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("sign cli: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(rc_sign, 0, "sign cli exits 0")
+    let rc_kg = match run_license_cli!(["dew", "license", "keygen", "--json"]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("keygen cli: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(rc_kg, 0, "keygen cli exits 0")
+
+    let (loaded_tok, loaded_src) = _load_active_token!(key_file)
+    Test.assert_eq_str!(loaded_tok, token, "loaded token matches activated token")
+    Test.assert_eq_str!(loaded_src, "file", "loaded source is file")
+
+    // 5. DEW_LICENSE_KEY env var takes precedence over file
+    let _ = Os.set_env!("DEW_LICENSE_KEY", token)
+    let (_, env_src) = _load_active_token!(key_file)
+    Test.assert_eq_str!(env_src, "env", "DEW_LICENSE_KEY env var takes precedence")
+    let _ = Os.unset_env!("DEW_LICENSE_KEY")
+
+    // 6. Clear removes license.key cleanly
+    let rc_clear = match run_license_cli!(["dew", "license", "clear"]) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            Test.fail!("clear: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_i64!(rc_clear, 0, "clear exits 0")
+    Test.assert_false!(Fs.is_file!(key_file), "license.key removed by clear")
+}

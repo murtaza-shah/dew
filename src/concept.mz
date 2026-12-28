@@ -3,7 +3,9 @@ import core.ast_diff
 import core.buffer
 import core.concept_brain
 import core.concept_clusters
+import core.maxsim
 import core.types
+import memory_store
 import std.Array
 import std.Buf
 import std.Fs
@@ -423,131 +425,149 @@ fn _excerpt_around(content: str, line1: i64, max_lines: i64) -> str {
     return Str.join(out, "\n")
 }
 
-struct _YaadMem {
-    id: str,
-    trust: str,
-    note: str,
-    anchors: [str],
+struct _RerankedEntry {
+    entry: concept_brain.BriefEntry,
+    content: str,
+    combined: f64,
+    maxsim_score: f64,
+    chunk: maxsim.CodeChunk,
 }
 
-// Zero-config bridge: if .yaad/yaad.db exists in root_dir, load fresh (SHA-256 verified) pinned/verified memories matching top files or goal!
-fn _load_yaad_memories!(root_dir: str, top_paths: [str], goal: str) -> [_YaadMem] {
-    var out: [_YaadMem] = []
-    let yaad_db = "${root_dir}/.yaad/yaad.db"
-    if !Fs.is_file!(yaad_db) {
-        return out
+fn _has_sh2_bridge!(root_dir: str) -> bool {
+    if Fs.exists!("${root_dir}/sh2.toml") || Fs.exists!("${root_dir}/.sh2") {
+        return true
     }
-    let sql_m = "SELECT CAST(id AS TEXT), trust, REPLACE(REPLACE(note, CHAR(10), ' '), '|', ' ') FROM Memory WHERE trust IN ('pinned','verified') ORDER BY id DESC LIMIT 40"
-    let m_rows = ast_db.query_str3!(yaad_db, sql_m)
-    if len(m_rows) == 0 {
-        return out
+    if Os.has_env!("HOME") && Fs.is_file!("${Os.env!("HOME")}/.local/share/sh2/sh2.db") {
+        return true
     }
-    let sql_a = "SELECT CAST(mem_id AS TEXT), path, sha256 FROM MemoryAnchor"
-    let a_rows = ast_db.query_str3!(yaad_db, sql_a)
-    var hash_cache: Map<str, str> = Map.new()
-    let goal_low = Str.lower(goal)
-    for row in m_rows {
-        let mid = row.0
-        let trust = row.1
-        let note = row.2
-        var anchors: [str] = []
-        var stale = false
-        var path_hit = false
-        for ar in a_rows {
-            if ar.0 == mid {
-                let apath = ar.1
-                let asha = ar.2
-                anchors = push(anchors, apath)
-                for tp in top_paths {
-                    if tp == apath {
-                        path_hit = true
-                    }
-                }
-                var cur_h = ""
-                if Map.has(hash_cache, apath) {
-                    cur_h = Map.get_or(hash_cache, apath, "")
-                } else {
-                    cur_h = match Fs.hash_file!("${root_dir}/${apath}") {
-                        Result.Ok(h) => h,
-                        Result.Err(_) => "MISSING",
-                    }
-                    hash_cache = Map.set(hash_cache, apath, cur_h)
-                }
-                if cur_h != asha {
-                    stale = true
-                }
-            }
-        }
-        if stale {
-            continue
-        }
-        var word_hit = false
-        let note_low = Str.lower(note)
-        for w in Str.split(goal_low, " ") {
-            let tw = Str.trim(w)
-            if len(tw) >= 4 && Str.contains(note_low, tw) {
-                word_hit = true
-            }
-        }
-        if path_hit || word_hit || trust == "pinned" {
-            out = push(out, _YaadMem {
-                id: mid,
-                trust: trust,
-                note: note,
-                anchors: anchors,
-            })
-            if len(out) >= 4 {
-                break
-            }
-        }
-    }
-    return out
+    return false
 }
 
-// ---------- #1: `dew_brief` (Turn-1 & Multi-Anchor Agent Context Pack) ----------
+// ---------- #1: `dew_brief` (Turn-1 & Multi-Anchor Agent Context Pack + MaxSim + Memories + Episodes) ----------
 pub fn run_brief_json!(cb: CachedBrain, root_dir: str, goal: str, top_k: i64, include_excerpts: bool) -> (str, str) {
-    return run_brief_json_opts!(cb, root_dir, goal, [], top_k, include_excerpts, false)
+    return run_brief_json_full!(cb, root_dir, goal, [], top_k, include_excerpts, false, "verified")
 }
 
 pub fn run_brief_json_with_touched!(cb: CachedBrain, root_dir: str, goal: str, touched: [str], top_k: i64, include_excerpts: bool) -> (str, str) {
-    return run_brief_json_opts!(cb, root_dir, goal, touched, top_k, include_excerpts, false)
+    return run_brief_json_full!(cb, root_dir, goal, touched, top_k, include_excerpts, false, "verified")
 }
 
 pub fn run_brief_json_opts!(cb: CachedBrain, root_dir: str, goal: str, touched: [str], top_k: i64, include_excerpts: bool, include_clusters: bool) -> (str, str) {
+    return run_brief_json_full!(cb, root_dir, goal, touched, top_k, include_excerpts, include_clusters, "verified")
+}
+
+pub fn run_brief_json_full!(cb: CachedBrain, root_dir: str, goal: str, touched: [str], top_k_in: i64, include_excerpts: bool, include_clusters: bool, min_trust: str) -> (str, str) {
+    let top_k = if top_k_in < 1 {
+        5
+    } else if top_k_in > 15 {
+        15
+    } else {
+        top_k_in
+    }
+    let stage1_k = Math.max_i64(top_k * 3, 18)
     let t0 = Time.monotonic_ns!()
-    let (entries, comps) = concept_brain.brief_rank_with_touched(cb.brain, goal, touched, top_k)
+    let (stage1_entries, comps) = concept_brain.brief_rank_with_touched(cb.brain, goal, touched, stage1_k)
     let rmap_opt = if include_clusters {
         Option.Some(concept_clusters.cluster_repo(cb.brain, 0))
     } else {
         Option.None
     }
-    let query_us = (Time.monotonic_ns!() - t0) / 1000
-    var top_paths: [str] = []
-    for e in entries {
-        top_paths = push(top_paths, e.path)
-    }
-    for t in touched {
-        top_paths = push(top_paths, t)
-    }
-    let t_vcmds = spawn _load_sh2_verify_cmds!(root_dir)
-    let t_ymems = spawn _load_yaad_memories!(root_dir, top_paths, goal)
-    let verify_cmds = task_join!(t_vcmds)
-    let yaad_mems = task_join!(t_ymems)
-    var entry_jsons: [str] = []
-    var text_lines: [str] = ["dew brief — goal: \"${goal}\" (${cb.brain.n_files} files, ${query_us}us F32x4 SIMD)", "", "ENTRY POINTS (jump straight here instead of grepping):"]
-    for idx in len(entries) {
-        let e = entries[idx]
+    // Stage 2: Pure F32x4 SIMD ColBERT MaxSim chunk reranking over Stage-1 candidates
+    let mq = maxsim.prepare_query(goal, cb.brain.tok_df, cb.brain.n_files)
+    var scored_cands: [_RerankedEntry] = []
+    for e in stage1_entries {
         let full = ast_db.full_path(e.path, root_dir)
         let content = match Fs.read_file!(full) {
             Result.Ok(s) => s,
             Result.Err(_) => "",
         }
+        let (ms, win_chunk) = maxsim.score_file_content(mq, e.path, content, cb.brain.tok_df, cb.brain.n_files)
+        let comb = e.score + ms * 0.35
+        scored_cands = push(scored_cands, _RerankedEntry {
+            entry: e,
+            content: content,
+            combined: comb,
+            maxsim_score: ms,
+            chunk: win_chunk,
+        })
+    }
+    var entries: [_RerankedEntry] = []
+    var picked_idx: [i64] = []
+    let want = Math.min_i64(top_k, len(scored_cands))
+    for _slot in want {
+        var best_i = -1
+        var best_s = -1000000.0
+        for ci in len(scored_cands) {
+            var seen = false
+            for pi in picked_idx {
+                if pi == ci {
+                    seen = true
+                }
+            }
+            if !seen && scored_cands[ci].combined > best_s {
+                best_s = scored_cands[ci].combined
+                best_i = ci
+            }
+        }
+        if best_i >= 0 {
+            picked_idx = push(picked_idx, best_i)
+            entries = push(entries, scored_cands[best_i])
+        }
+    }
+    let query_us = (Time.monotonic_ns!() - t0) / 1000
+    var pred_paths: [str] = []
+    var top_paths: [str] = []
+    for re in entries {
+        pred_paths = push(pred_paths, re.entry.path)
+        top_paths = push(top_paths, re.entry.path)
+    }
+    for t in touched {
+        top_paths = push(top_paths, t)
+    }
+    let t_vcmds = spawn _load_sh2_verify_cmds!(root_dir)
+    var episode_id = 0
+    var mems: [memory_store.MemoryView] = []
+    var ep_verify_cmd = ""
+    match memory_store.open_db!(root_dir) {
+        Result.Ok(mdb) => {
+            mems = memory_store.rank_memories!(mdb, root_dir, goal, top_paths, min_trust, false, 5)
+            episode_id = memory_store.record_episode!(mdb, goal, pred_paths)
+            ep_verify_cmd = memory_store.recent_verify_cmd!(mdb, pred_paths)
+        },
+        Result.Err(_) => {},
+    }
+    var verify_cmds = task_join!(t_vcmds)
+    if ep_verify_cmd != "" {
+        var dup = false
+        for vc in verify_cmds {
+            if vc == ep_verify_cmd {
+                dup = true
+            }
+        }
+        if !dup {
+            verify_cmds = push(verify_cmds, ep_verify_cmd)
+        }
+    }
+    var entry_jsons: [str] = []
+    var text_lines: [str] = ["dew brief — goal: \"${goal}\" (${cb.brain.n_files} files, ${query_us}us F32x4 SIMD+MaxSim, episode #${episode_id})", "", "ENTRY POINTS (jump straight here instead of grepping):"]
+    for idx in len(entries) {
+        let re = entries[idx]
+        let e = re.entry
+        let content = re.content
         let hits = concept_brain.find_top_hits(content, goal, "", 4)
         let (ln, sym) = if len(hits) > 0 {
             (hits[0].line, hits[0].symbol)
+        } else if re.maxsim_score > 0.15 && re.chunk.start_line > 0 {
+            (re.chunk.start_line, re.chunk.symbol)
         } else {
             concept_brain.find_best_anchor(content, goal, "")
         }
+        let end_ln = if re.chunk.end_line >= ln {
+            re.chunk.end_line
+        } else {
+            ln
+        }
+        let ms_round = Math.floor(re.maxsim_score * 1000.0) / 1000.0
         let sym_s = if sym != "" {
             " (${sym})"
         } else {
@@ -560,7 +580,12 @@ pub fn run_brief_json_opts!(cb: CachedBrain, root_dir: str, goal: str, touched: 
             },
             Option.None => "",
         }
-        text_lines = push(text_lines, "  ${idx + 1}. ${e.path}:${ln}${sym_s}  [${e.confidence_pct}% · ${e.reason}]${cl_sfx}")
+        let ms_tag = if re.maxsim_score > 0.15 {
+            " · maxsim=${ms_round}"
+        } else {
+            ""
+        }
+        text_lines = push(text_lines, "  ${idx + 1}. ${e.path}:${ln}${sym_s}  [${e.confidence_pct}% · ${e.reason}${ms_tag}]${cl_sfx}")
         var hit_jsons: [str] = []
         for h in hits {
             let hsym = if h.symbol != "" {
@@ -572,7 +597,11 @@ pub fn run_brief_json_opts!(cb: CachedBrain, root_dir: str, goal: str, touched: 
             hit_jsons = push(hit_jsons, Json.object([Json.entry("line", Json.encode_i64(h.line)), Json.entry("symbol", Json.encode_str(h.symbol)), Json.entry("snippet", Json.encode_str(h.snippet))]))
         }
         let excerpt = if include_excerpts && content != "" {
-            _excerpt_around(content, ln, 14)
+            if re.chunk.snippet != "" && re.maxsim_score > 0.15 {
+                re.chunk.snippet
+            } else {
+                _excerpt_around(content, ln, 14)
+            }
         } else {
             ""
         }
@@ -581,7 +610,7 @@ pub fn run_brief_json_opts!(cb: CachedBrain, root_dir: str, goal: str, touched: 
                 text_lines = push(text_lines, "     | ${el}")
             }
         }
-        var fields: [Json.Entry] = [Json.entry("path", Json.encode_str(e.path)), Json.entry("line", Json.encode_i64(ln)), Json.entry("symbol", Json.encode_str(sym)), Json.entry("confidence_pct", Json.encode_i64(e.confidence_pct)), Json.entry("reason", Json.encode_str(e.reason)), Json.entry("hits", "[${Str.join(hit_jsons, ",")}]")]
+        var fields: [Json.Entry] = [Json.entry("path", Json.encode_str(e.path)), Json.entry("line", Json.encode_i64(ln)), Json.entry("end_line", Json.encode_i64(end_ln)), Json.entry("symbol", Json.encode_str(sym)), Json.entry("confidence_pct", Json.encode_i64(e.confidence_pct)), Json.entry("maxsim", Json.encode_f64(ms_round)), Json.entry("reason", Json.encode_str(e.reason)), Json.entry("hits", "[${Str.join(hit_jsons, ",")}]")]
         match rmap_opt {
             Option.Some(rm) => match Map.get(rm.file_cluster, e.path) {
                 Option.Some(cid) => {
@@ -618,34 +647,133 @@ pub fn run_brief_json_opts!(cb: CachedBrain, root_dir: str, goal: str, touched: 
         }
     }
     var mem_jsons: [str] = []
-    if len(yaad_mems) > 0 {
+    if len(mems) > 0 {
         text_lines = push(text_lines, "")
-        text_lines = push(text_lines, "YAAD MEMORIES (fresh, SHA-256 verified from .yaad/yaad.db):")
-        for ym in yaad_mems {
-            let anch = if len(ym.anchors) > 0 {
-                "  [anchors: ${Str.join(ym.anchors, ", ")}]"
+        text_lines = push(text_lines, "REPO MEMORIES (fresh, SHA-256 verified from .dew/memory.db):")
+        for mv in mems {
+            let anch = if len(mv.anchors) > 0 {
+                "  [anchors: ${Str.join(mv.anchors, ", ")}]"
             } else {
                 ""
             }
-            text_lines = push(text_lines, "  - [#${ym.id} ${ym.trust}] ${ym.note}${anch}")
-            var a_js: [str] = []
-            for a in ym.anchors {
-                a_js = push(a_js, Json.encode_str(a))
-            }
-            mem_jsons = push(mem_jsons, Json.object([Json.entry("id", Json.encode_str(ym.id)), Json.entry("trust", Json.encode_str(ym.trust)), Json.entry("note", Json.encode_str(ym.note)), Json.entry("anchors", "[${Str.join(a_js, ",")}]")]))
+            text_lines = push(text_lines, "  - [#${mv.id} ${mv.trust}] ${mv.note}${anch}")
+            mem_jsons = push(mem_jsons, memory_store.encode_memory_view_json(mv))
         }
     }
     var cmd_jsons: [str] = []
     if len(verify_cmds) > 0 {
         text_lines = push(text_lines, "")
-        text_lines = push(text_lines, "RECENT PASSING VERIFY COMMANDS (from sh2.db):")
+        text_lines = push(text_lines, "RECENT PASSING VERIFY COMMANDS:")
         for cmd in verify_cmds {
             text_lines = push(text_lines, "  $ ${cmd}")
             cmd_jsons = push(cmd_jsons, Json.encode_str(cmd))
         }
     }
-    let json_str = Json.object([Json.entry("goal", Json.encode_str(goal)), Json.entry("indexed_files", Json.encode_i64(cb.brain.n_files)), Json.entry("query_us", Json.encode_i64(query_us)), Json.entry("entry_points", "[${Str.join(entry_jsons, ",")}]"), Json.entry("watch_companions", "[${Str.join(comp_jsons, ",")}]"), Json.entry("yaad_memories", "[${Str.join(mem_jsons, ",")}]"), Json.entry("verify_cmds", "[${Str.join(cmd_jsons, ",")}]")])
+    let json_str = Json.object([Json.entry("episode_id", Json.encode_i64(episode_id)), Json.entry("goal", Json.encode_str(goal)), Json.entry("indexed_files", Json.encode_i64(cb.brain.n_files)), Json.entry("query_us", Json.encode_i64(query_us)), Json.entry("entry_points", "[${Str.join(entry_jsons, ",")}]"), Json.entry("watch_companions", "[${Str.join(comp_jsons, ",")}]"), Json.entry("memories", "[${Str.join(mem_jsons, ",")}]"), Json.entry("verify_cmds", "[${Str.join(cmd_jsons, ",")}]")])
     return (json_str, Str.join(text_lines, "\n"))
+}
+
+// Online <1ms episode feedback loop: computes Recall@5, records telemetry, updates ConceptBrain weights & persists!
+pub fn apply_feedback!(cb: CachedBrain, root_dir: str, ep_id: i64, used_files: [str], outcome_in: str, verify_cmd: str) -> Result<(CachedBrain, bool, f64, i64), str> {
+    let t0 = Time.monotonic_ns!()
+    let db = memory_store.open_db!(root_dir)?
+    let ep = match memory_store.get_episode!(db, ep_id) {
+        Option.Some(e) => e,
+        Option.None => return Result.Err("episode #${ep_id} not found"),
+    }
+    var norm_used: [str] = []
+    for u in used_files {
+        let rel = ast_db.rel_to_root(u, root_dir)
+        if rel != "" {
+            var seen = false
+            for cur in norm_used {
+                if cur == rel {
+                    seen = true
+                }
+            }
+            if !seen {
+                norm_used = push(norm_used, rel)
+            }
+        }
+    }
+    let pred_list = if len(ep.predicted_csv) > 0 {
+        Str.split(ep.predicted_csv, ",")
+    } else {
+        []
+    }
+    var hits = 0
+    for cu in norm_used {
+        var k = 0
+        while k < len(pred_list) && k < 5 {
+            if pred_list[k] == cu {
+                hits += 1
+                break
+            }
+            k += 1
+        }
+    }
+    let r5 = if len(norm_used) > 0 {
+        Math.i64_to_f64(hits) / Math.i64_to_f64(len(norm_used))
+    } else {
+        0.0
+    }
+    let outcome = Str.lower(Str.trim(outcome_in))
+    let clean_outcome = if outcome == "pass" || outcome == "fail" || outcome == "abandoned" {
+        outcome
+    } else {
+        "pass"
+    }
+    memory_store.update_episode_feedback!(db, ep_id, norm_used, clean_outcome, verify_cmd, r5)
+    var next_cb = cb
+    var trained = false
+    if clean_outcome == "pass" && len(norm_used) > 0 {
+        var b = cb.brain
+        b = concept_brain.observe_commit(b, ep.goal, norm_used)
+        b = concept_brain.observe_commit(b, ep.goal, norm_used)
+        let _ = save_brain_weights!(root_dir, b)
+        // Also persist pairwise transitions so cold rebuilds retain feedback knowledge
+        if len(norm_used) >= 2 {
+            var trails = _load_live_trails!(root_dir)
+            var idx = 0
+            while idx + 1 < len(norm_used) {
+                trails = push(trails, _LiveTransition {
+                    prev: norm_used[idx],
+                    next: norm_used[idx + 1],
+                    sym: ep.goal,
+                })
+                idx += 1
+            }
+            if len(trails) > 128 {
+                var trimmed: [_LiveTransition] = []
+                var s = len(trails) - 128
+                while s < len(trails) {
+                    trimmed = push(trimmed, trails[s])
+                    s += 1
+                }
+                trails = trimmed
+            }
+            _save_live_trails!(root_dir, trails)
+        }
+        next_cb = CachedBrain {
+            ..cb,
+            brain: b,
+        }
+        trained = true
+    }
+    let dt_us = (Time.monotonic_ns!() - t0) / 1000
+    return Result.Ok((next_cb, trained, r5, dt_us))
+}
+
+pub fn run_stats_json!(cb: CachedBrain, root_dir: str) -> Result<(str, str), str> {
+    let db = memory_store.open_db!(root_dir)?
+    let has_sh2 = _has_sh2_bridge!(root_dir)
+    let has_ts = Fs.is_file!(ast_db.index_db_path(root_dir))
+    let commits_learned = Math.f64_to_i64(cb.brain.step)
+    let st = memory_store.compute_stats!(db, root_dir, cb.brain.n_files, commits_learned, has_sh2, has_ts)
+    let j = memory_store.encode_stats_json(st)
+    let r5_pct = Math.floor(st.rolling_recall5 * 1000.0) / 10.0
+    var lines: [str] = ["dew stats — ${root_dir}", "  files indexed:       ${st.files_indexed}", "  commits/steps:       ${st.commits_learned}", "  episodes:            ${st.episodes_total} total (${st.episodes_rated} rated)", "  rolling Recall@5:    ${r5_pct}%", "  est. tokens saved:   ~${st.estimated_tokens_saved}", "  memories:            ${st.fresh_memories} fresh, ${st.stale_memories} stale", "  bridges:             ts_index=${st.has_ts_index}, sh2=${st.has_sh2}"]
+    return Result.Ok((j, Str.join(lines, "\n")))
 }
 
 // ---------- #5: `dew_review_surprise` (Concept Diff Review + Forgotten Companions) ----------
@@ -1017,7 +1145,18 @@ pub fn format_smart_diff!(cb: CachedBrain, root_dir: str, ref_label: str, goal: 
     return (j, Str.join(text_lines, "\n"))
 }
 
-// ---------- CLI Subcommands: `dew brief` & `dew surprise` ----------
+fn _split_csv(s: str) -> [str] {
+    var out: [str] = []
+    for p in Str.split(s, ",") {
+        let t = Str.trim(p)
+        if len(t) > 0 {
+            out = push(out, t)
+        }
+    }
+    return out
+}
+
+// ---------- CLI Subcommands: `dew brief`, `dew surprise`, `dew remember`, `dew recall`, `dew forget`, `dew feedback`, `dew stats` ----------
 pub fn run_brief_cli!(args: [str]) -> Result<i64, str> {
     var root_dir = Os.cwd!()
     var goal = ""
@@ -1025,6 +1164,8 @@ pub fn run_brief_cli!(args: [str]) -> Result<i64, str> {
     var include_excerpts = false
     var include_clusters = false
     var json_out = false
+    var min_trust = "verified"
+    var touched: [str] = []
     var goal_parts: [str] = []
     var i = 2
     while i < len(args) {
@@ -1041,6 +1182,14 @@ pub fn run_brief_cli!(args: [str]) -> Result<i64, str> {
                 top_k = 5
             }
             i += 2
+        } else if a == "--touched" && i + 1 < len(args) {
+            for p in _split_csv(args[i + 1]) {
+                touched = push(touched, p)
+            }
+            i += 2
+        } else if a == "--min-trust" && i + 1 < len(args) {
+            min_trust = args[i + 1]
+            i += 2
         } else if a == "--excerpts" || a == "-e" {
             include_excerpts = true
             i += 1
@@ -1051,7 +1200,7 @@ pub fn run_brief_cli!(args: [str]) -> Result<i64, str> {
             json_out = true
             i += 1
         } else if a == "-h" || a == "--help" {
-            Io.println!("usage: dew brief <goal...> [--top N] [--excerpts] [--clusters] [--root dir] [--json]")
+            Io.println!("usage: dew brief <goal...> [--top N] [--touched a,b] [--min-trust verified] [--excerpts] [--clusters] [--root dir] [--json]")
             return Result.Ok(0)
         } else {
             goal_parts = push(goal_parts, a)
@@ -1065,7 +1214,258 @@ pub fn run_brief_cli!(args: [str]) -> Result<i64, str> {
         return Result.Err("dew brief: missing goal (usage: dew brief \"add auth middleware\" [--excerpts] [--clusters])")
     }
     let cb = build_brain!(root_dir)
-    let (j, txt) = run_brief_json_opts!(cb, root_dir, goal, [], top_k, include_excerpts, include_clusters)
+    let (j, txt) = run_brief_json_full!(cb, root_dir, goal, touched, top_k, include_excerpts, include_clusters, min_trust)
+    if json_out {
+        Io.println!(j)
+    } else {
+        Io.println!(txt)
+    }
+    return Result.Ok(0)
+}
+
+pub fn run_remember_cli!(args: [str]) -> Result<i64, str> {
+    var root_dir = Os.cwd!()
+    var note_parts: [str] = []
+    var files: [str] = []
+    var tags: [str] = []
+    var trust = "verified"
+    var json_out = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if (a == "-C" || a == "--root") && i + 1 < len(args) {
+            root_dir = args[i + 1]
+            i += 2
+        } else if (a == "--files" || a == "-f") && i + 1 < len(args) {
+            for p in _split_csv(args[i + 1]) {
+                files = push(files, p)
+            }
+            i += 2
+        } else if a == "--trust" && i + 1 < len(args) {
+            trust = args[i + 1]
+            i += 2
+        } else if a == "--tags" && i + 1 < len(args) {
+            for t in _split_csv(args[i + 1]) {
+                tags = push(tags, t)
+            }
+            i += 2
+        } else if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            Io.println!("usage: dew remember \"<note>\" [--files a,b] [--trust pinned|verified|inferred] [--tags x,y] [--root dir] [--json]")
+            return Result.Ok(0)
+        } else {
+            note_parts = push(note_parts, a)
+            i += 1
+        }
+    }
+    let note = Str.trim(Str.join(note_parts, " "))
+    if note == "" {
+        return Result.Err("dew remember: missing note text")
+    }
+    let db = memory_store.open_db!(root_dir)?
+    let mid = memory_store.save_memory!(db, root_dir, note, files, trust, tags)?
+    if json_out {
+        let j = Json.object([Json.entry("id", Json.encode_i64(mid)), Json.entry("trust", Json.encode_str(trust)), Json.entry("anchors", Json.encode_i64(len(files))), Json.entry("note", Json.encode_str(note))])
+        Io.println!(j)
+    } else {
+        Io.println!("saved memory #${mid} [${trust}] anchored to ${len(files)} file(s)")
+    }
+    return Result.Ok(0)
+}
+
+pub fn run_recall_cli!(args: [str]) -> Result<i64, str> {
+    var root_dir = Os.cwd!()
+    var q_parts: [str] = []
+    var include_stale = false
+    var limit = 10
+    var min_trust = "untrusted"
+    var json_out = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if (a == "-C" || a == "--root") && i + 1 < len(args) {
+            root_dir = args[i + 1]
+            i += 2
+        } else if a == "--stale" {
+            include_stale = true
+            i += 1
+        } else if (a == "--limit" || a == "-k") && i + 1 < len(args) {
+            limit = Str.parse_i64(args[i + 1])
+            if limit < 1 {
+                limit = 10
+            }
+            i += 2
+        } else if a == "--min-trust" && i + 1 < len(args) {
+            min_trust = args[i + 1]
+            i += 2
+        } else if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            Io.println!("usage: dew recall [\"<query>\"] [--stale] [--limit N] [--min-trust verified] [--root dir] [--json]")
+            return Result.Ok(0)
+        } else {
+            q_parts = push(q_parts, a)
+            i += 1
+        }
+    }
+    let query = Str.trim(Str.join(q_parts, " "))
+    let db = memory_store.open_db!(root_dir)?
+    let mems = memory_store.rank_memories!(db, root_dir, query, [], min_trust, include_stale, limit)
+    if json_out {
+        var items: [str] = []
+        for mv in mems {
+            items = push(items, memory_store.encode_memory_view_json(mv))
+        }
+        Io.println!(Json.object([Json.entry("count", Json.encode_i64(len(items))), Json.entry("memories", "[${Str.join(items, ",")}]")]))
+        return Result.Ok(0)
+    }
+    if len(mems) == 0 {
+        Io.println!("no matching memories")
+        return Result.Ok(0)
+    }
+    for mv in mems {
+        let state = if mv.is_stale {
+            "STALE (${Str.join(mv.stale_files, ",")})"
+        } else {
+            "fresh"
+        }
+        let anch = if len(mv.anchors) > 0 {
+            "  [${Str.join(mv.anchors, ", ")}]"
+        } else {
+            ""
+        }
+        Io.println!("#${mv.id} [${mv.trust} · ${state}] ${mv.note}${anch}")
+    }
+    return Result.Ok(0)
+}
+
+pub fn run_forget_cli!(args: [str]) -> Result<i64, str> {
+    var root_dir = Os.cwd!()
+    var prune_stale = false
+    var mem_id = 0
+    var json_out = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if (a == "-C" || a == "--root") && i + 1 < len(args) {
+            root_dir = args[i + 1]
+            i += 2
+        } else if a == "--stale" {
+            prune_stale = true
+            i += 1
+        } else if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            Io.println!("usage: dew forget <id | --stale> [--root dir] [--json]")
+            return Result.Ok(0)
+        } else if Str.is_i64(a) {
+            mem_id = Str.parse_i64(a)
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let db = memory_store.open_db!(root_dir)?
+    let removed = if prune_stale {
+        memory_store.prune_stale_memories!(db, root_dir)
+    } else if mem_id > 0 {
+        memory_store.delete_memory!(db, mem_id)
+    } else {
+        return Result.Err("dew forget: pass a memory <id> or --stale")
+    }
+    if json_out {
+        Io.println!(Json.object([Json.entry("removed", Json.encode_i64(removed))]))
+    } else {
+        Io.println!("removed ${removed} memory item(s)")
+    }
+    return Result.Ok(0)
+}
+
+pub fn run_feedback_cli!(args: [str]) -> Result<i64, str> {
+    var root_dir = Os.cwd!()
+    var ep_id = 0
+    var outcome = "pass"
+    var used: [str] = []
+    var verify_cmd = ""
+    var json_out = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if (a == "-C" || a == "--root") && i + 1 < len(args) {
+            root_dir = args[i + 1]
+            i += 2
+        } else if a == "--pass" {
+            outcome = "pass"
+            i += 1
+        } else if a == "--fail" {
+            outcome = "fail"
+            i += 1
+        } else if a == "--abandoned" {
+            outcome = "abandoned"
+            i += 1
+        } else if a == "--outcome" && i + 1 < len(args) {
+            outcome = args[i + 1]
+            i += 2
+        } else if a == "--used" && i + 1 < len(args) {
+            for p in _split_csv(args[i + 1]) {
+                used = push(used, p)
+            }
+            i += 2
+        } else if a == "--cmd" && i + 1 < len(args) {
+            verify_cmd = args[i + 1]
+            i += 2
+        } else if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            Io.println!("usage: dew feedback <episode_id> [--pass|--fail|--abandoned] --used a,b [--cmd \"...\"] [--root dir] [--json]")
+            return Result.Ok(0)
+        } else if ep_id == 0 && Str.is_i64(a) {
+            ep_id = Str.parse_i64(a)
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if ep_id <= 0 {
+        return Result.Err("dew feedback: missing numeric <episode_id>")
+    }
+    let cb = build_brain!(root_dir)
+    let (_, trained, r5, dt_us) = apply_feedback!(cb, root_dir, ep_id, used, outcome, verify_cmd)?
+    let r5_round = Math.floor(r5 * 1000.0) / 1000.0
+    if json_out {
+        Io.println!(Json.object([Json.entry("episode_id", Json.encode_i64(ep_id)), Json.entry("outcome", Json.encode_str(outcome)), Json.entry("ncm_updated", Json.encode_bool(trained)), Json.entry("recall_at_5", Json.encode_f64(r5_round)), Json.entry("update_us", Json.encode_i64(dt_us))]))
+    } else {
+        Io.println!("episode #${ep_id} [${outcome}] Recall@5=${Math.floor(r5 * 1000.0) / 10.0}% ncm_updated=${trained} (${dt_us}us)")
+    }
+    return Result.Ok(0)
+}
+
+pub fn run_stats_cli!(args: [str]) -> Result<i64, str> {
+    var root_dir = Os.cwd!()
+    var json_out = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if (a == "-C" || a == "--root") && i + 1 < len(args) {
+            root_dir = args[i + 1]
+            i += 2
+        } else if a == "--json" {
+            json_out = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            Io.println!("usage: dew stats [--root dir] [--json]")
+            return Result.Ok(0)
+        } else {
+            i += 1
+        }
+    }
+    let cb = build_brain!(root_dir)
+    let (j, txt) = run_stats_json!(cb, root_dir)?
     if json_out {
         Io.println!(j)
     } else {

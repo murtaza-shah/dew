@@ -1,0 +1,277 @@
+import src.core.concept_brain as concept_brain
+import src.core.maxsim as maxsim
+import std.Fs
+import std.Io
+import std.Map
+import std.Math
+import std.Os
+import std.Str
+import std.Time
+
+// Leak-free 80/20 chronological git-history replay benchmark for `dew`'s unified ConceptBrain:
+//   - Stage-1: F32x4 SIMD NCM + BM25 + co-edit + structural links (`concept_brain.brief_rank_with_touched`)
+//   - Stage-2: Pure F32x4 SIMD ColBERT MaxSim chunk reranking (`maxsim.score_file_content`)
+// Usage (from dew repo root):
+//   maza run --release bench/replay.mz -- <repo_path> [max_commits]
+struct _CommitRec {
+    hash: str,
+    msg: str,
+    files: [str],
+}
+
+fn _is_source_file(p: str) -> bool {
+    if len(p) == 0 {
+        return false
+    }
+    let lo = Str.lower(p)
+    let skip_exts = [".wasm", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".pdf", ".db", ".db-wal", ".db-shm", ".lock", ".woff", ".woff2", ".ttf", ".map", ".snap", ".zip", ".tar", ".gz", ".o", ".a", ".so", ".dylib", ".exe", ".pyc", ".yad", ".weights"]
+    for ext in skip_exts {
+        if Str.ends_with(lo, ext) {
+            return false
+        }
+    }
+    if Str.contains(lo, "package-lock") || Str.contains(lo, "pnpm-lock") || Str.contains(lo, "yarn.lock") || Str.starts_with(lo, ".git/") || Str.starts_with(lo, ".dew/") || Str.starts_with(lo, ".maza/") || Str.starts_with(lo, ".yaad/") {
+        return false
+    }
+    return true
+}
+
+fn _git_run!(root: str, args: [str]) -> Result<str, str> {
+    let spec = Os.with_cwd(Os.cmd("git", args), root)
+    let out = Os.exec_with!(spec)?
+    if out.status != 0 {
+        return Result.Err(out.stderr)
+    }
+    return Result.Ok(out.stdout)
+}
+
+fn _list_repo_files!(root: str) -> [str] {
+    var out: [str] = []
+    match _git_run!(root, ["ls-files"]) {
+        Result.Ok(txt) => {
+            for line in Str.lines(txt) {
+                let p = Str.trim(line)
+                if len(p) > 0 && _is_source_file(p) && Fs.is_file!("${root}/${p}") {
+                    out = push(out, p)
+                    if len(out) >= concept_brain.MAX_FILES {
+                        break
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+fn _read_commits!(root: str, max_commits: i64) -> [_CommitRec] {
+    let raw = match _git_run!(root, ["log", "--reverse", "--no-merges", "--name-only", "-n${max_commits}", "--pretty=format:DEW_BENCH|%H|%s"]) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return [],
+    }
+    var out: [_CommitRec] = []
+    var cur_hash = ""
+    var cur_msg = ""
+    var cur_files: [str] = []
+    for line in Str.lines(raw) {
+        if Str.starts_with(line, "DEW_BENCH|") {
+            if len(cur_hash) > 0 && len(cur_files) >= 1 && len(cur_files) <= 20 {
+                out = push(out, _CommitRec {
+                    hash: cur_hash,
+                    msg: cur_msg,
+                    files: cur_files,
+                })
+            }
+            let rest = Str.substr(line, 10, len(line) - 10)
+            let sep = Str.find(rest, "|")
+            if sep > 0 {
+                cur_hash = Str.substr(rest, 0, sep)
+                cur_msg = Str.substr(rest, sep + 1, len(rest) - sep - 1)
+            } else {
+                cur_hash = rest
+                cur_msg = ""
+            }
+            cur_files = []
+        } else {
+            let p = Str.trim(line)
+            if len(p) > 0 && _is_source_file(p) {
+                cur_files = push(cur_files, p)
+            }
+        }
+    }
+    if len(cur_hash) > 0 && len(cur_files) >= 1 && len(cur_files) <= 20 {
+        out = push(out, _CommitRec {
+            hash: cur_hash,
+            msg: cur_msg,
+            files: cur_files,
+        })
+    }
+    return out
+}
+
+fn _recall_at_k(preds: [str], targets: [str], k: i64) -> f64 {
+    if len(targets) == 0 {
+        return 0.0
+    }
+    var hits = 0
+    for t in targets {
+        var i = 0
+        while i < len(preds) && i < k {
+            if preds[i] == t {
+                hits += 1
+                break
+            }
+            i += 1
+        }
+    }
+    return Math.i64_to_f64(hits) / Math.i64_to_f64(len(targets))
+}
+
+fn _mrr_at_k(preds: [str], targets: [str], k: i64) -> f64 {
+    var i = 0
+    while i < len(preds) && i < k {
+        for t in targets {
+            if preds[i] == t {
+                return 1.0 / Math.i64_to_f64(i + 1)
+            }
+        }
+        i += 1
+    }
+    return 0.0
+}
+
+fn main!() -> i64 {
+    let argv = Os.args!()
+    var root = Os.cwd!()
+    var max_c = 400
+    var pos: [str] = []
+    var ai = 1
+    while ai < len(argv) {
+        if argv[ai] != "--" {
+            pos = push(pos, argv[ai])
+        }
+        ai += 1
+    }
+    if len(pos) >= 1 {
+        root = pos[0]
+    }
+    if len(pos) >= 2 && Str.is_i64(pos[1]) {
+        max_c = Str.parse_i64(pos[1])
+    }
+    let t0 = Time.now_ms!()
+    let files = _list_repo_files!(root)
+    var brain = concept_brain.brain_new()
+    var contents: Map<str, str> = Map.new()
+    for rel in files {
+        let txt = match Fs.read_file!("${root}/${rel}") {
+            Result.Ok(s) => s,
+            Result.Err(_) => "",
+        }
+        contents = Map.set(contents, rel, txt)
+        let (nb, _) = concept_brain.register_file(brain, rel, txt)
+        brain = nb
+    }
+    concept_brain.refresh_idf(brain)
+    let t_idx = Time.now_ms!() - t0
+    let commits = _read_commits!(root, max_c)
+    let n_commits = len(commits)
+    if n_commits < 10 {
+        Io.println!("Not enough commits (${n_commits}) in ${root}")
+        return 1
+    }
+    let split = (n_commits * 8) / 10
+    let t_tr0 = Time.now_ms!()
+    for ci in split {
+        let c = commits[ci]
+        brain = concept_brain.observe_commit(brain, c.msg, c.files)
+    }
+    let t_train = Time.now_ms!() - t_tr0
+    var eval_cnt = 0
+    var s1_r5 = 0.0
+    var s1_r10 = 0.0
+    var s1_mrr = 0.0
+    var s2_r5 = 0.0
+    var s2_r10 = 0.0
+    var s2_mrr = 0.0
+    var s1_us_sum = 0
+    var s2_us_sum = 0
+    var ci = split
+    while ci < n_commits {
+        let c = commits[ci]
+        var valid_targets: [str] = []
+        for p in c.files {
+            if Map.has(brain.file_to_id, p) {
+                valid_targets = push(valid_targets, p)
+            }
+        }
+        if len(valid_targets) > 0 && len(Str.trim(c.msg)) >= 6 {
+            let qt0 = Time.monotonic_ns!()
+            let (entries, _) = concept_brain.brief_rank_with_touched(brain, c.msg, [], 18)
+            let qt1 = Time.monotonic_ns!()
+            var s1_paths: [str] = []
+            for e in entries {
+                s1_paths = push(s1_paths, e.path)
+            }
+            // Stage 2: MaxSim rerank over Stage-1 top 18
+            let mq = maxsim.prepare_query(c.msg, brain.tok_df, brain.n_files)
+            var comb_scores: [f64] = []
+            for e in entries {
+                let txt = Map.get_or(contents, e.path, "")
+                let (ms, _) = maxsim.score_file_content(mq, e.path, txt, brain.tok_df, brain.n_files)
+                comb_scores = push(comb_scores, e.score + ms * 0.35)
+            }
+            var s2_paths: [str] = []
+            var used_i: [i64] = []
+            let want = Math.min_i64(10, len(entries))
+            for _slot in want {
+                var bi = -1
+                var bs = -1000000.0
+                for j in len(entries) {
+                    var seen = false
+                    for u in used_i {
+                        if u == j {
+                            seen = true
+                        }
+                    }
+                    if !seen && comb_scores[j] > bs {
+                        bs = comb_scores[j]
+                        bi = j
+                    }
+                }
+                if bi >= 0 {
+                    used_i = push(used_i, bi)
+                    s2_paths = push(s2_paths, entries[bi].path)
+                }
+            }
+            let qt2 = Time.monotonic_ns!()
+            s1_us_sum += (qt1 - qt0) / 1000
+            s2_us_sum += (qt2 - qt0) / 1000
+            s1_r5 += _recall_at_k(s1_paths, valid_targets, 5)
+            s1_r10 += _recall_at_k(s1_paths, valid_targets, 10)
+            s1_mrr += _mrr_at_k(s1_paths, valid_targets, 10)
+            s2_r5 += _recall_at_k(s2_paths, valid_targets, 5)
+            s2_r10 += _recall_at_k(s2_paths, valid_targets, 10)
+            s2_mrr += _mrr_at_k(s2_paths, valid_targets, 10)
+            eval_cnt += 1
+        }
+        // Online chronological update after evaluating commit ci (zero leakage!)
+        brain = concept_brain.observe_commit(brain, c.msg, c.files)
+        ci += 1
+    }
+    if eval_cnt == 0 {
+        Io.println!("No evaluable test commits in ${root}")
+        return 1
+    }
+    let denom = Math.i64_to_f64(eval_cnt)
+    let p_s1_r5 = Math.floor((s1_r5 / denom) * 1000.0) / 10.0
+    let p_s1_r10 = Math.floor((s1_r10 / denom) * 1000.0) / 10.0
+    let p_s1_mrr = Math.floor((s1_mrr / denom) * 1000.0) / 10.0
+    let p_s2_r5 = Math.floor((s2_r5 / denom) * 1000.0) / 10.0
+    let p_s2_r10 = Math.floor((s2_r10 / denom) * 1000.0) / 10.0
+    let p_s2_mrr = Math.floor((s2_mrr / denom) * 1000.0) / 10.0
+    Io.println!("=== dew Unified ConceptBrain Replay Benchmark ===")
+    Io.println!("Repo: ${root} (${brain.n_files} files, index=${t_idx}ms, train=${split} commits in ${t_train}ms, test=${eval_cnt} commits)")
+    Io.println!("  Stage-1 (NCM+BM25+CoEdit):        R@5=${p_s1_r5}%  R@10=${p_s1_r10}%  MRR@10=${p_s1_mrr}%  avg=${s1_us_sum / eval_cnt}us/q")
+    Io.println!("  Stage-2 (+F32x4 SIMD MaxSim):     R@5=${p_s2_r5}%  R@10=${p_s2_r10}%  MRR@10=${p_s2_mrr}%  avg=${s2_us_sum / eval_cnt}us/q")
+    return 0
+}

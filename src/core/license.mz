@@ -1,0 +1,361 @@
+import core.ed25519
+import std.Base64
+import std.Json
+import std.Str
+
+// 100% Pure Offline Ed25519 License Token Signing & Verification.
+// Token format: dew_live_<base64url(json_payload)>.<base64url(ed25519_sig64)>
+// Strictly pure (no I/O, no SQL, no spawn, no extern fn) to satisfy maza.toml `core-is-pure`.
+
+pub const LICENSE_PREFIX = "dew_live_"
+pub const DAY_MS: i64 = 86400000
+pub const GRACE_PERIOD_DAYS: i64 = 14
+pub const GRACE_PERIOD_MS: i64 = 1209600000
+
+// Embedded release Ed25519 public key (32-byte lowercase hex).
+// Override at runtime via DEW_LICENSE_PUBKEY (or --pubkey) for testing / self-hosted builds.
+pub const DEW_RELEASE_PUBKEY_HEX = "136f4cbc798720c6dbe17a806e31cf6e870c337148d391363096b0ba24fb9c5f"
+pub const DEFAULT_PUBKEY_HEX = DEW_RELEASE_PUBKEY_HEX
+
+pub struct LicensePayload {
+    v: i64,
+    id: str,
+    org: str,
+    tier: str, // "personal" | "team" | "enterprise"
+    seats: i64,
+    exp_ms: i64, // 0 = perpetual
+    features: [str],
+}
+
+pub enum LicenseStatus {
+    Valid,
+    GracePeriod,
+    Expired,
+    Invalid(str),
+    Unlicensed,
+}
+
+pub struct LicenseCheck {
+    status: LicenseStatus,
+    payload: Option<LicensePayload>,
+    reason: str,
+    days_remaining: i64,
+    grace_days_left: i64,
+}
+
+pub fn is_valid_tier(tier: str) -> bool {
+    return tier == "personal" || tier == "team" || tier == "enterprise"
+}
+
+pub fn status_name(st: LicenseStatus) -> str {
+    return match st {
+        LicenseStatus.Valid => "valid",
+        LicenseStatus.GracePeriod => "grace_period",
+        LicenseStatus.Expired => "expired",
+        LicenseStatus.Invalid(_) => "invalid",
+        LicenseStatus.Unlicensed => "unlicensed",
+    }
+}
+
+pub fn is_active(st: LicenseStatus) -> bool {
+    return match st {
+        LicenseStatus.Valid => true,
+        LicenseStatus.GracePeriod => true,
+        _ => false,
+    }
+}
+
+pub fn encode_payload_json(p: LicensePayload) -> str {
+    var feat_enc: [str] = []
+    for f in p.features {
+        feat_enc = push(feat_enc, Json.encode_str(f))
+    }
+    return Json.object([
+        Json.entry("v", Json.encode_i64(p.v)),
+        Json.entry("id", Json.encode_str(p.id)),
+        Json.entry("org", Json.encode_str(p.org)),
+        Json.entry("tier", Json.encode_str(p.tier)),
+        Json.entry("seats", Json.encode_i64(p.seats)),
+        Json.entry("exp_ms", Json.encode_i64(p.exp_ms)),
+        Json.entry("features", Json.array(feat_enc)),
+    ])
+}
+
+pub fn decode_payload_json(raw: str) -> Result<LicensePayload, str> {
+    let root = Json.parse(raw)?
+    if Json.kind(root) != "object" {
+        return Result.Err("license payload must be a JSON object")
+    }
+    let v = Json.get_i64(root, "v")?
+    let id = Json.get_str(root, "id")?
+    let org = Json.get_str(root, "org")?
+    let tier = Str.lower(Str.trim(Json.get_str(root, "tier")?))
+    let seats = Json.get_i64(root, "seats")?
+    let exp_ms = Json.get_i64(root, "exp_ms")?
+    var features: [str] = []
+    if Json.has(root, "features") {
+        let fv = Json.get(root, "features")
+        if Json.kind(fv) != "array" {
+            return Result.Err("license field 'features' must be a JSON array")
+        }
+        features = Json.array_strs(fv)
+    }
+    return Result.Ok(LicensePayload {
+        v: v,
+        id: id,
+        org: org,
+        tier: tier,
+        seats: seats,
+        exp_ms: exp_ms,
+        features: features,
+    })
+}
+
+fn _validate_payload(p: LicensePayload) -> Result<bool, str> {
+    if p.v != 1 {
+        return Result.Err("unsupported license version: ${p.v}")
+    }
+    if Str.trim(p.org) == "" {
+        return Result.Err("license payload missing organization name")
+    }
+    if !is_valid_tier(p.tier) {
+        return Result.Err("invalid license tier '${p.tier}' (expected personal, team, or enterprise)")
+    }
+    if p.seats < 0 {
+        return Result.Err("license seats must be non-negative")
+    }
+    if p.exp_ms < 0 {
+        return Result.Err("license exp_ms must be non-negative")
+    }
+    return Result.Ok(true)
+}
+
+fn _invalid_check(reason: str) -> LicenseCheck {
+    return LicenseCheck {
+        status: LicenseStatus.Invalid(reason),
+        payload: Option.None,
+        reason: reason,
+        days_remaining: 0,
+        grace_days_left: 0,
+    }
+}
+
+// Sign a LicensePayload offline with a 32-byte hex-encoded Ed25519 seed.
+pub fn sign_license(payload: LicensePayload, seed_hex: str) -> Result<str, str> {
+    let norm = LicensePayload {
+        v: payload.v,
+        id: Str.trim(payload.id),
+        org: Str.trim(payload.org),
+        tier: Str.lower(Str.trim(payload.tier)),
+        seats: payload.seats,
+        exp_ms: payload.exp_ms,
+        features: payload.features,
+    }
+    let _ = _validate_payload(norm)?
+    let seed32 = Base64.hex_decode(Str.trim(seed_hex))?
+    if len(seed32) != 32 {
+        return Result.Err("Ed25519 seed hex must decode to 32 bytes (got ${len(seed32)})")
+    }
+    let payload_json = encode_payload_json(norm)
+    let payload_b64 = Base64.url_encode(payload_json)
+    let signing_input = LICENSE_PREFIX + payload_b64
+    let sig64 = ed25519.sign(seed32, signing_input)?
+    let sig_b64 = Base64.url_encode(sig64)
+    return Result.Ok("${LICENSE_PREFIX}${payload_b64}.${sig_b64}")
+}
+
+// Verify a dew_live_... license token completely offline against a 32-byte hex Ed25519 public key.
+pub fn verify_license(token: str, pubkey_hex: str, now_ms: i64) -> LicenseCheck {
+    let tok = Str.trim(token)
+    if tok == "" {
+        return LicenseCheck {
+            status: LicenseStatus.Unlicensed,
+            payload: Option.None,
+            reason: "no license key configured",
+            days_remaining: 0,
+            grace_days_left: 0,
+        }
+    }
+    let pub32 = match Base64.hex_decode(Str.trim(pubkey_hex)) {
+        Result.Ok(bs) => bs,
+        Result.Err(_) => return _invalid_check("invalid Ed25519 public key hex"),
+    }
+    if len(pub32) != 32 {
+        return _invalid_check("invalid Ed25519 public key length")
+    }
+    if !Str.starts_with(tok, LICENSE_PREFIX) {
+        return _invalid_check("license token must start with '${LICENSE_PREFIX}'")
+    }
+    let rest = Str.substr(tok, len(LICENSE_PREFIX), len(tok) - len(LICENSE_PREFIX))
+    let dot = Str.find(rest, ".")
+    if dot <= 0 || dot >= len(rest) - 1 {
+        return _invalid_check("malformed license token (expected <payload>.<signature>)")
+    }
+    let payload_b64 = Str.substr(rest, 0, dot)
+    let sig_b64 = Str.substr(rest, dot + 1, len(rest) - dot - 1)
+    if Str.contains(sig_b64, ".") {
+        return _invalid_check("malformed license token (unexpected extra '.')")
+    }
+    let sig64 = match Base64.url_decode(sig_b64) {
+        Result.Ok(bs) => bs,
+        Result.Err(_) => return _invalid_check("invalid base64url signature encoding"),
+    }
+    if len(sig64) != 64 {
+        return _invalid_check("invalid Ed25519 signature length (expected 64 bytes)")
+    }
+    // Verify cryptographic signature BEFORE parsing payload JSON.
+    let signing_input = LICENSE_PREFIX + payload_b64
+    if !ed25519.verify(pub32, signing_input, sig64) {
+        return _invalid_check("invalid Ed25519 signature")
+    }
+    let payload_json = match Base64.url_decode(payload_b64) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return _invalid_check("invalid base64url payload encoding"),
+    }
+    let payload = match decode_payload_json(payload_json) {
+        Result.Ok(p) => p,
+        Result.Err(e) => return _invalid_check("malformed license payload: ${e}"),
+    }
+    match _validate_payload(payload) {
+        Result.Ok(_) => {},
+        Result.Err(e) => return _invalid_check(e),
+    }
+    if payload.exp_ms == 0 {
+        return LicenseCheck {
+            status: LicenseStatus.Valid,
+            payload: Option.Some(payload),
+            reason: "valid (perpetual)",
+            days_remaining: 0,
+            grace_days_left: 0,
+        }
+    }
+    if now_ms <= payload.exp_ms {
+        let rem_ms = payload.exp_ms - now_ms
+        let days_left = (rem_ms + DAY_MS - 1) / DAY_MS
+        return LicenseCheck {
+            status: LicenseStatus.Valid,
+            payload: Option.Some(payload),
+            reason: "valid",
+            days_remaining: days_left,
+            grace_days_left: 0,
+        }
+    }
+    let grace_end = payload.exp_ms + GRACE_PERIOD_MS
+    if now_ms <= grace_end {
+        let rem_grace = grace_end - now_ms
+        let grace_left = (rem_grace + DAY_MS - 1) / DAY_MS
+        return LicenseCheck {
+            status: LicenseStatus.GracePeriod,
+            payload: Option.Some(payload),
+            reason: "license expired; within ${GRACE_PERIOD_DAYS}-day grace period",
+            days_remaining: 0,
+            grace_days_left: grace_left,
+        }
+    }
+    return LicenseCheck {
+        status: LicenseStatus.Expired,
+        payload: Option.Some(payload),
+        reason: "license expired beyond ${GRACE_PERIOD_DAYS}-day grace period",
+        days_remaining: 0,
+        grace_days_left: 0,
+    }
+}
+
+// ==================== PURE UNIT TESTS ====================
+
+// Roundtrip sign -> verify (perpetual & time-bounded)
+expect {
+    let seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    let pub_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let exp = 1800000000000
+    let p = LicensePayload {
+        v: 1,
+        id: "lic_acme_01",
+        org: "Acme Engineering",
+        tier: "team",
+        seats: 25,
+        exp_ms: exp,
+        features: ["ci", "mutate"],
+    }
+    let tok = match sign_license(p, seed_hex) {
+        Result.Ok(t) => t,
+        Result.Err(_) => "",
+    }
+    let chk = verify_license(tok, pub_hex, exp - 10 * DAY_MS)
+    let ok_payload = match chk.payload {
+        Option.Some(got) => got.org == "Acme Engineering" && got.tier == "team" && got.seats == 25 && len(got.features) == 2 && got.features[0] == "ci",
+        Option.None => false,
+    }
+    Str.starts_with(tok, LICENSE_PREFIX) && chk.status == LicenseStatus.Valid && chk.days_remaining == 10 && ok_payload
+}
+
+// Expiry vs 14-day grace period boundary checks
+expect {
+    let seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    let pub_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let exp = 1800000000000
+    let p = LicensePayload {
+        v: 1,
+        id: "lic_grace_01",
+        org: "Grace Corp",
+        tier: "enterprise",
+        seats: 100,
+        exp_ms: exp,
+        features: [],
+    }
+    let tok = match sign_license(p, seed_hex) {
+        Result.Ok(t) => t,
+        Result.Err(_) => "",
+    }
+    let at_exp = verify_license(tok, pub_hex, exp)
+    let in_grace = verify_license(tok, pub_hex, exp + 5 * DAY_MS)
+    let end_grace = verify_license(tok, pub_hex, exp + GRACE_PERIOD_MS)
+    let past_grace = verify_license(tok, pub_hex, exp + GRACE_PERIOD_MS + 1)
+    at_exp.status == LicenseStatus.Valid && in_grace.status == LicenseStatus.GracePeriod && in_grace.grace_days_left == 9 && end_grace.status == LicenseStatus.GracePeriod && past_grace.status == LicenseStatus.Expired && is_active(in_grace.status) && !is_active(past_grace.status)
+}
+
+// Tampered payload rejection & wrong public key rejection & unlicensed empty string
+expect {
+    let seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    let pub_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let wrong_pub_hex = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    let p = LicensePayload {
+        v: 1,
+        id: "lic_tamper_01",
+        org: "Real Org",
+        tier: "team",
+        seats: 5,
+        exp_ms: 0,
+        features: [],
+    }
+    let tok = match sign_license(p, seed_hex) {
+        Result.Ok(t) => t,
+        Result.Err(_) => "",
+    }
+    // Swap payload with forged enterprise/999-seats payload while keeping original signature
+    let forged = LicensePayload {
+        v: 1,
+        id: "lic_tamper_01",
+        org: "Real Org",
+        tier: "enterprise",
+        seats: 999,
+        exp_ms: 0,
+        features: [],
+    }
+    let dot = Str.find(tok, ".")
+    let sig_part = Str.substr(tok, dot + 1, len(tok) - dot - 1)
+    let tampered_tok = LICENSE_PREFIX + Base64.url_encode(encode_payload_json(forged)) + "." + sig_part
+    let chk_ok = verify_license(tok, pub_hex, 1700000000000)
+    let chk_tampered = verify_license(tampered_tok, pub_hex, 1700000000000)
+    let chk_wrong_key = verify_license(tok, wrong_pub_hex, 1700000000000)
+    let chk_unlicensed = verify_license("", pub_hex, 1700000000000)
+    let tampered_invalid = match chk_tampered.status {
+        LicenseStatus.Invalid(_) => true,
+        _ => false,
+    }
+    let wrong_invalid = match chk_wrong_key.status {
+        LicenseStatus.Invalid(_) => true,
+        _ => false,
+    }
+    chk_ok.status == LicenseStatus.Valid && tampered_invalid && wrong_invalid && chk_unlicensed.status == LicenseStatus.Unlicensed
+}

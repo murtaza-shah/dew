@@ -1,0 +1,297 @@
+import src.core.concept_brain as concept_brain
+import std.Fs
+import std.Io
+import std.Map
+import std.Math
+import std.Os
+import std.Str
+import std.Time
+
+// Leak-free 80/20 chronological benchmark for `dew surprise` (`surprise_rank` + `find_forgotten`):
+//   1. Forgotten-Companion Leave-One-Out (LOO):
+//      Hold out 1 file from each multi-file test commit, run `find_forgotten(brain, msg, remaining, 5)`,
+//      and measure Recall@1, Recall@3, Recall@5, and MRR@5.
+//   2. Off-Goal / Accidental-Edit Detection:
+//      Inject 1 deterministic unrelated file into each test commit, run `surprise_rank(brain, msg, files + [noise])`,
+//      and measure Top-1 Detection Accuracy + mean surprise gap (noise_pct vs genuine_pct).
+// Usage (from dew repo root):
+//   maza run --release bench/surprise_bench.mz -- <repo_path> [max_commits]
+struct _CommitRec {
+    hash: str,
+    msg: str,
+    files: [str],
+}
+
+fn _is_source_file(p: str) -> bool {
+    if len(p) == 0 {
+        return false
+    }
+    let lo = Str.lower(p)
+    let skip_exts = [".wasm", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".pdf", ".db", ".db-wal", ".db-shm", ".lock", ".woff", ".woff2", ".ttf", ".map", ".snap", ".zip", ".tar", ".gz", ".o", ".a", ".so", ".dylib", ".exe", ".pyc", ".yad", ".weights"]
+    for ext in skip_exts {
+        if Str.ends_with(lo, ext) {
+            return false
+        }
+    }
+    if Str.contains(lo, "package-lock") || Str.contains(lo, "pnpm-lock") || Str.contains(lo, "yarn.lock") || Str.starts_with(lo, ".git/") || Str.starts_with(lo, ".dew/") || Str.starts_with(lo, ".maza/") || Str.starts_with(lo, ".yaad/") {
+        return false
+    }
+    return true
+}
+
+fn _git_run!(root: str, args: [str]) -> Result<str, str> {
+    let spec = Os.with_cwd(Os.cmd("git", args), root)
+    let out = Os.exec_with!(spec)?
+    if out.status != 0 {
+        return Result.Err(out.stderr)
+    }
+    return Result.Ok(out.stdout)
+}
+
+fn _list_repo_files!(root: str) -> [str] {
+    var out: [str] = []
+    match _git_run!(root, ["ls-files"]) {
+        Result.Ok(txt) => {
+            for line in Str.lines(txt) {
+                let p = Str.trim(line)
+                if len(p) > 0 && _is_source_file(p) && Fs.is_file!("${root}/${p}") {
+                    out = push(out, p)
+                    if len(out) >= concept_brain.MAX_FILES {
+                        break
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+fn _read_commits!(root: str, max_commits: i64) -> [_CommitRec] {
+    let raw = match _git_run!(root, ["log", "--reverse", "--no-merges", "--name-only", "-n${max_commits}", "--pretty=format:DEW_SURP|%H|%s"]) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return [],
+    }
+    var out: [_CommitRec] = []
+    var cur_hash = ""
+    var cur_msg = ""
+    var cur_files: [str] = []
+    for line in Str.lines(raw) {
+        if Str.starts_with(line, "DEW_SURP|") {
+            if len(cur_hash) > 0 && len(cur_files) >= 1 && len(cur_files) <= 20 {
+                out = push(out, _CommitRec {
+                    hash: cur_hash,
+                    msg: cur_msg,
+                    files: cur_files,
+                })
+            }
+            let rest = Str.substr(line, 9, len(line) - 9)
+            let sep = Str.find(rest, "|")
+            if sep > 0 {
+                cur_hash = Str.substr(rest, 0, sep)
+                cur_msg = Str.substr(rest, sep + 1, len(rest) - sep - 1)
+            } else {
+                cur_hash = rest
+                cur_msg = ""
+            }
+            cur_files = []
+        } else {
+            let p = Str.trim(line)
+            if len(p) > 0 && _is_source_file(p) {
+                cur_files = push(cur_files, p)
+            }
+        }
+    }
+    if len(cur_hash) > 0 && len(cur_files) >= 1 && len(cur_files) <= 20 {
+        out = push(out, _CommitRec {
+            hash: cur_hash,
+            msg: cur_msg,
+            files: cur_files,
+        })
+    }
+    return out
+}
+
+fn _contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    return false
+}
+
+fn _pick_noise_file(all_files: [str], commit_files: [str], seed: i64) -> str {
+    let n = len(all_files)
+    if n <= len(commit_files) {
+        return ""
+    }
+    var idx = (seed * 2654435761) % n
+    if idx < 0 {
+        idx = -idx
+    }
+    for step in n {
+        let cand = all_files[(idx + step) % n]
+        if !_contains_str(commit_files, cand) {
+            return cand
+        }
+    }
+    return ""
+}
+
+fn main!() -> i64 {
+    let argv = Os.args!()
+    var root = Os.cwd!()
+    var max_c = 500
+    var pos: [str] = []
+    var ai = 1
+    while ai < len(argv) {
+        if argv[ai] != "--" {
+            pos = push(pos, argv[ai])
+        }
+        ai += 1
+    }
+    if len(pos) >= 1 {
+        root = pos[0]
+    }
+    if len(pos) >= 2 && Str.is_i64(pos[1]) {
+        max_c = Str.parse_i64(pos[1])
+    }
+    let t0 = Time.now_ms!()
+    let files = _list_repo_files!(root)
+    var brain = concept_brain.brain_new()
+    for rel in files {
+        let txt = match Fs.read_file!("${root}/${rel}") {
+            Result.Ok(s) => s,
+            Result.Err(_) => "",
+        }
+        let (nb, _) = concept_brain.register_file(brain, rel, txt)
+        brain = nb
+    }
+    concept_brain.refresh_idf(brain)
+    let t_idx = Time.now_ms!() - t0
+    let commits = _read_commits!(root, max_c)
+    let n_commits = len(commits)
+    if n_commits < 10 {
+        Io.println!("Not enough commits (${n_commits}) in ${root}")
+        return 1
+    }
+    let split = (n_commits * 8) / 10
+    let t_tr0 = Time.now_ms!()
+    for ci in split {
+        let c = commits[ci]
+        brain = concept_brain.observe_commit(brain, c.msg, c.files)
+    }
+    let t_train = Time.now_ms!() - t_tr0
+    // Evaluation metrics
+    var loo_cases = 0
+    var loo_r1 = 0
+    var loo_r3 = 0
+    var loo_r5 = 0
+    var loo_mrr = 0.0
+    var loo_us_sum = 0
+    var surp_cases = 0
+    var surp_top1 = 0
+    var surp_top2 = 0
+    var noise_pct_sum = 0.0
+    var real_pct_sum = 0.0
+    var surp_us_sum = 0
+    var ci = split
+    while ci < n_commits {
+        let c = commits[ci]
+        var valid: [str] = []
+        for p in c.files {
+            if Map.has(brain.file_to_id, p) && !_contains_str(valid, p) {
+                valid = push(valid, p)
+            }
+        }
+        if len(valid) >= 2 && len(Str.trim(c.msg)) >= 6 {
+            // 1. Forgotten-Companion Leave-One-Out (hold out last file in commit, then first if >2)
+            let hold_idx = len(valid) - 1
+            let missing = valid[hold_idx]
+            var remaining: [str] = []
+            for j in len(valid) {
+                if j != hold_idx {
+                    remaining = push(remaining, valid[j])
+                }
+            }
+            let lt0 = Time.monotonic_ns!()
+            let forgot = concept_brain.find_forgotten(brain, c.msg, remaining, 5)
+            let lt1 = Time.monotonic_ns!()
+            loo_us_sum += (lt1 - lt0) / 1000
+            var rank_found = 0
+            for fi in len(forgot) {
+                if forgot[fi].path == missing {
+                    rank_found = fi + 1
+                    break
+                }
+            }
+            if rank_found == 1 {
+                loo_r1 += 1
+            }
+            if rank_found >= 1 && rank_found <= 3 {
+                loo_r3 += 1
+            }
+            if rank_found >= 1 && rank_found <= 5 {
+                loo_r5 += 1
+                loo_mrr += 1.0 / Math.i64_to_f64(rank_found)
+            }
+            loo_cases += 1
+            // 2. Off-Goal / Injected-Noise Surprise Detection
+            let noise = _pick_noise_file(files, valid, ci + 1337)
+            if noise != "" {
+                let with_noise = push(valid, noise)
+                let st0 = Time.monotonic_ns!()
+                let ranked = concept_brain.surprise_rank(brain, c.msg, with_noise)
+                let st1 = Time.monotonic_ns!()
+                surp_us_sum += (st1 - st0) / 1000
+                if len(ranked) > 0 {
+                    if ranked[0].path == noise {
+                        surp_top1 += 1
+                    }
+                    if ranked[0].path == noise || (len(ranked) > 1 && ranked[1].path == noise) {
+                        surp_top2 += 1
+                    }
+                    var r_sum = 0.0
+                    var r_cnt = 0
+                    for item in ranked {
+                        if item.path == noise {
+                            noise_pct_sum += Math.i64_to_f64(item.surprise_pct)
+                        } else {
+                            r_sum += Math.i64_to_f64(item.surprise_pct)
+                            r_cnt += 1
+                        }
+                    }
+                    if r_cnt > 0 {
+                        real_pct_sum += r_sum / Math.i64_to_f64(r_cnt)
+                    }
+                    surp_cases += 1
+                }
+            }
+        }
+        // Strictly chronological online update AFTER scoring commit ci (zero leakage)
+        brain = concept_brain.observe_commit(brain, c.msg, c.files)
+        ci += 1
+    }
+    Io.println!("=== dew Concept Surprise & Forgotten-Companion Benchmark ===")
+    Io.println!("Repo: ${root} (${brain.n_files} files, index=${t_idx}ms, train=${split} commits in ${t_train}ms)")
+    if loo_cases > 0 {
+        let ld = Math.i64_to_f64(loo_cases)
+        let r1 = Math.floor((Math.i64_to_f64(loo_r1) / ld) * 1000.0) / 10.0
+        let r3 = Math.floor((Math.i64_to_f64(loo_r3) / ld) * 1000.0) / 10.0
+        let r5 = Math.floor((Math.i64_to_f64(loo_r5) / ld) * 1000.0) / 10.0
+        let mrr = Math.floor((loo_mrr / ld) * 1000.0) / 10.0
+        Io.println!("  Forgotten Companion (LOO, n=${loo_cases}): R@1=${r1}%  R@3=${r3}%  R@5=${r5}%  MRR@5=${mrr}%  avg=${loo_us_sum / loo_cases}us/q")
+    } else {
+        Io.println!("  Forgotten Companion (LOO): no multi-file test commits")
+    }
+    if surp_cases > 0 {
+        let sd = Math.i64_to_f64(surp_cases)
+        let t1 = Math.floor((Math.i64_to_f64(surp_top1) / sd) * 1000.0) / 10.0
+        let t2 = Math.floor((Math.i64_to_f64(surp_top2) / sd) * 1000.0) / 10.0
+        let avg_n = Math.floor((noise_pct_sum / sd) * 10.0) / 10.0
+        let avg_r = Math.floor((real_pct_sum / sd) * 10.0) / 10.0
+        Io.println!("  Off-Goal Outlier Rank (n=${surp_cases}):   Top-1=${t1}%  Top-2=${t2}%  noise=${avg_n}% vs real=${avg_r}%  avg=${surp_us_sum / surp_cases}us/q")
+    }
+    return 0
+}

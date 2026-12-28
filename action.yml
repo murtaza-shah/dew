@@ -1,0 +1,199 @@
+name: 'dew — Deterministic PR Verification & Concept Surprise'
+description: 'Zero-LLM, zero-cloud PR gate: Concept-Surprise diff triage, forgotten-companion detection, AST architecture rules, and diff-scoped mutation testing.'
+author: 'Murtaza Shah'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  version:
+    description: 'Release tag of dew to install (e.g. v0.0.30 or latest).'
+    required: false
+    default: 'latest'
+  run-check:
+    description: 'Run `dew check` (dew.toml architecture rules, dew.mz pure-VM checks, symbol locks).'
+    required: false
+    default: 'true'
+  run-surprise:
+    description: 'Run `dew surprise` (Masked Diff Autoencoder surprise ranking + forgotten companion files).'
+    required: false
+    default: 'true'
+  include-clusters:
+    description: 'Pass `--clusters` to `dew surprise` for Spherical K-Means blast-radius summary.'
+    required: false
+    default: 'false'
+  run-mutate:
+    description: 'Run diff-scoped `dew mutate` over changed AST nodes in a kernel sandbox.'
+    required: false
+    default: 'false'
+  mutate-cmd:
+    description: 'Optional test command override for `dew mutate`.'
+    required: false
+    default: ''
+  mutate-max:
+    description: 'Maximum mutants evaluated when `run-mutate` is true.'
+    required: false
+    default: '25'
+  fail-on-check:
+    description: 'Fail the workflow step if `dew check` reports rule or lock violations.'
+    required: false
+    default: 'true'
+  post-comment:
+    description: 'Post or update a deterministic summary comment on pull requests.'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token used to post PR comments.'
+    required: false
+    default: ${{ github.token }}
+  license-key:
+    description: 'Optional Dew commercial license key (`dew_live_...`) for private repositories (public OSS repos are free forever).'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install dew
+      shell: bash
+      env:
+        DEW_VERSION: ${{ inputs.version }}
+        DEW_INSTALL_DIR: ${{ runner.temp }}/dew-bin
+      run: |
+        set -euo pipefail
+        if [ -f "${{ github.action_path }}/install.sh" ]; then
+          sh "${{ github.action_path }}/install.sh"
+        else
+          curl -fsSL https://raw.githubusercontent.com/murtaza-shah/dew/main/install.sh | sh
+        fi
+        echo "${DEW_INSTALL_DIR}" >> "$GITHUB_PATH"
+
+    - name: Run deterministic dew PR checks
+      id: dew
+      shell: bash
+      env:
+        RUN_CHECK: ${{ inputs.run-check }}
+        RUN_SURPRISE: ${{ inputs.run-surprise }}
+        INCLUDE_CLUSTERS: ${{ inputs.include-clusters }}
+        RUN_MUTATE: ${{ inputs.run-mutate }}
+        MUTATE_CMD: ${{ inputs.mutate-cmd }}
+        MUTATE_MAX: ${{ inputs.mutate-max }}
+        FAIL_ON_CHECK: ${{ inputs.fail-on-check }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        DEW_LICENSE_KEY: ${{ inputs.license-key }}
+        REPO_PRIVATE: ${{ github.event.repository.private }}
+      run: |
+        set -uo pipefail
+        REPORT="${RUNNER_TEMP}/dew-pr-report.md"
+        CHECK_RC=0
+        DIFF_REF="HEAD~1..HEAD"
+        if [ -n "${BASE_SHA}" ] && [ -n "${HEAD_SHA}" ]; then
+          DIFF_REF="${BASE_SHA}..${HEAD_SHA}"
+        fi
+
+        {
+          echo "<!-- dew-pr-gate -->"
+          echo "## dew Deterministic PR Verification"
+          echo ""
+        } > "${REPORT}"
+
+        if [ "${RUN_SURPRISE}" = "true" ]; then
+          SURP_ARGS=(surprise --ref "${DIFF_REF}")
+          if [ -n "${PR_TITLE}" ]; then
+            SURP_ARGS+=(--goal "${PR_TITLE}")
+          fi
+          if [ "${INCLUDE_CLUSTERS}" = "true" ]; then
+            SURP_ARGS+=(--clusters)
+          fi
+          SURP_OUT="$(dew "${SURP_ARGS[@]}" 2>&1 || true)"
+          {
+            echo "### Concept Surprise & Forgotten Companions"
+            echo '```text'
+            echo "${SURP_OUT}"
+            echo '```'
+            echo ""
+          } >> "${REPORT}"
+        fi
+
+        if [ "${RUN_CHECK}" = "true" ]; then
+          CHECK_OUT="$(dew check 2>&1)"
+          CHECK_RC=$?
+          STATUS_BADGE="PASS"
+          if [ "${CHECK_RC}" -ne 0 ]; then
+            STATUS_BADGE="FAIL"
+          fi
+          {
+            echo "### Architecture Rules & Symbol Locks (\`${STATUS_BADGE}\`)"
+            echo '```text'
+            echo "${CHECK_OUT}"
+            echo '```'
+            echo ""
+          } >> "${REPORT}"
+        fi
+
+        if [ "${RUN_MUTATE}" = "true" ]; then
+          MUT_ARGS=(mutate --ref "${BASE_SHA:-HEAD~1}" --max "${MUTATE_MAX}")
+          if [ -n "${MUTATE_CMD}" ]; then
+            MUT_ARGS+=(--cmd "${MUTATE_CMD}")
+          fi
+          MUT_OUT="$(dew "${MUT_ARGS[@]}" 2>&1 || true)"
+          {
+            echo "<details><summary>Diff-Scoped Mutation Testing</summary>"
+            echo ""
+            echo '```text'
+            echo "${MUT_OUT}"
+            echo '```'
+            echo "</details>"
+            echo ""
+          } >> "${REPORT}"
+        fi
+
+        LIC_NOTE="Free forever for public open-source repositories."
+        if [ "${REPO_PRIVATE}" = "true" ]; then
+          LIC_JSON="$(dew license status --json 2>/dev/null || true)"
+          LIC_STATUS=""
+          LIC_ORG=""
+          LIC_TIER=""
+          if [ -n "${LIC_JSON}" ] && command -v jq >/dev/null 2>&1; then
+            LIC_STATUS="$(printf '%s' "${LIC_JSON}" | jq -r '.status // empty' 2>/dev/null || true)"
+            LIC_ORG="$(printf '%s' "${LIC_JSON}" | jq -r '.org // empty' 2>/dev/null || true)"
+            LIC_TIER="$(printf '%s' "${LIC_JSON}" | jq -r '.tier // empty' 2>/dev/null || true)"
+          fi
+          if { [ "${LIC_STATUS}" = "valid" ] || [ "${LIC_STATUS}" = "grace_period" ]; } && [ -n "${LIC_ORG}" ]; then
+            LIC_NOTE="Licensed to ${LIC_ORG} (${LIC_TIER})."
+          else
+            LIC_NOTE="Private-repo evaluation mode (pass \`license-key\` / \`DEW_LICENSE_KEY\` for commercial use)."
+          fi
+        fi
+
+        echo "_Verified locally on this CI runner by [dew](https://github.com/murtaza-shah/dew) — zero LLM tokens, zero source code uploaded · ${LIC_NOTE}_" >> "${REPORT}"
+        cat "${REPORT}"
+        echo "check_rc=${CHECK_RC}" >> "$GITHUB_OUTPUT"
+
+    - name: Post or update PR comment
+      if: ${{ inputs.post-comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUM: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        REPORT="${RUNNER_TEMP}/dew-pr-report.md"
+        EXISTING_ID="$(gh api "repos/${REPO}/issues/${PR_NUM}/comments" \
+          --jq '.[] | select(.body | contains("<!-- dew-pr-gate -->")) | .id' | head -n 1 || true)"
+        if [ -n "${EXISTING_ID}" ]; then
+          gh api --method PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+            -F "body=@${REPORT}" >/dev/null
+        else
+          gh pr comment "${PR_NUM}" --repo "${REPO}" --body-file "${REPORT}" >/dev/null
+        fi
+
+    - name: Enforce architecture rule exit code
+      if: ${{ inputs.fail-on-check == 'true' && steps.dew.outputs.check_rc != '0' }}
+      shell: bash
+      run: |
+        echo "::error::dew check failed with exit code ${{ steps.dew.outputs.check_rc }}"
+        exit "${{ steps.dew.outputs.check_rc }}"

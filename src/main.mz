@@ -1,3 +1,4 @@
+import agent_init
 import apply
 import ast_db
 import async_jobs
@@ -21,6 +22,7 @@ import core.tape
 import core.types
 import dew_script
 import diff
+import license_cli
 import lsp_client
 import mcp
 import mutate_runner
@@ -3074,7 +3076,28 @@ fn run!() -> Result<i64, str> {
     if len(raw_args) >= 2 && raw_args[1] == "map" && !Fs.is_file!("map") {
         return concept.run_map_cli!(raw_args)
     }
-    let cli = Cli.app("dew", "A crisp modal terminal text editor written in Maza (subcommands: mcp, check, run, trust, hash, ts, pbt, mbt, fuzz, mutate, query, apply, diff, review, slice, lock, example, brief, surprise, map, --maza-init)")
+    if len(raw_args) >= 2 && raw_args[1] == "remember" && !Fs.is_file!("remember") {
+        return concept.run_remember_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "recall" && !Fs.is_file!("recall") {
+        return concept.run_recall_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "forget" && !Fs.is_file!("forget") {
+        return concept.run_forget_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "feedback" && !Fs.is_file!("feedback") {
+        return concept.run_feedback_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "stats" && !Fs.is_file!("stats") {
+        return concept.run_stats_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "init" && !Fs.is_file!("init") {
+        return agent_init.run_init_cli!(raw_args)
+    }
+    if len(raw_args) >= 2 && raw_args[1] == "license" && !Fs.is_file!("license") {
+        return license_cli.run_license_cli!(raw_args)
+    }
+    let cli = Cli.app("dew", "Local-first code intelligence, verification & agent memory engine written in Maza (subcommands: mcp, init, license, brief, surprise, map, remember, recall, forget, feedback, stats, check, query, slice, diff, apply, pbt, mbt, fuzz, mutate, hash, lock, run, trust, ts, review, example, --maza-init)")
         |> Cli.version(DEW_VERSION)
         |> Cli.flag("persistent", "p", "Persist session state & replay tape for this directory")
         |> Cli.flag("continue", "c", "Continue this directory's persistent session (or pick from saved sessions)")

@@ -1,0 +1,307 @@
+import core.oil
+import std.Fs
+import std.Io
+import std.Json
+import std.Os
+import std.Str
+import std.Test
+
+// One-command agent integration installer (`dew init opencode [--local]` / `dew init claude`).
+// Installs a fail-open OpenCode plugin (`dew.js`) + MCP config (`opencode.json` or `.mcp.json`).
+pub fn opencode_plugin_source() -> str {
+    var lines: [str] = []
+    lines = push(lines, "import { execFile } from \"node:child_process\";")
+    lines = push(lines, "import { existsSync } from \"node:fs\";")
+    lines = push(lines, "import { isAbsolute, join, relative } from \"node:path\";")
+    lines = push(lines, "")
+    lines = push(lines, "// OpenCode Plugin for `dew` (installed by `dew init opencode`).")
+    lines = push(lines, "// Fail-open; disable via DEW_OPENCODE_DISABLE=1.")
+    lines = push(lines, "//   1. `chat.message` + `experimental.chat.system.transform`: Turn-1 `dew brief --json` orientation.")
+    lines = push(lines, "//   2. `tool.execute.after`: tracks touched files & auto-submits `dew feedback --pass` on passing checks.")
+    lines = push(lines, "//   3. `experimental.session.compacting`: preserves fresh SHA-256-verified repo memories across compaction.")
+    lines = push(lines, "")
+    lines = push(lines, "const TIMEOUT_MS = 600;")
+    lines = push(lines, "")
+    lines = push(lines, "function isDisabled() {")
+    lines = push(lines, "  const v = (process.env.DEW_OPENCODE_DISABLE || \"\").toLowerCase();")
+    lines = push(lines, "  return v === \"1\" || v === \"true\" || v === \"yes\";")
+    lines = push(lines, "}")
+    lines = push(lines, "")
+    lines = push(lines, "function runDew(cwd, args, timeoutMs = TIMEOUT_MS) {")
+    lines = push(lines, "  return new Promise((resolve) => {")
+    lines = push(lines, "    try {")
+    lines = push(lines, "      execFile(\"dew\", args, { cwd, timeout: timeoutMs, maxBuffer: 512 * 1024 }, (err, stdout) => {")
+    lines = push(lines, "        if (err) return resolve(null);")
+    lines = push(lines, "        resolve(String(stdout || \"\").trim());")
+    lines = push(lines, "      });")
+    lines = push(lines, "    } catch {")
+    lines = push(lines, "      resolve(null);")
+    lines = push(lines, "    }")
+    lines = push(lines, "  });")
+    lines = push(lines, "}")
+    lines = push(lines, "")
+    lines = push(lines, "function toRel(root, p) {")
+    lines = push(lines, "  if (!p || typeof p !== \"string\") return \"\";")
+    lines = push(lines, "  const rel = isAbsolute(p) ? relative(root, p) : p;")
+    lines = push(lines, "  if (!rel || rel.startsWith(\"..\")) return \"\";")
+    lines = push(lines, "  return rel.replace(/^\\.\\//, \"\");")
+    lines = push(lines, "}")
+    lines = push(lines, "")
+    lines = push(lines, "function isVerifyCommand(cmd) {")
+    lines = push(lines, "  if (!cmd || typeof cmd !== \"string\") return false;")
+    lines = push(lines, "  return /\\b(test|pytest|vitest|jest|cargo\\s+test|go\\s+test|maza\\s+test|npm\\s+test|dew\\s+check|check|build)\\b/.test(cmd);")
+    lines = push(lines, "}")
+    lines = push(lines, "")
+    lines = push(lines, "function hasDewRepo(dir) {")
+    lines = push(lines, "  return existsSync(join(dir, \".dew\")) || existsSync(join(dir, \"dew.toml\")) || existsSync(join(dir, \"dew.mz\"));")
+    lines = push(lines, "}")
+    lines = push(lines, "")
+    lines = push(lines, "export default async function DewPlugin({ directory }) {")
+    lines = push(lines, "  if (isDisabled() || !directory || !hasDewRepo(directory)) return {};")
+    lines = push(lines, "")
+    lines = push(lines, "  let activeEpisodeId = 0;")
+    lines = push(lines, "  let activeHint = \"\";")
+    lines = push(lines, "  let activeMemories = [];")
+    lines = push(lines, "  const usedFiles = new Set();")
+    lines = push(lines, "")
+    lines = push(lines, "  return {")
+    lines = push(lines, "    \"chat.message\": async (_input, output) => {")
+    lines = push(lines, "      try {")
+    lines = push(lines, "        const parts = output?.parts || [];")
+    lines = push(lines, "        const goal = parts.filter((p) => p?.type === \"text\" && p.text).map((p) => p.text).join(\" \").trim();")
+    lines = push(lines, "        if (goal.length < 8) return;")
+    lines = push(lines, "        const raw = await runDew(directory, [\"brief\", goal.slice(0, 300), \"--top\", \"5\", \"--json\"]);")
+    lines = push(lines, "        if (!raw) return;")
+    lines = push(lines, "        const data = JSON.parse(raw);")
+    lines = push(lines, "        activeEpisodeId = Number(data.episode_id || 0);")
+    lines = push(lines, "        activeMemories = Array.isArray(data.memories) ? data.memories : [];")
+    lines = push(lines, "        const eps = Array.isArray(data.entry_points) ? data.entry_points : [];")
+    lines = push(lines, "        if (eps.length === 0 && activeMemories.length === 0) return;")
+    lines = push(lines, "        const lines = [\"[dew brief — local SIMD+AST orientation (episode #\" + activeEpisodeId + \")]\"];")
+    lines = push(lines, "        for (const e of eps) {")
+    lines = push(lines, "          const sym = e.symbol ? \" (\" + e.symbol + \")\" : \"\";")
+    lines = push(lines, "          lines.push(\"  - \" + e.path + \":\" + e.line + sym + \" [\" + e.confidence_pct + \"%]\");")
+    lines = push(lines, "        }")
+    lines = push(lines, "        for (const m of activeMemories) {")
+    lines = push(lines, "          lines.push(\"  * memory [\" + m.trust + \"]: \" + m.note);")
+    lines = push(lines, "        }")
+    lines = push(lines, "        if (Array.isArray(data.verify_cmds) && data.verify_cmds.length > 0) {")
+    lines = push(lines, "          lines.push(\"  $ verify: \" + data.verify_cmds[0]);")
+    lines = push(lines, "        }")
+    lines = push(lines, "        activeHint = lines.join(\"\\n\");")
+    lines = push(lines, "      } catch {}")
+    lines = push(lines, "    },")
+    lines = push(lines, "    \"experimental.chat.system.transform\": async (_input, output) => {")
+    lines = push(lines, "      if (activeHint && Array.isArray(output?.system)) {")
+    lines = push(lines, "        output.system.push(activeHint);")
+    lines = push(lines, "        activeHint = \"\";")
+    lines = push(lines, "      }")
+    lines = push(lines, "    },")
+    lines = push(lines, "    \"tool.execute.after\": async (input, output) => {")
+    lines = push(lines, "      try {")
+    lines = push(lines, "        const args = input?.args || {};")
+    lines = push(lines, "        const fp = args.filePath || args.path || args.file || \"\";")
+    lines = push(lines, "        const rel = toRel(directory, fp);")
+    lines = push(lines, "        if (rel) usedFiles.add(rel);")
+    lines = push(lines, "        const cmd = args.command || \"\";")
+    lines = push(lines, "        if (activeEpisodeId > 0 && isVerifyCommand(cmd) && usedFiles.size > 0) {")
+    lines = push(lines, "          const outText = String(output?.output || \"\");")
+    lines = push(lines, "          const failed = /\\b(FAIL|FAILED|error:|exit code [1-9])/i.test(outText);")
+    lines = push(lines, "          if (!failed) {")
+    lines = push(lines, "            const csv = Array.from(usedFiles).slice(0, 12).join(\",\");")
+    lines = push(lines, "            void runDew(directory, [\"feedback\", String(activeEpisodeId), \"--pass\", \"--used\", csv, \"--cmd\", cmd.slice(0, 160)], 1500);")
+    lines = push(lines, "          }")
+    lines = push(lines, "        }")
+    lines = push(lines, "      } catch {}")
+    lines = push(lines, "    },")
+    lines = push(lines, "    \"experimental.session.compacting\": async (_input, output) => {")
+    lines = push(lines, "      try {")
+    lines = push(lines, "        const raw = await runDew(directory, [\"recall\", \"--min-trust\", \"verified\", \"--limit\", \"8\", \"--json\"]);")
+    lines = push(lines, "        if (!raw) return;")
+    lines = push(lines, "        const data = JSON.parse(raw);")
+    lines = push(lines, "        const mems = Array.isArray(data.memories) ? data.memories : activeMemories;")
+    lines = push(lines, "        if (mems.length > 0 && Array.isArray(output?.context)) {")
+    lines = push(lines, "          const block = [\"[dew verified repo memories]\", ...mems.map((m) => \"- [\" + m.trust + \"] \" + m.note)].join(\"\\n\");")
+    lines = push(lines, "          output.context.push(block);")
+    lines = push(lines, "        }")
+    lines = push(lines, "      } catch {}")
+    lines = push(lines, "    },")
+    lines = push(lines, "  };")
+    lines = push(lines, "}")
+    lines = push(lines, "")
+    return Str.join(lines, "\n")
+}
+
+fn _dew_opencode_mcp_entry() -> str {
+    return Json.object([Json.entry("type", Json.encode_str("local")), Json.entry("command", "[${Json.encode_str("dew")},${Json.encode_str("mcp")}]"), Json.entry("enabled", Json.encode_bool(true))])
+}
+
+fn _write_opencode_files!(cfg_dir: str, plugin_dir: str) -> Result<str, str> {
+    let _ = Fs.mkdir_all!(cfg_dir)?
+    let _ = Fs.mkdir_all!(plugin_dir)?
+    let plugin_path = "${plugin_dir}/dew.js"
+    let _ = Fs.write_file!(plugin_path, opencode_plugin_source())?
+    let cfg_path = "${cfg_dir}/opencode.json"
+    if Fs.exists!(cfg_path) {
+        let raw = Fs.read_file!(cfg_path)?
+        if !Str.contains(raw, "\"dew\"") {
+            let parsed = Json.parse(raw)?
+            var entries: [Json.Entry] = []
+            var had_mcp = false
+            for k in Json.keys(parsed) {
+                let v = Json.get(parsed, k)
+                if k == "mcp" && Json.kind(v) == "object" {
+                    had_mcp = true
+                    var m_entries: [Json.Entry] = []
+                    for mk in Json.keys(v) {
+                        m_entries = push(m_entries, Json.entry(mk, Json.stringify(Json.get(v, mk))))
+                    }
+                    m_entries = push(m_entries, Json.entry("dew", _dew_opencode_mcp_entry()))
+                    entries = push(entries, Json.entry("mcp", Json.object(m_entries)))
+                } else {
+                    entries = push(entries, Json.entry(k, Json.stringify(v)))
+                }
+            }
+            if !had_mcp {
+                entries = push(entries, Json.entry("mcp", Json.object([Json.entry("dew", _dew_opencode_mcp_entry())])))
+            }
+            let _ = Fs.write_file!(cfg_path, Json.object(entries) + "\n")?
+        }
+        return Result.Ok("${cfg_path} + ${plugin_path}")
+    }
+    let fresh = "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"mcp\": {\n    \"dew\": {\n      \"type\": \"local\",\n      \"command\": [\"dew\", \"mcp\"],\n      \"enabled\": true\n    }\n  }\n}\n"
+    let _ = Fs.write_file!(cfg_path, fresh)?
+    return Result.Ok("${cfg_path} + ${plugin_path}")
+}
+
+pub fn install_opencode!(root_dir: str, global_scope: bool) -> Result<str, str> {
+    if global_scope {
+        let home = match Os.home_dir!() {
+            Option.Some(h) => h,
+            Option.None => return Result.Err("cannot resolve HOME directory"),
+        }
+        return _write_opencode_files!("${home}/.config/opencode", "${home}/.config/opencode/plugins")
+    }
+    let clean = oil.strip_trailing_slash(root_dir)
+    return _write_opencode_files!(clean, "${clean}/.opencode/plugins")
+}
+
+pub fn install_claude!(root_dir: str) -> Result<str, str> {
+    let clean = oil.strip_trailing_slash(root_dir)
+    let cfg_path = "${clean}/.mcp.json"
+    let dew_srv = Json.object([Json.entry("command", Json.encode_str("dew")), Json.entry("args", "[${Json.encode_str("mcp")}]")])
+    if Fs.exists!(cfg_path) {
+        let raw = Fs.read_file!(cfg_path)?
+        if Str.contains(raw, "\"dew\"") {
+            return Result.Ok("${cfg_path} (already configured)")
+        }
+        let parsed = Json.parse(raw)?
+        var entries: [Json.Entry] = []
+        var had_srv = false
+        for k in Json.keys(parsed) {
+            let v = Json.get(parsed, k)
+            if k == "mcpServers" && Json.kind(v) == "object" {
+                had_srv = true
+                var s_entries: [Json.Entry] = []
+                for sk in Json.keys(v) {
+                    s_entries = push(s_entries, Json.entry(sk, Json.stringify(Json.get(v, sk))))
+                }
+                s_entries = push(s_entries, Json.entry("dew", dew_srv))
+                entries = push(entries, Json.entry("mcpServers", Json.object(s_entries)))
+            } else {
+                entries = push(entries, Json.entry(k, Json.stringify(v)))
+            }
+        }
+        if !had_srv {
+            entries = push(entries, Json.entry("mcpServers", Json.object([Json.entry("dew", dew_srv)])))
+        }
+        let _ = Fs.write_file!(cfg_path, Json.object(entries) + "\n")?
+        return Result.Ok(cfg_path)
+    }
+    let fresh = "{\n  \"mcpServers\": {\n    \"dew\": {\n      \"command\": \"dew\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}\n"
+    let _ = Fs.write_file!(cfg_path, fresh)?
+    return Result.Ok(cfg_path)
+}
+
+pub fn run_init_cli!(args: [str]) -> Result<i64, str> {
+    var root_dir = Os.cwd!()
+    var target = ""
+    var local_only = false
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            Io.println!("usage: dew init <opencode|claude> [--local] [--root dir]")
+            Io.println!("")
+            Io.println!("Install dew MCP server & agent plugin hooks:")
+            Io.println!("  dew init opencode [--local]   Install OpenCode plugin (dew.js) + MCP config (global by default)")
+            Io.println!("  dew init claude [--root dir]  Add dew MCP server to .mcp.json for Claude Code")
+            return Result.Ok(0)
+        } else if (a == "-C" || a == "--root") && i + 1 < len(args) {
+            root_dir = args[i + 1]
+            i += 2
+        } else if a == "--local" {
+            local_only = true
+            i += 1
+        } else if target == "" {
+            target = Str.lower(a)
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if target == "opencode" {
+        let out = install_opencode!(root_dir, !local_only)?
+        Io.println!("dew OpenCode integration installed -> ${out}")
+        Io.println!("  restart OpenCode to activate automatic Turn-1 dew brief, feedback learning, and compaction memory")
+        return Result.Ok(0)
+    }
+    if target == "claude" {
+        let out = install_claude!(root_dir)?
+        Io.println!("dew Claude Code MCP config installed -> ${out}")
+        return Result.Ok(0)
+    }
+    return Result.Err("dew init: expected 'opencode' or 'claude' (run 'dew init --help')")
+}
+
+fn test_agent_init_opencode_and_claude_idempotent!() -> void {
+    let tmp = match Fs.temp_dir!("dew-agent-init-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    // 1. OpenCode local install merges cleanly into existing opencode.json
+    let _ = Fs.write_file!("${tmp}/opencode.json", "{\"mcp\":{\"other\":{\"type\":\"local\",\"command\":[\"other\"]}}}\n")
+    match install_opencode!(tmp, false) {
+        Result.Ok(_) => {
+            Test.assert_true!(Fs.is_file!("${tmp}/.opencode/plugins/dew.js"), "wrote dew.js plugin")
+            let raw = match Fs.read_file!("${tmp}/opencode.json") {
+                Result.Ok(s) => s,
+                Result.Err(_) => "",
+            }
+            Test.assert_true!(Str.contains(raw, "\"dew\"") && Str.contains(raw, "\"other\""), "preserved existing mcp server and added dew")
+        },
+        Result.Err(e) => Test.fail!("install_opencode failed: ${e}"),
+    }
+    // 2. Claude Code .mcp.json install + idempotent re-run
+    match install_claude!(tmp) {
+        Result.Ok(_) => {
+            Test.assert_true!(Fs.is_file!("${tmp}/.mcp.json"), "wrote .mcp.json")
+            let raw = match Fs.read_file!("${tmp}/.mcp.json") {
+                Result.Ok(s) => s,
+                Result.Err(_) => "",
+            }
+            Test.assert_true!(Str.contains(raw, "\"dew\"") && Str.contains(raw, "\"mcp\""), "claude .mcp.json contains dew")
+        },
+        Result.Err(e) => Test.fail!("install_claude failed: ${e}"),
+    }
+    match install_claude!(tmp) {
+        Result.Ok(msg) => Test.assert_true!(Str.contains(msg, "already configured"), "idempotent second claude install"),
+        Result.Err(e) => Test.fail!("second install_claude failed: ${e}"),
+    }
+}

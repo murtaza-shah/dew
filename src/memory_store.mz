@@ -1,0 +1,519 @@
+import ast_db
+import core.oil
+import std.Crypto
+import std.Db
+import std.Fs
+import std.Json
+import std.Map
+import std.Math
+import std.Str
+import std.Test
+import std.Time
+
+// SQLite-backed durable agent memory, SHA-256 staleness verification, and episode telemetry (.dew/memory.db).
+// Uses Maza native `table` + compile-time checked `sql(db)` (zero raw FFI).
+pub table DewMemory {
+    id: i64 primary_key,
+    note: str,
+    trust: str,
+    tags: str,
+    created_ms: i64,
+    verified_ms: i64,
+}
+
+pub table DewMemoryAnchor {
+    id: i64 primary_key,
+    mem_id: i64,
+    path: str,
+    sha256: str,
+}
+
+pub table DewEpisode {
+    id: i64 primary_key,
+    goal: str,
+    predicted_csv: str,
+    used_csv: str,
+    outcome: str,
+    verify_cmd: str,
+    recall5: f64,
+    created_ms: i64,
+}
+
+pub table DewMemMeta {
+    k: str primary_key,
+    v: str,
+}
+
+pub struct MemoryView {
+    id: i64,
+    note: str,
+    trust: str,
+    tags: str,
+    anchors: [str],
+    stale_files: [str],
+    is_stale: bool,
+    verified_ms: i64,
+    score: f64,
+}
+
+pub struct StatsView {
+    files_indexed: i64,
+    commits_learned: i64,
+    episodes_total: i64,
+    episodes_rated: i64,
+    rolling_recall5: f64,
+    estimated_tokens_saved: i64,
+    fresh_memories: i64,
+    stale_memories: i64,
+    has_sh2: bool,
+    has_ts_index: bool,
+}
+
+pub fn dew_dir(root_dir: str) -> str {
+    let clean = oil.strip_trailing_slash(root_dir)
+    return if clean == "" || clean == "/" {
+        "/.dew"
+    } else {
+        "${clean}/.dew"
+    }
+}
+
+pub fn db_path(root_dir: str) -> str {
+    return "${dew_dir(root_dir)}/memory.db"
+}
+
+pub fn get_meta!(db: Db.Db, key: str, fallback: str) -> str {
+    let rows = sql(db) { SELECT v FROM DewMemMeta WHERE k = $key }
+    if len(rows) > 0 {
+        return rows[0]
+    }
+    return fallback
+}
+
+pub fn set_meta!(db: Db.Db, key: str, val: str) {
+    let rows = sql(db) { SELECT k FROM DewMemMeta WHERE k = $key }
+    if len(rows) > 0 {
+        let _ = sql(db) { UPDATE DewMemMeta SET v = $val WHERE k = $key }
+    } else {
+        let _ = sql(db) { INSERT INTO DewMemMeta(k, v) VALUES($key, $val) }
+    }
+}
+
+// Compute content SHA-256 for a repo-relative file path.
+pub fn file_hash!(root_dir: str, rel_path: str) -> str {
+    let full = ast_db.full_path(rel_path, root_dir)
+    match Fs.hash_file!(full) {
+        Result.Ok(h) => return h,
+        Result.Err(_) => match Fs.read_file!(full) {
+            Result.Ok(txt) => return Crypto.sha256(txt),
+            Result.Err(_) => return "MISSING",
+        },
+    }
+}
+
+// Non-destructive one-time import from legacy `.yaad/yaad.db` if present.
+fn _maybe_migrate_yaad!(db: Db.Db, root_dir: str) {
+    if get_meta!(db, "migrated_yaad", "") == "1" {
+        return
+    }
+    let clean = oil.strip_trailing_slash(root_dir)
+    let yaad_db = "${clean}/.yaad/yaad.db"
+    if !Fs.is_file!(yaad_db) {
+        return
+    }
+    let m_rows = ast_db.query_str3!(yaad_db, "SELECT CAST(id AS TEXT), trust, note FROM Memory ORDER BY id ASC")
+    if len(m_rows) > 0 {
+        let a_rows = ast_db.query_str3!(yaad_db, "SELECT CAST(mem_id AS TEXT), path, sha256 FROM MemoryAnchor ORDER BY id ASC")
+        let t_rows = ast_db.query_str3!(yaad_db, "SELECT CAST(id AS TEXT), tags, '' FROM Memory")
+        var tag_map: Map<str, str> = Map.new()
+        for tr in t_rows {
+            tag_map = Map.set(tag_map, tr.0, tr.1)
+        }
+        let now = Time.now_ms!()
+        for mr in m_rows {
+            let old_id = mr.0
+            let trust = mr.1
+            let note = mr.2
+            let tags = Map.get_or(tag_map, old_id, "")
+            let _ = sql(db) { INSERT INTO DewMemory(note, trust, tags, created_ms, verified_ms) VALUES($note, $trust, $tags, $now, $now) }
+            let ids = sql(db) { SELECT id FROM DewMemory ORDER BY id DESC LIMIT 1 }
+            if len(ids) > 0 {
+                let new_id = ids[0]
+                for ar in a_rows {
+                    if ar.0 == old_id {
+                        let ap = ar.1
+                        let ah = ar.2
+                        let _ = sql(db) { INSERT INTO DewMemoryAnchor(mem_id, path, sha256) VALUES($new_id, $ap, $ah) }
+                    }
+                }
+            }
+        }
+    }
+    set_meta!(db, "migrated_yaad", "1")
+}
+
+pub fn open_db!(root_dir: str) -> Result<Db.Db, str> {
+    let dir = dew_dir(root_dir)
+    if !Fs.is_dir!(dir) {
+        let _ = Fs.mkdir_all!(dir)?
+    }
+    let db = Db.open!(db_path(root_dir))?
+    let _ = Db.exec!(db, "PRAGMA busy_timeout=2000")
+    let _ = Db.exec!(db, "PRAGMA journal_mode=WAL")
+    let _ = Db.exec!(db, "PRAGMA synchronous=NORMAL")
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS DewMemory (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL, trust TEXT NOT NULL, tags TEXT NOT NULL, created_ms INTEGER NOT NULL, verified_ms INTEGER NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS DewMemoryAnchor (id INTEGER PRIMARY KEY AUTOINCREMENT, mem_id INTEGER NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS DewEpisode (id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT NOT NULL, predicted_csv TEXT NOT NULL, used_csv TEXT NOT NULL, outcome TEXT NOT NULL, verify_cmd TEXT NOT NULL, recall5 REAL NOT NULL, created_ms INTEGER NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS DewMemMeta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")?
+    _maybe_migrate_yaad!(db, root_dir)
+    return Result.Ok(db)
+}
+
+pub fn trust_rank(t: str) -> i64 {
+    let lo = Str.lower(Str.trim(t))
+    if lo == "pinned" {
+        return 3
+    }
+    if lo == "verified" {
+        return 2
+    }
+    if lo == "inferred" {
+        return 1
+    }
+    return 0
+}
+
+pub fn save_memory!(db: Db.Db, root_dir: str, note: str, files: [str], trust: str, tags: [str]) -> Result<i64, str> {
+    let trimmed = Str.trim(note)
+    if trimmed == "" {
+        return Result.Err("memory note cannot be empty")
+    }
+    let now = Time.now_ms!()
+    let tags_csv = Str.join(tags, ",")
+    let tl = Str.lower(Str.trim(trust))
+    let t_norm = if tl == "pinned" || tl == "verified" || tl == "inferred" || tl == "untrusted" {
+        tl
+    } else {
+        "verified"
+    }
+    let _ = sql(db) { INSERT INTO DewMemory(note, trust, tags, created_ms, verified_ms) VALUES($trimmed, $t_norm, $tags_csv, $now, $now) }
+    let ids = sql(db) { SELECT id FROM DewMemory ORDER BY id DESC LIMIT 1 }
+    if len(ids) == 0 {
+        return Result.Err("failed to insert memory")
+    }
+    let mid = ids[0]
+    for raw_rel in files {
+        let rel = ast_db.rel_to_root(raw_rel, root_dir)
+        if rel == "" {
+            continue
+        }
+        let h = file_hash!(root_dir, rel)
+        let _ = sql(db) { INSERT INTO DewMemoryAnchor(mem_id, path, sha256) VALUES($mid, $rel, $h) }
+    }
+    return Result.Ok(mid)
+}
+
+// Load all saved memories and dynamically verify every file SHA-256 anchor for staleness.
+pub fn list_memories_checked!(db: Db.Db, root_dir: str) -> [MemoryView] {
+    let mems = sql(db) { SELECT * FROM DewMemory ORDER BY id DESC }
+    let all_anchors = sql(db) { SELECT * FROM DewMemoryAnchor ORDER BY id }
+    var hash_cache: Map<str, str> = Map.new()
+    var out: [MemoryView] = []
+    for m in mems {
+        var anchors: [str] = []
+        var stale: [str] = []
+        for a in all_anchors {
+            if a.mem_id == m.id {
+                anchors = push(anchors, a.path)
+                var cur_h = ""
+                if Map.has(hash_cache, a.path) {
+                    cur_h = Map.get_or(hash_cache, a.path, "")
+                } else {
+                    cur_h = file_hash!(root_dir, a.path)
+                    hash_cache = Map.set(hash_cache, a.path, cur_h)
+                }
+                if cur_h != a.sha256 {
+                    stale = push(stale, a.path)
+                }
+            }
+        }
+        out = push(out, MemoryView {
+            id: m.id,
+            note: m.note,
+            trust: m.trust,
+            tags: m.tags,
+            anchors: anchors,
+            stale_files: stale,
+            is_stale: len(stale) > 0,
+            verified_ms: m.verified_ms,
+            score: 0.0,
+        })
+    }
+    return out
+}
+
+fn _tokenize_simple(text: str) -> [str] {
+    var out: [str] = []
+    var cur = ""
+    let lo = Str.lower(text)
+    let n = len(lo)
+    for i in n {
+        let b = Str.byte_at(lo, i)
+        let is_alnum = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if is_alnum {
+            cur = cur + Str.substr(lo, i, 1)
+        } else {
+            if len(cur) >= 3 {
+                out = push(out, cur)
+            }
+            cur = ""
+        }
+    }
+    if len(cur) >= 3 {
+        out = push(out, cur)
+    }
+    return out
+}
+
+// Rank saved memories against goal + top predicted/touched files, respecting trust scope and staleness.
+pub fn rank_memories!(db: Db.Db, root_dir: str, goal: str, top_paths: [str], min_trust: str, include_stale: bool, limit: i64) -> [MemoryView] {
+    let all = list_memories_checked!(db, root_dir)
+    let qtoks = _tokenize_simple(goal)
+    let min_r = trust_rank(min_trust)
+    var scored: [MemoryView] = []
+    for mv in all {
+        if !include_stale && mv.is_stale {
+            continue
+        }
+        if trust_rank(mv.trust) < min_r {
+            continue
+        }
+        let note_lo = Str.lower("${mv.note} ${mv.tags}")
+        var s = 0.0
+        for t in qtoks {
+            if Str.contains(note_lo, t) {
+                s += 1.0
+            }
+        }
+        for a in mv.anchors {
+            for tp in top_paths {
+                if a == tp {
+                    s += 2.5
+                }
+            }
+        }
+        if mv.trust == "pinned" {
+            s += 0.5
+        }
+        if s > 0.0 || len(qtoks) == 0 {
+            scored = push(scored, MemoryView {
+                ..mv,
+                score: s,
+            })
+        }
+    }
+    var out: [MemoryView] = []
+    var used: [i64] = []
+    let cap = if limit < 1 {
+        5
+    } else {
+        limit
+    }
+    let want = Math.min_i64(len(scored), cap)
+    for _k in want {
+        var bi = -1
+        var bs = -1.0
+        for i in len(scored) {
+            var seen = false
+            for u in used {
+                if u == i {
+                    seen = true
+                }
+            }
+            if !seen && scored[i].score > bs {
+                bs = scored[i].score
+                bi = i
+            }
+        }
+        if bi >= 0 {
+            used = push(used, bi)
+            out = push(out, scored[bi])
+        }
+    }
+    return out
+}
+
+pub fn delete_memory!(db: Db.Db, mem_id: i64) -> i64 {
+    let _ = sql(db) { DELETE FROM DewMemoryAnchor WHERE mem_id = $mem_id }
+    return sql(db) { DELETE FROM DewMemory WHERE id = $mem_id }
+}
+
+pub fn prune_stale_memories!(db: Db.Db, root_dir: str) -> i64 {
+    let views = list_memories_checked!(db, root_dir)
+    var removed = 0
+    for mv in views {
+        if mv.is_stale && mv.trust != "pinned" {
+            removed += delete_memory!(db, mv.id)
+        }
+    }
+    return removed
+}
+
+pub fn record_episode!(db: Db.Db, goal: str, predicted: [str]) -> i64 {
+    let now = Time.now_ms!()
+    let p_csv = Str.join(predicted, ",")
+    let empty = ""
+    let pending = "pending"
+    let z = -1.0
+    let _ = sql(db) { INSERT INTO DewEpisode(goal, predicted_csv, used_csv, outcome, verify_cmd, recall5, created_ms) VALUES($goal, $p_csv, $empty, $pending, $empty, $z, $now) }
+    let ids = sql(db) { SELECT id FROM DewEpisode ORDER BY id DESC LIMIT 1 }
+    if len(ids) > 0 {
+        return ids[0]
+    }
+    return 0
+}
+
+pub fn get_episode!(db: Db.Db, ep_id: i64) -> Option<DewEpisode> {
+    let rows = sql(db) { SELECT * FROM DewEpisode WHERE id = $ep_id }
+    if len(rows) > 0 {
+        return Option.Some(rows[0])
+    }
+    return Option.None
+}
+
+pub fn update_episode_feedback!(db: Db.Db, ep_id: i64, used: [str], outcome: str, verify_cmd: str, recall5: f64) {
+    let u_csv = Str.join(used, ",")
+    let _ = sql(db) { UPDATE DewEpisode SET used_csv = $u_csv, outcome = $outcome, verify_cmd = $verify_cmd, recall5 = $recall5 WHERE id = $ep_id }
+}
+
+pub fn recent_verify_cmd!(db: Db.Db, used_files: [str]) -> str {
+    let eps = sql(db) { SELECT * FROM DewEpisode ORDER BY id DESC LIMIT 40 }
+    var best_cmd = ""
+    var best_hits = 0
+    for ep in eps {
+        if len(ep.verify_cmd) == 0 || ep.outcome != "pass" {
+            continue
+        }
+        var hits = 0
+        for uf in used_files {
+            if Str.contains(ep.used_csv, uf) || Str.contains(ep.predicted_csv, uf) {
+                hits += 1
+            }
+        }
+        if hits > best_hits {
+            best_hits = hits
+            best_cmd = ep.verify_cmd
+        }
+    }
+    return best_cmd
+}
+
+pub fn compute_stats!(db: Db.Db, root_dir: str, files_indexed: i64, commits_learned: i64, has_sh2: bool, has_ts_index: bool) -> StatsView {
+    let eps = sql(db) { SELECT * FROM DewEpisode ORDER BY id DESC LIMIT 50 }
+    let ep_total = sql(db) { SELECT COUNT(*) FROM DewEpisode }
+    var rated = 0
+    var r5_sum = 0.0
+    var tok_saved = 0
+    for ep in eps {
+        if ep.recall5 >= 0.0 {
+            rated += 1
+            r5_sum += ep.recall5
+            tok_saved += Math.f64_to_i64(ep.recall5 * 5400.0)
+        }
+    }
+    let rolling = if rated > 0 {
+        r5_sum / Math.i64_to_f64(rated)
+    } else {
+        0.0
+    }
+    let mems = list_memories_checked!(db, root_dir)
+    var fresh = 0
+    var stale = 0
+    for mv in mems {
+        if mv.is_stale {
+            stale += 1
+        } else {
+            fresh += 1
+        }
+    }
+    return StatsView {
+        files_indexed: files_indexed,
+        commits_learned: commits_learned,
+        episodes_total: ep_total,
+        episodes_rated: rated,
+        rolling_recall5: rolling,
+        estimated_tokens_saved: tok_saved,
+        fresh_memories: fresh,
+        stale_memories: stale,
+        has_sh2: has_sh2,
+        has_ts_index: has_ts_index,
+    }
+}
+
+fn _json_str_arr(items: [str]) -> str {
+    var enc: [str] = []
+    for s in items {
+        enc = push(enc, Json.encode_str(s))
+    }
+    return "[${Str.join(enc, ",")}]"
+}
+
+pub fn encode_memory_view_json(mv: MemoryView) -> str {
+    return Json.object([Json.entry("id", Json.encode_i64(mv.id)), Json.entry("trust", Json.encode_str(mv.trust)), Json.entry("note", Json.encode_str(mv.note)), Json.entry("tags", Json.encode_str(mv.tags)), Json.entry("anchors", _json_str_arr(mv.anchors)), Json.entry("is_stale", Json.encode_bool(mv.is_stale)), Json.entry("stale_files", _json_str_arr(mv.stale_files)), Json.entry("verified_ms", Json.encode_i64(mv.verified_ms))])
+}
+
+pub fn encode_stats_json(st: StatsView) -> str {
+    let r5_pct = Math.floor(st.rolling_recall5 * 1000.0) / 10.0
+    return Json.object([Json.entry("files_indexed", Json.encode_i64(st.files_indexed)), Json.entry("commits_learned", Json.encode_i64(st.commits_learned)), Json.entry("episodes_total", Json.encode_i64(st.episodes_total)), Json.entry("episodes_rated", Json.encode_i64(st.episodes_rated)), Json.entry("rolling_recall_at_5_pct", Json.encode_f64(r5_pct)), Json.entry("estimated_tokens_saved", Json.encode_i64(st.estimated_tokens_saved)), Json.entry("fresh_memories", Json.encode_i64(st.fresh_memories)), Json.entry("stale_memories", Json.encode_i64(st.stale_memories)), Json.entry("bridges", Json.object([Json.entry("sh2", Json.encode_bool(st.has_sh2)), Json.entry("ts_index", Json.encode_bool(st.has_ts_index))]))])
+}
+
+fn test_memory_store_staleness_and_episodes!() -> void {
+    let tmp = match Fs.temp_dir!("dew-mem-store-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer {
+        let _ = Fs.remove_tree_force!(tmp)
+    }
+    let _ = Fs.write_file!("${tmp}/auth.mz", "pub fn verify() -> bool { return true }\n")
+    let db = match open_db!(tmp) {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("open_db: ${e}")
+            return
+        },
+    }
+    let mid = match save_memory!(db, tmp, "Auth verify must stay constant-time", ["auth.mz"], "verified", ["security", "auth"]) {
+        Result.Ok(id) => id,
+        Result.Err(e) => {
+            Test.fail!("save_memory: ${e}")
+            return
+        },
+    }
+    Test.assert_true!(mid > 0, "memory id allocated")
+    let fresh = rank_memories!(db, tmp, "auth verify", ["auth.mz"], "verified", false, 5)
+    Test.assert_eq_i64!(len(fresh), 1, "finds fresh memory")
+    Test.assert_true!(!fresh[0].is_stale, "fresh before file edit")
+    // Modify anchored file -> memory must automatically become stale!
+    let _ = Fs.write_file!("${tmp}/auth.mz", "pub fn verify() -> bool { return false }\n")
+    let after_edit = rank_memories!(db, tmp, "auth verify", ["auth.mz"], "verified", false, 5)
+    Test.assert_eq_i64!(len(after_edit), 0, "stale memory hidden by default")
+    let with_stale = rank_memories!(db, tmp, "auth verify", ["auth.mz"], "verified", true, 5)
+    Test.assert_eq_i64!(len(with_stale), 1, "stale memory visible with include_stale=true")
+    Test.assert_true!(with_stale[0].is_stale, "marked stale after SHA-256 change")
+    let pruned = prune_stale_memories!(db, tmp)
+    Test.assert_eq_i64!(pruned, 1, "pruned 1 stale memory")
+    // Episode lifecycle
+    let ep_id = record_episode!(db, "fix auth verify", ["auth.mz", "other.mz"])
+    Test.assert_true!(ep_id > 0, "episode id allocated")
+    update_episode_feedback!(db, ep_id, ["auth.mz"], "pass", "maza test", 1.0)
+    let vcmd = recent_verify_cmd!(db, ["auth.mz"])
+    Test.assert_eq_str!(vcmd, "maza test", "recalls recent passing verify_cmd")
+    let st = compute_stats!(db, tmp, 10, 5, false, false)
+    Test.assert_eq_i64!(st.episodes_total, 1, "1 episode total")
+    Test.assert_eq_i64!(st.episodes_rated, 1, "1 episode rated")
+    Test.assert_true!(st.rolling_recall5 > 0.99, "rolling recall5 = 1.0")
+}

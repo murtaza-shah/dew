@@ -9,6 +9,7 @@ import core.oil
 import core.pbt_spec
 import dew_script
 import diff
+import memory_store
 import mutate_runner
 import pbt_runner
 import pbt_store
@@ -22,6 +23,7 @@ import std.Fs
 import std.Io
 import std.Json
 import std.Map
+import std.Math
 import std.Mcp
 import std.Os
 import std.Str
@@ -498,6 +500,22 @@ fn _get_brain!(env: _DewMcpEnv, root_dir: str, force_rebuild: bool) -> concept.C
     return built
 }
 
+fn _json_str_list(args: Json.Value, field: str) -> [str] {
+    var out: [str] = []
+    if Json.has(args, field) {
+        let tv = Json.get(args, field)
+        if Json.kind(tv) == "array" {
+            for ti in Json.len(tv) {
+                let s = Str.trim(Json.as_str(Json.index(tv, ti)))
+                if s != "" {
+                    out = push(out, s)
+                }
+            }
+        }
+    }
+    return out
+}
+
 fn _tool_brief!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
     let goal = Str.trim(Json.get_str(args, "goal")?)
     if goal == "" {
@@ -507,24 +525,71 @@ fn _tool_brief!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str
     let top_k = Json.i64_or(args, "top_k", 5)
     let include_excerpts = Json.bool_or(args, "include_excerpts", false)
     let include_clusters = Json.bool_or(args, "include_clusters", false)
+    let min_trust = Json.str_or(args, "min_trust", "verified")
     let reindex = Json.bool_or(args, "reindex", false)
-    var touched: [str] = []
-    if Json.has(args, "touched") {
-        let tv = Json.get(args, "touched")
-        if Json.kind(tv) == "array" {
-            for ti in Json.len(tv) {
-                let s = Str.trim(Json.as_str(Json.index(tv, ti)))
-                if s != "" {
-                    touched = push(touched, s)
-                }
-            }
-        }
-    }
+    let touched = _json_str_list(args, "touched")
     if reindex {
         let _ = _get_ts!(env, root, true, true)
     }
     let cb = _get_brain!(env, root, reindex)
-    let (j, _) = concept.run_brief_json_opts!(cb, root, goal, touched, top_k, include_excerpts, include_clusters)
+    let (j, _) = concept.run_brief_json_full!(cb, root, goal, touched, top_k, include_excerpts, include_clusters, min_trust)
+    return Result.Ok(Mcp.json_result(j))
+}
+
+fn _tool_remember!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let note = Str.trim(Json.get_str(args, "note")?)
+    if note == "" {
+        return Result.Err("note must not be empty")
+    }
+    let root = _resolve_root!(env, args)?
+    let files = _json_str_list(args, "files")
+    let tags = _json_str_list(args, "tags")
+    let trust = Json.str_or(args, "trust", "verified")
+    let db = memory_store.open_db!(root)?
+    let mid = memory_store.save_memory!(db, root, note, files, trust, tags)?
+    let j = Json.object([Json.entry("id", Json.encode_i64(mid)), Json.entry("trust", Json.encode_str(trust)), Json.entry("anchors", Json.encode_i64(len(files))), Json.entry("note", Json.encode_str(note))])
+    return Result.Ok(Mcp.json_result(j))
+}
+
+fn _tool_recall!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let query = Str.trim(Json.str_or(args, "query", ""))
+    let root = _resolve_root!(env, args)?
+    let include_stale = Json.bool_or(args, "include_stale", false)
+    let limit = Json.i64_or(args, "limit", 5)
+    let min_trust = Json.str_or(args, "min_trust", "untrusted")
+    let db = memory_store.open_db!(root)?
+    let mems = memory_store.rank_memories!(db, root, query, [], min_trust, include_stale, limit)
+    var items: [str] = []
+    for mv in mems {
+        items = push(items, memory_store.encode_memory_view_json(mv))
+    }
+    let j = Json.object([Json.entry("count", Json.encode_i64(len(items))), Json.entry("memories", "[${Str.join(items, ",")}]")])
+    return Result.Ok(Mcp.json_result(j))
+}
+
+fn _tool_feedback!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let root = _resolve_root!(env, args)?
+    let ep_id = Json.i64_or(args, "episode_id", 0)
+    if ep_id <= 0 {
+        return Result.Err("episode_id must be a positive integer")
+    }
+    let used = _json_str_list(args, "used_files")
+    let outcome = Json.str_or(args, "outcome", "pass")
+    let verify_cmd = Json.str_or(args, "verify_cmd", "")
+    let cb = _get_brain!(env, root, false)
+    let (next_cb, trained, r5, dt_us) = concept.apply_feedback!(cb, root, ep_id, used, outcome, verify_cmd)?
+    if trained {
+        let _ = Sync.update_lock!(env.brains, |m| Map.set(m, root, next_cb))
+    }
+    let r5_round = Math.floor(r5 * 1000.0) / 1000.0
+    let j = Json.object([Json.entry("episode_id", Json.encode_i64(ep_id)), Json.entry("outcome", Json.encode_str(outcome)), Json.entry("ncm_updated", Json.encode_bool(trained)), Json.entry("recall_at_5", Json.encode_f64(r5_round)), Json.entry("update_us", Json.encode_i64(dt_us))])
+    return Result.Ok(Mcp.json_result(j))
+}
+
+fn _tool_stats!(env: _DewMcpEnv, args: Json.Value) -> Result<Mcp.ToolResult, str> {
+    let root = _resolve_root!(env, args)?
+    let cb = _get_brain!(env, root, false)
+    let (j, _) = concept.run_stats_json!(cb, root)?
     return Result.Ok(Mcp.json_result(j))
 }
 
@@ -575,11 +640,15 @@ pub fn build_server_with_opts!(cli_root: str, opts: McpFeatureOpts) -> Mcp.Serve
     let hash_schema = Mcp.object_schema([Mcp.prop_str_array("paths", "File paths or glob patterns to semantically hash (ignores comments & formatting).", false), Mcp.prop_str_array("symbols", "Symbol specs ('file::sym' or 'sym') to hash with transitive callees.", false), Mcp.prop_str_array("ignore", "Extra glob patterns to skip.", false), Mcp.prop_int("depth", "Callee depth for symbols mode (default: 6).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let verify_schema = Mcp.object_schema([Mcp.prop_str_enum("mode", "Verification oracle mode.", ["pbt", "mbt", "mutate"], true), Mcp.prop_str("target", "Optional single [[pbt]]/[[mbt]] target name.", false), Mcp.prop_str_array("targets", "Optional file/dir/symbol targets for mutate (default: git diff vs HEAD).", false), Mcp.prop_str("cmd", "Optional test command override for mutate.", false), Mcp.prop_str("ref", "Git ref for mutate diff scope (default: 'HEAD').", false), Mcp.prop_bool("all", "Mutate all source files instead of git diff (default: false).", false), Mcp.prop_bool("dry_run", "List mutants without running tests (default: false).", false), Mcp.prop_int("max_mutants", "Cap mutants evaluated in mutate mode (default: 40).", false), Mcp.prop_int("cases", "Override case count for pbt/mbt.", false), Mcp.prop_int("seed", "Deterministic seed for pbt/mbt.", false), Mcp.prop_int("jobs", "Parallel workers for mutate (default: 4).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let eval_schema = Mcp.object_schema([Mcp.prop_str("code", "Pure query function or body (`def query(ctx: dew_sdk.CheckCtx) -> str:` in Pythonic dialect, or `fn query(ctx: dew_sdk.CheckCtx) -> str` in Maza). Read dew://sdk for API details.", true), Mcp.prop_str_enum("dialect", "Syntax dialect for code (default: auto-detect).", ["auto", "python", "maza"], false), Mcp.prop_str_array("files", "Optional file paths or globs to expose via dew_sdk.file_text(ctx, path).", false), Mcp.prop_bool("include_graph", "Populate ctx.graph from the polyglot AST index (default: true).", false), Mcp.prop_bool("include_diff", "Populate ctx.diff from semantic git diff vs HEAD (default: false).", false), Mcp.prop_int("max_steps", "VM instruction gas budget (default: 10000000, max: 50000000).", false), Mcp.prop_bool("reindex", "Force re-index before snapshotting graph (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
-    let brief_schema = Mcp.object_schema([Mcp.prop_str("goal", "Task or feature goal to orient on (e.g. 'add rate-limiting auth middleware').", true), Mcp.prop_str_array("touched", "Optional relative file paths already edited/read for multi-anchor companion boosting.", false), Mcp.prop_int("top_k", "Number of anchored entry points to return (default: 5).", false), Mcp.prop_bool("include_excerpts", "Include surgical code excerpts around each symbol anchor (default: false; multi-hit line snippets are always included).", false), Mcp.prop_bool("include_clusters", "Opt-in: annotate entry points with Spherical K-Means semantic cluster IDs/labels (default: false).", false), Mcp.prop_bool("reindex", "Force rebuild of AST & concept index before briefing (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let brief_schema = Mcp.object_schema([Mcp.prop_str("goal", "Task or feature goal to orient on (e.g. 'add rate-limiting auth middleware').", true), Mcp.prop_str_array("touched", "Optional relative file paths already edited/read for multi-anchor companion boosting.", false), Mcp.prop_int("top_k", "Number of anchored entry points to return (default: 5).", false), Mcp.prop_str_enum("min_trust", "Minimum memory trust level included in brief (default: 'verified').", ["pinned", "verified", "inferred", "untrusted"], false), Mcp.prop_bool("include_excerpts", "Include surgical code excerpts around each symbol anchor (default: false; multi-hit line snippets are always included).", false), Mcp.prop_bool("include_clusters", "Opt-in: annotate entry points with Spherical K-Means semantic cluster IDs/labels (default: false).", false), Mcp.prop_bool("reindex", "Force rebuild of AST & concept index before briefing (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let surprise_schema = Mcp.object_schema([Mcp.prop_str("goal", "Intended goal of the changes (auto-inferred from commit message if reviewing a commit range).", false), Mcp.prop_str("ref", "Git ref or range to review e.g. 'HEAD' or 'HEAD~1..HEAD' (default: 'HEAD').", false), Mcp.prop_bool("staged", "Review staged index changes instead of working tree (default: false).", false), Mcp.prop_bool("include_clusters", "Opt-in: include Spherical K-Means semantic blast_radius summary and isolated-cluster outliers (default: false).", false), Mcp.prop_bool("reindex", "Force rebuild of concept index (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
     let map_schema = Mcp.object_schema([Mcp.prop_int("k", "Optional target number of semantic clusters (default: 0 = auto sqrt(n_files/2)).", false), Mcp.prop_bool("reindex", "Force rebuild of concept index before clustering (default: false).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
-    var srv = Mcp.server("dew", "0.0.29")
-        |> Mcp.with_instructions("Polyglot AST graph queries, turn-1 SIMD agent briefing (`brief`), concept-surprise diff review (`review_surprise`), surgical dependency slicing, semantic git diffs, syntax-gated structural edits, architecture rules, PBT/MBT/mutation testing, and zero-Docker pure-VM Code Mode (`eval_query`). Read `dew://sdk` before using `eval_query`.")
+    let remember_schema = Mcp.object_schema([Mcp.prop_str("note", "Concise 1-3 sentence gotcha, invariant, or architectural decision to save.", true), Mcp.prop_str_array("files", "Relative file paths to SHA-256 hash-anchor this memory to (auto-marked stale when files change).", false), Mcp.prop_str_enum("trust", "Trust level: pinned, verified (default), or inferred.", ["pinned", "verified", "inferred"], false), Mcp.prop_str_array("tags", "Optional short tags for filtering/search.", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let recall_schema = Mcp.object_schema([Mcp.prop_str("query", "Keyword query to search saved repo memories (empty lists top memories).", false), Mcp.prop_bool("include_stale", "Include memories whose anchored files changed since recording (default: false).", false), Mcp.prop_str_enum("min_trust", "Minimum memory trust level (default: 'untrusted').", ["pinned", "verified", "inferred", "untrusted"], false), Mcp.prop_int("limit", "Maximum memories to return (default: 5).", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let feedback_schema = Mcp.object_schema([Mcp.prop_int("episode_id", "Episode ID returned by `brief`.", true), Mcp.prop_str_array("used_files", "Relative file paths actually read or edited to complete the task.", true), Mcp.prop_str_enum("outcome", "Task outcome: pass, fail, or abandoned.", ["pass", "fail", "abandoned"], true), Mcp.prop_str("verify_cmd", "Optional verification command that passed/failed.", false), Mcp.prop_str("project_dir", "Project root directory.", false)])
+    let stats_schema = Mcp.object_schema([Mcp.prop_str("project_dir", "Project root directory.", false)])
+    var srv = Mcp.server("dew", "0.0.30")
+        |> Mcp.with_instructions("Polyglot AST graph queries, turn-1 SIMD+MaxSim agent briefing (`brief`) with SHA-256 hash-anchored repo memories (`remember`/`recall`), online episode learning (`feedback`/`stats`), concept-surprise diff review (`review_surprise`), surgical dependency slicing, semantic git diffs, syntax-gated structural edits, architecture rules, PBT/MBT/mutation testing, and zero-Docker pure-VM Code Mode (`eval_query`). Read `dew://sdk` before using `eval_query`.")
         |> Mcp.with_on_shutdown(|| => {
             _shutdown_all_ts!(env)
         })
@@ -606,6 +675,18 @@ pub fn build_server_with_opts!(cli_root: str, opts: McpFeatureOpts) -> Mcp.Serve
         })
         |> Mcp.tool_annotated("eval_query", "Run a gas-metered pure Pythonic or Maza query script over the AST graph, semantic diff, and files in a zero-Docker --pure-only VM + kernel sandbox.", eval_schema, ro, |a| => {
             _tool_eval_query!(env, a)
+        })
+        |> Mcp.tool_annotated("remember", "Save a durable repo gotcha, invariant, or architectural decision anchored to file SHA-256 hashes (auto-marked stale if anchored files change).", remember_schema, mut_ann, |a| => {
+            _tool_remember!(env, a)
+        })
+        |> Mcp.tool_annotated("recall", "Search saved repo memories, decisions, and gotchas with live SHA-256 staleness verification.", recall_schema, ro, |a| => {
+            _tool_recall!(env, a)
+        })
+        |> Mcp.tool_annotated("feedback", "Record task outcome and actually used files for an episode_id from `brief`, updating dew's local F32x4 SIMD ConceptBrain online in <1ms.", feedback_schema, mut_ann, |a| => {
+            _tool_feedback!(env, a)
+        })
+        |> Mcp.tool_annotated("stats", "Inspect dew index health, rolling Recall@5, estimated tokens saved, fresh/stale memory counts, and active bridges.", stats_schema, ro, |a| => {
+            _tool_stats!(env, a)
         })
     if opts.enable_brief {
         srv = srv |> Mcp.tool_annotated("brief", "Turn-1 agent orientation cheat code: uses local F32x4 SIMD concepts + AST graph + git history to return anchored file:line (symbol) entry points with line hits, watch_companions, and passing sh2 verify commands in <15ms.", brief_schema, ro, |a| => {
@@ -779,7 +860,7 @@ fn test_dew_mcp_e2e_and_python_code_mode!() -> void {
     match Mcp.client_list_tools!(client) {
         Result.Ok(tl) => {
             let tools = Json.array_items(Json.get(tl, "tools"))
-            Test.assert_eq_i64!(len(tools), 11, "11 dew MCP tools")
+            Test.assert_eq_i64!(len(tools), 15, "15 dew MCP tools")
             for t in tools {
                 let sch = Json.get(t, "inputSchema")
                 Test.assert_true!(!Json.bool_or(sch, "additionalProperties", true), "strict additionalProperties: false")
@@ -872,14 +953,47 @@ fn test_dew_mcp_e2e_and_python_code_mode!() -> void {
         },
         Result.Err(e) => Test.fail!("evil eval_query rpc err: ${e}"),
     }
-    // 7. Turn-1 Agent Briefing (`brief`) + Concept Diff Review (`review_surprise`) + Opt-in Spherical K-Means (`map`, `include_clusters`)
+    // 7. Durable hash-anchored memories (`remember`/`recall`) + Turn-1 Agent Briefing (`brief`) + online `feedback` + `stats` + `review_surprise` + `map`
+    match Mcp.client_call_tool!(client, "remember", "{\"note\":\"double_sum always calls add first\",\"files\":[\"math.c\"],\"trust\":\"verified\",\"tags\":[\"math\"]}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "remember ok")
+            Test.assert_true!(Json.path_i64_or(res, "structuredContent.id", 0) > 0, "remember returns memory id")
+        },
+        Result.Err(e) => Test.fail!("remember rpc err: ${e}"),
+    }
+    match Mcp.client_call_tool!(client, "recall", "{\"query\":\"double_sum\"}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "recall ok")
+            Test.assert_true!(Str.contains(Mcp.result_text(res), "double_sum always calls add first"), "recall finds fresh memory")
+        },
+        Result.Err(e) => Test.fail!("recall rpc err: ${e}"),
+    }
+    var brief_ep_id = 0
     match Mcp.client_call_tool!(client, "brief", "{\"goal\":\"double sum math add\",\"top_k\":2,\"include_excerpts\":true}") {
         Result.Ok(res) => {
             Test.assert_true!(!Mcp.result_is_error(res), "brief ok")
             Test.assert_true!(Str.contains(Mcp.result_text(res), "math.c"), "brief locates math.c")
+            Test.assert_true!(Str.contains(Mcp.result_text(res), "double_sum always calls add first"), "brief surfaces fresh anchored memory")
             Test.assert_true!(!Str.contains(Mcp.result_text(res), "\"cluster_id\""), "default brief omits clusters unless opted in")
+            brief_ep_id = Json.path_i64_or(res, "structuredContent.episode_id", 0)
+            Test.assert_true!(brief_ep_id > 0, "brief mints episode_id")
         },
         Result.Err(e) => Test.fail!("brief rpc err: ${e}"),
+    }
+    match Mcp.client_call_tool!(client, "feedback", "{\"episode_id\":${brief_ep_id},\"used_files\":[\"math.c\"],\"outcome\":\"pass\",\"verify_cmd\":\"cc -c math.c\"}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "feedback ok")
+            Test.assert_true!(Json.path_bool_or(res, "structuredContent.ncm_updated", false), "feedback updates ConceptBrain online")
+        },
+        Result.Err(e) => Test.fail!("feedback rpc err: ${e}"),
+    }
+    match Mcp.client_call_tool!(client, "stats", "{}") {
+        Result.Ok(res) => {
+            Test.assert_true!(!Mcp.result_is_error(res), "stats ok")
+            Test.assert_true!(Json.path_i64_or(res, "structuredContent.fresh_memories", 0) >= 1, "stats counts fresh memories")
+            Test.assert_true!(Json.path_i64_or(res, "structuredContent.episodes_rated", 0) >= 1, "stats counts rated episodes")
+        },
+        Result.Err(e) => Test.fail!("stats rpc err: ${e}"),
     }
     match Mcp.client_call_tool!(client, "brief", "{\"goal\":\"double sum math add\",\"top_k\":2,\"include_clusters\":true}") {
         Result.Ok(res) => {

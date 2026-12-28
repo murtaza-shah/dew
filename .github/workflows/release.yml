@@ -26,15 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: macos-arm64
-            maza_sha256: 57f0759a21fcae1df492585dabfa87540b40d715040aeb6675b7d9050e565631
           - os: ubuntu-latest
             target: linux-amd64
             maza_sha256: ef159b048b3cc2099182ab9ae943de9e01a96d69aa9515c9d8b6600aae7d059e
           - os: ubuntu-24.04-arm
             target: linux-arm64
             maza_sha256: ac9e47b67270ead93897a94833810678589bac29c5d663191806dd0bbffd842a
+          # macos-arm64 is built locally on Apple Silicon & uploaded via:
+          #   maza run build.mz -- release-mac <tag>
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
 
@@ -62,6 +61,14 @@ jobs:
           fi
           archive="maza-${MAZA_RELEASE}-${TARGET}.tar.gz"
           gh release download "${MAZA_RELEASE}" --repo "${MAZA_REPO}" --pattern "${archive}" --dir /tmp
+          if [ -z "${EXPECTED_SHA256}" ]; then
+            gh release download "${MAZA_RELEASE}" --repo "${MAZA_REPO}" --pattern "SHA256SUMS.txt" --dir /tmp
+            EXPECTED_SHA256="$(grep "  ${archive}\$" /tmp/SHA256SUMS.txt | awk '{print $1}' | head -n 1)"
+            if [ -z "${EXPECTED_SHA256}" ]; then
+              echo "error: ${archive} not found in SHA256SUMS.txt"
+              exit 1
+            fi
+          fi
           if command -v sha256sum >/dev/null 2>&1; then
             echo "${EXPECTED_SHA256}  /tmp/${archive}" | sha256sum -c -
           else
@@ -135,36 +142,31 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          MAZA_MAC_FILE=$(basename dist/maza-*-macos-arm64.tar.gz)
+          MAZA_MAC_FILE="maza-${MAZA_RELEASE}-macos-arm64.tar.gz"
           cat > /tmp/release_notes.md <<EOF
           ## dew ${RELEASE_TAG}
 
-          A fast, crisp modal terminal text editor written in Maza (${MAZA_RELEASE}) with an enforced 100% pure core, strict state machine modal dispatch, ARC+COW branching undo trees, persistent sessions (\`-p\`/\`-c\`/\`-d\`), cross-buffer replay tapes (\`<Space>t\`), oil.nvim-style directory editing (\`dew <dir>\` / \`-\`), window splits (\`Ctrl+W v/s/w/q\`), \`which-key\` pending popups, \`flash.nvim\` viewport jumps (\`gs\` / \`<Space>j\` / \`Ctrl+S\` in \`/\`), live \`/\` incsearch preview, \`Comment.nvim\` (\`gcc\`/\`gc\`), \`gitsigns\` hunk gutter (\`]c\`/\`[c\`, \`<Space>hp\`/\`<Space>hr\`), sticky AST context headers, async fuzzy finder & grep with live context previews & \`Tab\` truncation cycling, native \`.maza/maza.db\` intelligence, multi-language LSP (auto-discovering Neovim Mason servers), and a zero-dependency Tree-sitter sidecar (\`dew-ts\`) powering \`.dew/index.db\` SQLite ASTs, AST text objects (\`daf\`/\`dif\`/\`dac\`/\`daa\`), impact-ranked \`:review\` (\`]r\`/\`[r\`), AST symbol locks (\`dew lock\`/\`:lock\`), \`dew check\`, \`dew example\`, \`dew query\`, syntax-verified \`dew apply\`, semantic \`dew diff\`, surgical \`dew slice\`, polyglot \`gv\` variable lifecycles, language-agnostic PBT/MBT/fuzzing, and isolated polyglot mutation testing (\`dew mutate\`) with diff, directory, file, symbol, and full-suite scopes.
+          Local-first polyglot code intelligence, SHA-256 hash-anchored agent memory, and deterministic PR verification — compiled natively with zero cloud dependencies and zero LLM token cost.
 
-          ### Install \`dew\` + \`dew-ts\` + \`dew-vm\` (macOS Apple Silicon)
+          ### Quick Install (macOS Apple Silicon & Linux x86_64/arm64)
 
           \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh
+          dew init opencode   # or: dew init claude
+          \`\`\`
+
+          ### GitHub Action (Deterministic PR Gate)
+
+          \`\`\`yaml
+          - uses: ${GITHUB_REPOSITORY}@${RELEASE_TAG}
+          \`\`\`
+
+          ### Manual Tarball Download (\`dew\` + \`dew-ts\` + \`dew-vm\`)
+
+          \`\`\`sh
+          # Targets: macos-arm64, linux-amd64, linux-arm64
           curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-macos-arm64.tar.gz" | tar -xz
-          sudo mv dew dew-ts dew-vm /usr/local/bin/
-          dew --help
-          \`\`\`
-
-          ### Install \`dew\` + \`dew-ts\` + \`dew-vm\` (Linux)
-
-          \`\`\`sh
-          # Replace linux-amd64 with linux-arm64 on ARM
-          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/dew-${RELEASE_TAG}-linux-amd64.tar.gz" | tar -xz
-          sudo mv dew dew-ts dew-vm /usr/local/bin/
-          dew --help
-          \`\`\`
-
-          ### Install the \`maza\` Compiler & Toolchain (bundled in this release)
-
-          \`\`\`sh
-          # Replace macos-arm64 with linux-amd64 or linux-arm64 as needed
-          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${MAZA_MAC_FILE}" | tar -xz
-          sudo mv maza /usr/local/bin/maza
-          maza --version
+          mv dew dew-ts dew-vm ~/.local/bin/
           \`\`\`
           EOF
 

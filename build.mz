@@ -145,11 +145,11 @@ pub fn patch_release_yml_tag(src: str, tag: str) -> Result<str, str> {
     return Result.Ok(Str.join(out, "\n") + "\n")
 }
 
-// Update MAZA_RELEASE and all 3 target maza_sha256 pins in .github/workflows/release.yml.
+// Update MAZA_RELEASE and target maza_sha256 pins in .github/workflows/release.yml.
 pub fn patch_release_yml_maza(src: str, maza_tag: str, shas: Map<str, str>) -> Result<str, str> {
     let ver = normalize_version(maza_tag)?
     let full_tag = "v${ver}"
-    for req_t in ["macos-arm64", "linux-amd64", "linux-arm64"] {
+    for req_t in ["linux-amd64", "linux-arm64"] {
         match Map.get(shas, req_t) {
             Option.Some(h) => {
                 if len(h) != 64 {
@@ -184,10 +184,29 @@ pub fn patch_release_yml_maza(src: str, maza_tag: str, shas: Map<str, str>) -> R
             out = push(out, line)
         }
     }
-    if !updated_rel || updated_shas < 3 {
+    if !updated_rel || updated_shas < 2 {
         return Result.Err("failed to patch all MAZA_RELEASE/maza_sha256 entries in release.yml (rel=${updated_rel}, shas=${updated_shas})")
     }
     return Result.Ok(Str.join(out, "\n") + "\n")
+}
+
+pub fn merge_sha256sums(existing: str, filename: str, digest: str) -> str {
+    var out: [str] = []
+    var replaced = false
+    for raw in Str.lines(existing) {
+        let t = Str.trim(raw)
+        if t == "" { continue }
+        if Str.ends_with(t, "  ${filename}") || Str.ends_with(t, " ${filename}") {
+            out = push(out, "${digest}  ${filename}")
+            replaced = true
+        } else {
+            out = push(out, t)
+        }
+    }
+    if !replaced {
+        out = push(out, "${digest}  ${filename}")
+    }
+    return Str.join(out, "\n") + "\n"
 }
 
 // ==================== PURE UNIT TESTS (discovered by `maza test`) ====================
@@ -374,6 +393,61 @@ fn cmd_revert!() -> Result<i64, str> {
     return Result.Ok(0)
 }
 
+fn cmd_release_mac!(raw_tag: str, dry_run: bool) -> Result<i64, str> {
+    if Os.os() != "macos" || Os.arch() != "arm64" {
+        return Result.Err("release-mac must be run on macos-arm64 (detected ${Os.os()}-${Os.arch()})")
+    }
+    let ver = if Str.trim(raw_tag) != "" {
+        normalize_version(raw_tag)?
+    } else {
+        read_manifest_version(Fs.read_file!(MAZA_TOML_PATH)?)?
+    }
+    let tag = "v${ver}"
+    let maza = _maza_bin!()
+    let mver = Str.trim(_run_ok!(Os.cmd(maza, ["--version"]), "maza --version")?.stdout)
+    let mtag = "v${mver}"
+    let cwd = Os.cwd!()
+    let tmp = Fs.temp_dir!("dew-mac-rel-")?
+    defer { let _ = Fs.remove_all!(tmp) }
+    let dist = "${tmp}/dist"
+    let _ = Fs.mkdir_all!(dist)?
+    let cc = if Str.trim(Os.env!("CC")) != "" { Str.trim(Os.env!("CC")) } else { "cc" }
+    let _ = _run_ok!(Os.cmd(cc, ["-O2", "-Wall", "-Wextra", "sidecar/dew-ts.c", "-o", "${dist}/dew-ts"]) |> Os.with_cwd(cwd), "compile dew-ts")?
+    let _ = _run_ok!(Os.cmd(maza, ["build", "--release", "-o", "${dist}/dew"]) |> Os.with_cwd(cwd), "maza build --release")?
+    let _ = _run_ok!(Os.cmd("${dist}/dew", ["--version"]), "dew --version")?
+    let _ = Fs.copy!(maza, "${dist}/dew-vm")?
+    let _ = Fs.chmod!("${dist}/dew-vm", 493)?
+    let _ = Fs.copy!(maza, "${dist}/maza")?
+    let _ = Fs.chmod!("${dist}/maza", 493)?
+
+    let dew_fname = "dew-${tag}-macos-arm64.tar.gz"
+    let dew_arc = "${tmp}/${dew_fname}"
+    let _ = _run_ok!(Os.cmd("tar", ["-czf", dew_arc, "-C", dist, "dew", "dew-ts", "dew-vm"]), "tar dew archive")?
+    let dew_sha = Fs.hash_file!(dew_arc)?
+
+    let maza_fname = "maza-${mtag}-macos-arm64.tar.gz"
+    let maza_arc = "${tmp}/${maza_fname}"
+    let _ = _run_ok!(Os.cmd("tar", ["-czf", maza_arc, "-C", dist, "maza"]), "tar bundled maza archive")?
+    let maza_sha = Fs.hash_file!(maza_arc)?
+    Io.println!("packaged ${dew_fname} (sha256:${dew_sha})")
+    Io.println!("packaged ${maza_fname} (sha256:${maza_sha})")
+    if dry_run {
+        Io.println!("dry-run: skipping gh release upload for ${tag}")
+        return Result.Ok(0)
+    }
+    let sums_path = "${tmp}/SHA256SUMS.txt"
+    let _ = Os.cmd("gh", ["release", "download", tag, "--repo", "murtaza-shah/dew", "--pattern", "SHA256SUMS.txt", "--dir", tmp]) |> Os.exec_with!
+    let prev = match Fs.read_file!(sums_path) {
+        Result.Ok(s) => s,
+        Result.Err(_) => "",
+    }
+    let updated = merge_sha256sums(merge_sha256sums(prev, dew_fname, dew_sha), maza_fname, maza_sha)
+    let _ = Fs.write_file!(sums_path, updated)?
+    let _ = _run_ok!(Os.cmd("gh", ["release", "upload", tag, dew_arc, maza_arc, sums_path, "--repo", "murtaza-shah/dew", "--clobber"]), "gh release upload")?
+    Io.println!("uploaded ${dew_fname} + ${maza_fname} + SHA256SUMS.txt to murtaza-shah/dew ${tag}")
+    return Result.Ok(0)
+}
+
 fn cmd_ship!(raw_tag: str) -> Result<i64, str> {
     let ver = normalize_version(raw_tag)?
     let tag = "v${ver}"
@@ -401,6 +475,7 @@ fn print_usage!() -> void {
     Io.println!("  build [--link]      Build cached release dew + dew-ts into ~/.maza/store")
     Io.println!("  revert              Revert uncommitted bump edits in release files")
     Io.println!("  ship <tag>          Commit bumped files, tag <tag>, and push to origin")
+    Io.println!("  release-mac [tag]   Build & upload macos-arm64 dew + dew-ts + dew-vm from local MacBook")
 }
 
 fn dispatch!(args: [str]) -> Result<i64, str> {
@@ -448,6 +523,20 @@ fn dispatch!(args: [str]) -> Result<i64, str> {
             return Result.Err("usage: ship <tag>")
         }
         return cmd_ship!(args[2])
+    }
+    if cmd == "release-mac" {
+        var tag = ""
+        var dry_run = false
+        var i = 2
+        while i < len(args) {
+            if args[i] == "--dry-run" || args[i] == "-n" {
+                dry_run = true
+            } else if tag == "" {
+                tag = args[i]
+            }
+            i += 1
+        }
+        return cmd_release_mac!(tag, dry_run)
     }
     return Result.Err("unknown build.mz command '${cmd}' (run with --help)")
 }
