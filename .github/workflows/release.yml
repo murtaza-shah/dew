@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.0.30)'
+        description: 'Release tag (e.g. v0.0.31)'
         required: true
-        default: 'v0.0.30'
+        default: 'v0.0.31'
 
 permissions: {}
 
 env:
   MAZA_REPO: murtaza-shah/maza
-  MAZA_RELEASE: v0.0.27
+  MAZA_RELEASE: v0.0.28
 
 jobs:
   build:
@@ -28,10 +28,10 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-amd64
-            maza_sha256: ef159b048b3cc2099182ab9ae943de9e01a96d69aa9515c9d8b6600aae7d059e
+            maza_sha256: 4eb13eddc1a066a737184ec01d0e037ba4dce71983339004e62a7ea70976fb48
           - os: ubuntu-24.04-arm
             target: linux-arm64
-            maza_sha256: ac9e47b67270ead93897a94833810678589bac29c5d663191806dd0bbffd842a
+            maza_sha256: 0782359358a4b8d2c9c0b8d51f873688c1e2439c939498266360a5d4c99d37a2
           # macos-arm64 is built locally on Apple Silicon & uploaded via:
           #   maza run build.mz -- release-mac <tag>
     runs-on: ${{ matrix.os }}
